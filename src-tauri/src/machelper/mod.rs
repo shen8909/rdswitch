@@ -51,6 +51,9 @@ pub mod paths {
     pub const LOCK: &str = "/Library/Application Support/rdswitch/lock";
     /// root 設定檔的備份（0700；設定檔可能含敏感選項，不讓一般使用者讀取）。
     pub const BACKUP_DIR: &str = "/Library/Application Support/rdswitch/backups";
+    /// 稽核紀錄（0700）。解除安裝後仍保留，否則解除安裝就能清掉紀錄。
+    #[cfg(test)]
+    pub const LOG_DIR: &str = "/Library/Application Support/rdswitch/logs";
     /// sudoers 規則檔（0440）。
     pub const SUDOERS: &str = "/private/etc/sudoers.d/rdswitch";
     /// RustDesk 服務以 root 執行時使用的設定檔。
@@ -62,4 +65,8 @@ pub mod paths {
     pub const SERVICE_PLIST: &str = "/Library/LaunchDaemons/com.carriez.RustDesk_service.plist";
     /// RustDesk 的使用者代理程式 `--server`（gui/<uid> domain）。
     pub const AGENT_PLIST: &str = "/Library/LaunchAgents/com.carriez.RustDesk_server.plist";
+
+    pub const DATA_DIR_MODE: u32 = 0o755;
+    /// 只有 root 能進入的資料夾。
+    pub const PRIVATE_DIR_MODE: u32 = 0o700;
 }

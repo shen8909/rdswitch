@@ -30,6 +30,8 @@ pub enum Code {
     ListFull,
     /// 找不到 RustDesk 的服務定義，或其權限不安全。
     ServiceMissing,
+    /// RustDesk 的服務沒有在執行（例如被管理員停止）；切換不會替管理員啟動它。
+    ServiceStopped,
     /// RustDesk 的簽章無效：沒有簽章、內容被改過，或 App 不存在。
     AppSignatureInvalid,
     /// RustDesk 有有效的簽章，但不是官方簽署的。
@@ -70,6 +72,7 @@ impl Code {
             Self::NotApproved => "not_approved",
             Self::ListFull => "list_full",
             Self::ServiceMissing => "service_missing",
+            Self::ServiceStopped => "service_stopped",
             Self::AppSignatureInvalid => "app_signature_invalid",
             Self::AppNotOfficial => "app_not_official",
             Self::AppCheckFailed => "app_check_failed",

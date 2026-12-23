@@ -2,7 +2,8 @@
 //!
 //! 不變條件：
 //! - 可預期的失敗都在停止任何工作之前檢查完（`preflight`）。
-//! - 一旦開始停止工作，不論之後哪一步失敗，都會重新啟動並確認工作已載入。
+//! - 由我們停止的工作，不論之後哪一步失敗，都會重新啟動並確認已載入。
+//! - 原本就沒有在執行的工作不會被啟動：那可能是管理員刻意停止的。
 //!   發佈版的 panic 是直接中止、不會執行 Drop，所以啟動寫成明確的步驟，不依賴 Drop。
 //! - 執行期間不輸出任何內容：呼叫者若不讀取 stdout，寫入會卡住，RustDesk 就會停在關閉狀態。
 //!
@@ -48,7 +49,7 @@ pub enum ConfigState {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ServiceState {
-    /// 沒有停止過任何工作。
+    /// 沒有停止過任何工作（也就沒有改變任何東西）。
     Untouched,
     /// 已重新啟動並確認。
     Running,
@@ -87,34 +88,17 @@ struct Replaced {
     warning: Option<Fault>,
 }
 
-/// 停止順序是先代理程式、後服務；啟動順序相反（與實機驗證的順序相同）。
-struct Jobs {
-    agent: Job,
-    service: Job,
-}
+const SERVICE: Job = Job {
+    domain: Domain::System,
+    label: "com.carriez.RustDesk_service",
+    plist: paths::SERVICE_PLIST,
+};
 
-impl Jobs {
-    fn for_user(uid: Uid) -> Self {
-        Self {
-            agent: Job {
-                domain: Domain::Gui(uid),
-                label: "com.carriez.RustDesk_server",
-                plist: paths::AGENT_PLIST,
-            },
-            service: Job {
-                domain: Domain::System,
-                label: "com.carriez.RustDesk_service",
-                plist: paths::SERVICE_PLIST,
-            },
-        }
-    }
-
-    fn stop_order(&self) -> [&Job; 2] {
-        [&self.agent, &self.service]
-    }
-
-    fn start_order(&self) -> [&Job; 2] {
-        [&self.service, &self.agent]
+fn agent_of(uid: Uid) -> Job {
+    Job {
+        domain: Domain::Gui(uid),
+        label: "com.carriez.RustDesk_server",
+        plist: paths::AGENT_PLIST,
     }
 }
 
@@ -133,6 +117,8 @@ pub struct Switcher<'a> {
     pub app: &'a dyn AppVerifier,
     pub pause: &'a dyn Pause,
     pub stamp: &'a dyn Stamp,
+    /// 檢查都通過、即將停止工作時呼叫（寫入「開始」的稽核紀錄）。
+    pub begin: &'a dyn Fn(),
 }
 
 impl Switcher<'_> {
@@ -146,28 +132,40 @@ impl Switcher<'_> {
         let server = list
             .find(id)
             .ok_or_else(|| Fault::new(Code::NotApproved, "id is not in the approved list"))?;
-        let jobs = Jobs::for_user(caller);
-        self.preflight(&jobs, server)?;
+        let jobs = self.preflight(caller, server)?;
+        (self.begin)();
         self.change(&jobs, server)
     }
 
-    /// 停止任何工作之前的檢查：兩個工作的定義都在且安全、launchd 查得到狀態、
+    /// 停止任何工作之前的檢查：服務正在執行、要重新啟動的工作定義都在且安全、
     /// 備份資料夾可用、目前的設定檔可以安全改寫、RustDesk 是官方簽署的。
-    fn preflight(&self, jobs: &Jobs, server: &Server) -> Result<(), Fault> {
-        for job in jobs.stop_order() {
-            self.files
-                .read(job.plist, MAX_PLIST)
-                .map_err(Fault::io(Code::ServiceMissing, job.plist))?
-                .ok_or_else(|| {
-                    Fault::new(Code::ServiceMissing, format!("{} is missing", job.plist))
-                })?;
-            self.is_loaded(job)?;
+    /// 回傳要停止並重新啟動的工作，依停止的順序：先代理程式、後服務（與實機驗證的相同）。
+    fn preflight(&self, caller: Uid, server: &Server) -> Result<Vec<Job>, Fault> {
+        self.check_plist(&SERVICE)?;
+        if !self.is_loaded(&SERVICE)? {
+            return Err(stopped_by_others(&SERVICE));
         }
+        let mut jobs = Vec::new();
+        let agent = agent_of(caller);
+        if self.is_loaded(&agent)? {
+            self.check_plist(&agent)?;
+            jobs.push(agent);
+        }
+        jobs.push(SERVICE);
         self.files
             .list(paths::BACKUP_DIR)
             .map_err(Fault::io(Code::BackupFailed, "backup directory"))?;
         config::rewrite(self.read_config()?.as_deref(), server)?;
-        self.check_app() // 放在最後，縮短「檢查」到「重新啟動」之間的空窗
+        self.check_app()?; // 放在最後，縮短「檢查」到「重新啟動」之間的空窗
+        Ok(jobs)
+    }
+
+    fn check_plist(&self, job: &Job) -> Result<(), Fault> {
+        self.files
+            .read(job.plist, MAX_PLIST)
+            .map_err(Fault::io(Code::ServiceMissing, job.plist))?
+            .map(|_| ())
+            .ok_or_else(|| Fault::new(Code::ServiceMissing, format!("{} is missing", job.plist)))
     }
 
     /// 重新啟動服務等於讓 launchd 以 root 執行 App 內的程式，而 admin 群組可以替換這個 App。
@@ -191,19 +189,20 @@ impl Switcher<'_> {
         }
     }
 
-    fn change(&self, jobs: &Jobs, server: &Server) -> Result<Switched, Failure> {
-        let replaced = match self.stop_all(jobs) {
+    fn change(&self, jobs: &[Job], server: &Server) -> Result<Switched, Failure> {
+        let mut stopped = Vec::new(); // 由我們停止、必須重新啟動的工作
+        let replaced = match self.stop_all(jobs, &mut stopped) {
             Ok(()) => self.replace_config(server),
             Err(fault) => Err((fault, ConfigState::Original)),
         };
-        let started = self.start_all(jobs); // 不論上面成敗都要執行
+        let started = self.start_all(&stopped); // 不論上面成敗都要執行
         let replaced = match replaced {
             Ok(r) => r,
             Err((fault, config)) => {
                 return Err(Failure {
                     fault,
                     config,
-                    services: service_state(&started),
+                    services: service_state(&stopped, &started),
                 })
             }
         };
@@ -211,14 +210,21 @@ impl Switcher<'_> {
             Ok(()) => Ok(Switched {
                 warning: replaced.warning,
             }),
-            Err(fault) => Err(self.roll_back(jobs, fault, replaced.original.as_deref())),
+            Err(fault) => Err(self.roll_back(&stopped, fault, replaced.original.as_deref())),
         }
     }
 
     /// 啟動後才發現失敗：再停一次、還原、啟動。停不下來就不改檔（執行中的 RustDesk 會覆寫），
     /// 回報內容不確定。
-    fn roll_back(&self, jobs: &Jobs, fault: Fault, original: Option<&[u8]>) -> Failure {
-        let config = match self.stop_all(jobs) {
+    fn roll_back(&self, jobs: &[Job], fault: Fault, original: Option<&[u8]>) -> Failure {
+        let unloaded = jobs.iter().try_for_each(|job| {
+            if self.is_loaded(job)? {
+                self.unload(job)
+            } else {
+                Ok(())
+            }
+        });
+        let config = match unloaded {
             Ok(()) => self.restore(original),
             Err(_) => ConfigState::Unknown,
         };
@@ -226,7 +232,7 @@ impl Switcher<'_> {
         Failure {
             fault,
             config,
-            services: service_state(&started),
+            services: service_state(jobs, &started),
         }
     }
 
@@ -236,15 +242,21 @@ impl Switcher<'_> {
             .map_err(|e| Fault::new(Code::LaunchdQuery, format!("{}: {e}", job.target())))
     }
 
-    fn stop_all(&self, jobs: &Jobs) -> Result<(), Fault> {
-        jobs.stop_order().into_iter().try_for_each(|j| self.stop(j))
+    /// 依序停止。每個工作在停止之前先記進 `stopped`，中途失敗時才知道哪些要重新啟動。
+    /// 檢查之後才被別人停止的工作不記入，也就不會由我們啟動。
+    fn stop_all(&self, jobs: &[Job], stopped: &mut Vec<Job>) -> Result<(), Fault> {
+        for job in jobs {
+            if !self.is_loaded(job)? {
+                return Err(stopped_by_others(job));
+            }
+            stopped.push(*job);
+            self.unload(job)?;
+        }
+        Ok(())
     }
 
     /// bootout 的結束碼不可靠（可能回報「進行中」），以查詢到的狀態為準。
-    fn stop(&self, job: &Job) -> Result<(), Fault> {
-        if !self.is_loaded(job)? {
-            return Ok(());
-        }
+    fn unload(&self, job: &Job) -> Result<(), Fault> {
         let result = self.launchd.bootout(job);
         for _ in 0..STOP_CHECKS {
             if !self.is_loaded(job)? {
@@ -259,14 +271,17 @@ impl Switcher<'_> {
         ))
     }
 
-    /// 啟動所有工作，直到連續數次確認都已載入。bootout 剛結束時 bootstrap 可能暫時失敗，
+    /// 啟動 `jobs`（順序與停止相反），直到連續數次確認都已載入。bootout 剛結束時 bootstrap 可能暫時失敗，
     /// 所以每一輪都重試；一個工作失敗不影響另一個。
-    fn start_all(&self, jobs: &Jobs) -> Result<(), Fault> {
+    fn start_all(&self, jobs: &[Job]) -> Result<(), Fault> {
+        if jobs.is_empty() {
+            return Ok(());
+        }
         let mut stable = 0;
         let mut last = String::from("not stable");
         for _ in 0..START_ROUNDS {
             let mut all = true;
-            for job in jobs.start_order() {
+            for job in jobs.iter().rev() {
                 if matches!(self.launchd.is_loaded(job), Ok(true)) {
                     continue;
                 }
@@ -376,8 +391,16 @@ impl Switcher<'_> {
     }
 }
 
-fn service_state(started: &Result<(), Fault>) -> ServiceState {
+fn stopped_by_others(job: &Job) -> Fault {
+    Fault::new(
+        Code::ServiceStopped,
+        format!("{} is not running; not starting it", job.target()),
+    )
+}
+
+fn service_state(stopped: &[Job], started: &Result<(), Fault>) -> ServiceState {
     match started {
+        Ok(()) if stopped.is_empty() => ServiceState::Untouched,
         Ok(()) => ServiceState::Running,
         Err(_) => ServiceState::Unconfirmed,
     }
@@ -425,6 +448,7 @@ mod tests {
             app: sys,
             pause: sys,
             stamp: sys,
+            begin: &|| sys.begin(),
         }
         .run(uid(), id)
     }
@@ -541,8 +565,9 @@ mod tests {
             .iter()
             .position(|e| e == "codesign /Applications/RustDesk.app")
             .unwrap();
-        assert_eq!(events[check + 1], format!("print {AGENT}"));
-        assert_eq!(events[check + 2], format!("bootout {AGENT}"));
+        assert_eq!(events[check + 1], "begin");
+        assert_eq!(events[check + 2], format!("print {AGENT}"));
+        assert_eq!(events[check + 3], format!("bootout {AGENT}"));
     }
 
     #[test]
@@ -585,14 +610,46 @@ mod tests {
         assert!(now.starts_with("serial = 7\n"), "{now}");
     }
 
-    /// 先前中斷而沒有在執行的工作，切換後也要啟動。
+    /// 管理員停止的服務：不切換，也不替他啟動。
     #[test]
-    fn starts_jobs_that_were_not_running() {
+    fn does_not_start_a_service_that_was_stopped() {
         let sys = installed();
-        sys.unload_all();
+        sys.unload(SERVICE);
+        assert_rejected(&sys, Code::ServiceStopped);
+        assert!(!sys.is_running(SERVICE));
+        sys.unload(AGENT);
+        assert_rejected(&sys, Code::ServiceStopped);
+    }
+
+    /// 只有代理程式沒有在執行：照常切換，但不啟動它；定義檔也不需要存在。
+    #[test]
+    fn does_not_start_an_agent_that_was_not_running() {
+        let sys = installed();
+        sys.unload(AGENT);
+        sys.delete(paths::AGENT_PLIST);
         switch(&sys, &target().id()).unwrap();
-        assert!(sys.all_loaded());
-        assert!(!sys.changes().iter().any(|e| e.starts_with("bootout")));
+        assert!(sys.is_running(SERVICE));
+        assert!(!sys.is_running(AGENT));
+        assert!(!sys.changes().contains(&format!("bootstrap {AGENT}")));
+    }
+
+    /// 檢查通過之後、停止之前才被管理員停止：仍不可由我們啟動。
+    #[test]
+    fn does_not_start_a_job_stopped_during_the_checks() {
+        for (job, services) in [
+            (AGENT, ServiceState::Untouched),
+            (SERVICE, ServiceState::Running),
+        ] {
+            let sys = installed();
+            sys.unload_at_begin(job);
+            let f = switch(&sys, &target().id()).unwrap_err();
+            assert_eq!(f.fault.code, Code::ServiceStopped);
+            assert_eq!(f.services, services);
+            assert!(!sys.is_running(job));
+            let other = if job == AGENT { SERVICE } else { AGENT };
+            assert!(sys.is_running(other));
+            assert_eq!(sys.get(CONFIG).as_deref(), Some(OLD_CONFIG));
+        }
     }
 
     #[test]
@@ -686,21 +743,35 @@ mod tests {
         assert!(sys.all_loaded());
     }
 
-    /// 窮舉：讓流程中的每一個操作輪流失敗一次。不論失敗在哪裡，工作最後都要在執行中，
-    /// 而且設定檔不是新的（成功）就是原本的（失敗）。
+    /// 窮舉：讓流程中的每一個操作輪流失敗一次。不論失敗在哪裡，原本在執行的工作最後都要在
+    /// 執行中、原本沒有執行的維持原狀，而且設定檔不是新的（成功）就是原本的（失敗）。
     #[test]
     fn any_single_failure_leaves_services_running_and_config_consistent() {
-        let clean = installed();
+        for agent in [true, false] {
+            check_every_single_failure(&|| {
+                let sys = installed();
+                if !agent {
+                    sys.unload(AGENT);
+                }
+                sys
+            });
+        }
+    }
+
+    fn check_every_single_failure(setup: &dyn Fn() -> FakeSystem) {
+        let clean = setup();
+        let running = [AGENT, SERVICE].map(|j| clean.is_running(j));
         switch(&clean, &target().id()).unwrap();
         let total = clean.event_count();
-        assert!(total > 20, "{total}");
+        assert!(total > 15, "{total}");
         for n in 0..total {
             for after_effect in [false, true] {
-                let sys = installed();
+                let sys = setup();
                 sys.fail_nth(n, after_effect);
                 let result = switch(&sys, &target().id());
                 let context = format!("第 {n} 步 {:?}：{result:?}", sys.event(n));
-                assert!(sys.all_loaded(), "{context}");
+                let now = [AGENT, SERVICE].map(|j| sys.is_running(j));
+                assert_eq!(now, running, "{context}");
                 match result {
                     Ok(_) => {
                         let now = sys.get(CONFIG);

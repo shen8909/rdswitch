@@ -62,6 +62,7 @@ fn dispatch(
     let admin = Admin {
         files: ports.files,
         sudoers: ports.sudoers,
+        pause: ports.pause,
     };
     let with_id = |id: &ServerId| Success {
         id: Some(id.to_string()),
@@ -78,6 +79,7 @@ fn dispatch(
                 app: ports.app,
                 pause: ports.pause,
                 stamp: ports.stamp,
+                begin: &|| {},
             }
             .run(caller, &id)?;
             Ok(Success {

@@ -8,19 +8,21 @@
 use super::approved::{self, ApprovedList};
 use super::fault::{Code, Fault};
 use super::paths;
-use super::ports::{InstallFiles, SudoersCheck};
+use super::ports::{Held, InstallFiles, Pause, SudoersCheck};
 use super::request::Uid;
 use super::server::{Server, ServerId};
 use super::switch::lock_fault;
 use std::cell::RefCell;
 use std::io;
+use std::time::Duration;
 
 /// 小工具執行檔的大小上限。
 const MAX_HELPER: u64 = 32 * 1024 * 1024;
 const HELPER_MODE: u32 = 0o755;
 const SUDOERS_MODE: u32 = 0o440;
-const DATA_DIR_MODE: u32 = 0o755;
-const BACKUP_DIR_MODE: u32 = 0o700;
+/// 解除安裝等待進行中的切換：每半秒試一次，最多一分鐘。
+const LOCK_TRIES: u32 = 120;
+const LOCK_INTERVAL: Duration = Duration::from_millis(500);
 
 /// 安裝時對核准清單做了什麼，讓介面能提醒使用者重新核准。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -33,11 +35,12 @@ pub enum ListOutcome {
     Reset,
 }
 
-/// 免密碼規則。結尾的 `""` 代表不可帶任何參數；`#<uid>` 直接指定使用者，不受改名影響。
+/// 免密碼規則。結尾的 `""` 代表不可帶任何參數；`#<uid>` 直接指定使用者，不受改名影響；
+/// `NOSETENV` 讓呼叫者即使在其他設定放寬時也不能指定環境變數。
 pub fn sudoers_rule(uid: Uid) -> String {
     format!(
         "# Managed by rdswitch. See docs/adr/0001 in the rdswitch repository.\n\
-         #{uid} ALL=(root) NOPASSWD: {} \"\"\n",
+         #{uid} ALL=(root) NOPASSWD: NOSETENV: {} \"\"\n",
         paths::HELPER
     )
 }
@@ -45,6 +48,7 @@ pub fn sudoers_rule(uid: Uid) -> String {
 pub struct Admin<'a> {
     pub files: &'a dyn InstallFiles,
     pub sudoers: &'a dyn SudoersCheck,
+    pub pause: &'a dyn Pause,
 }
 
 impl Admin<'_> {
@@ -58,10 +62,10 @@ impl Admin<'_> {
             .filter(|data| !data.is_empty())
             .ok_or_else(|| Fault::new(Code::StagedInvalid, "staged helper is missing or empty"))?;
         self.files
-            .ensure_dir(paths::DATA_DIR, DATA_DIR_MODE)
+            .ensure_dir(paths::DATA_DIR, paths::DATA_DIR_MODE)
             .map_err(step("create data directory"))?;
         self.files
-            .ensure_dir(paths::BACKUP_DIR, BACKUP_DIR_MODE)
+            .ensure_dir(paths::BACKUP_DIR, paths::PRIVATE_DIR_MODE)
             .map_err(step("create backup directory"))?;
         let _lock = self.files.lock(paths::LOCK).map_err(lock_fault)?;
 
@@ -76,17 +80,15 @@ impl Admin<'_> {
         Ok(outcome)
     }
 
-    /// 官方預設在安裝時一併核准；同一位使用者先前核准的項目保留。
+    /// 新的清單一併核准官方預設。升級時同一位使用者的清單原封不動：管理員移除過的項目
+    /// （包括官方預設）不可被默默加回去。
     fn prepare_list(&self, uid: Uid) -> Result<ListOutcome, Fault> {
-        let fresh = || ApprovedList::new(uid);
-        let (mut list, outcome) = match approved::load(self.files) {
-            Ok(list) if list.uid() == uid => (list, ListOutcome::Kept),
-            Ok(_) => (fresh(), ListOutcome::Reset),
-            Err(f) if f.code == Code::NotInstalled => (fresh(), ListOutcome::Created),
-            Err(_) => (fresh(), ListOutcome::Reset),
+        let outcome = match approved::load(self.files) {
+            Ok(list) if list.uid() == uid => return Ok(ListOutcome::Kept),
+            Err(f) if f.code == Code::NotInstalled => ListOutcome::Created,
+            Ok(_) | Err(_) => ListOutcome::Reset,
         };
-        list.add(Server::official_default())?;
-        approved::save(self.files, &list)?;
+        approved::save(self.files, &ApprovedList::new(uid))?;
         Ok(outcome)
     }
 
@@ -127,29 +129,33 @@ impl Admin<'_> {
         approved::save(self.files, &list)
     }
 
-    /// 移除小工具建立的所有東西（含設定檔備份，其中可能有敏感選項）。可重複執行；
-    /// 某一項失敗仍繼續其餘項目，最後回報第一個錯誤。
+    /// 移除小工具與它建立的檔案（含設定檔備份，其中可能有敏感選項），但保留稽核紀錄。
+    /// 可重複執行；規則刪除之後，某一項失敗仍繼續其餘項目，最後回報第一個錯誤。
     pub fn uninstall(&self) -> Result<(), Fault> {
-        // 切換進行中就不移除；資料夾已不存在（重複執行）則不需要鎖
-        let _lock = match self.files.lock(paths::LOCK) {
-            Ok(held) => Some(held),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
-            Err(e) => return Err(lock_fault(e)),
+        let failed = |what: &str, e: io::Error| {
+            Fault::new(Code::UninstallFailed, format!("remove {what}: {e}"))
         };
+        let revoke = || {
+            self.files
+                .remove(paths::SUDOERS)
+                .map_err(|e| failed(paths::SUDOERS, e))
+        };
+        // 不等鎖就先刪規則：否則呼叫者只要不斷切換，就能一直佔住鎖而無法解除安裝。
+        // 刪不掉就什麼都不動：免密碼規則還在時，它指向的路徑不可空出來。
+        revoke()?;
+
         let mut first = None;
         let mut note = |what: &str, r: io::Result<()>| {
             if let Err(e) = r {
-                first.get_or_insert_with(|| {
-                    Fault::new(Code::UninstallFailed, format!("remove {what}: {e}"))
-                });
+                first.get_or_insert_with(|| failed(what, e));
             }
         };
-        for path in [
-            paths::SUDOERS,
-            paths::HELPER,
-            paths::HELPER_STAGED,
-            paths::APPROVED,
-        ] {
+        // 清單也先刪：已經通過 sudo、還在等 stdin 的行程就無法再開始切換
+        note(paths::APPROVED, self.files.remove(paths::APPROVED));
+        let _lock = self.wait_for_lock()?;
+        revoke()?; // 等待期間可能有另一個安裝剛寫入規則
+
+        for path in [paths::HELPER, paths::HELPER_STAGED, paths::APPROVED] {
             note(path, self.files.remove(path));
         }
         match self.files.list(paths::BACKUP_DIR) {
@@ -164,8 +170,31 @@ impl Admin<'_> {
         }
         note(paths::BACKUP_DIR, self.files.remove_dir(paths::BACKUP_DIR));
         note(paths::LOCK, self.files.remove(paths::LOCK));
-        note(paths::DATA_DIR, self.files.remove_dir(paths::DATA_DIR));
+        // 稽核紀錄還在裡面時，資料夾本來就刪不掉
+        let data_dir = match self.files.remove_dir(paths::DATA_DIR) {
+            Err(e) if e.kind() == io::ErrorKind::DirectoryNotEmpty => Ok(()),
+            other => other,
+        };
+        note(paths::DATA_DIR, data_dir);
         first.map_or(Ok(()), Err)
+    }
+
+    /// 等進行中的切換結束，最多一分鐘。資料夾已不存在（重複執行）則不需要鎖。
+    fn wait_for_lock(&self) -> Result<Option<Box<dyn Held>>, Fault> {
+        for _ in 0..LOCK_TRIES {
+            match self.files.lock(paths::LOCK) {
+                Ok(held) => return Ok(Some(held)),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    self.pause.pause(LOCK_INTERVAL);
+                }
+                Err(e) => return Err(lock_fault(e)),
+            }
+        }
+        Err(Fault::new(
+            Code::Busy,
+            "a switch is still running; the sudoers rule is already removed",
+        ))
     }
 }
 
@@ -179,6 +208,7 @@ mod tests {
         Admin {
             files: sys,
             sudoers: sys,
+            pause: sys,
         }
     }
 
@@ -194,7 +224,9 @@ mod tests {
         let rules: Vec<&str> = text.lines().filter(|l| !l.starts_with("# ")).collect();
         assert_eq!(
             rules,
-            [r##"#501 ALL=(root) NOPASSWD: /Library/PrivilegedHelperTools/rdswitch-helper """##]
+            [
+                r##"#501 ALL=(root) NOPASSWD: NOSETENV: /Library/PrivilegedHelperTools/rdswitch-helper """##
+            ]
         );
         assert!(text.ends_with('\n'));
         assert!(text.is_ascii());
@@ -287,6 +319,13 @@ mod tests {
         assert_eq!(admin(&sys).install(uid()).unwrap(), ListOutcome::Kept);
         assert!(approved::load(&sys).unwrap().find(&extra.id()).is_some());
 
+        // 管理員移除過官方預設：升級不可把它加回去
+        let default = Server::official_default().id();
+        admin(&sys).remove(&default).unwrap();
+        sys.put(paths::HELPER_STAGED, b"helper v3");
+        assert_eq!(admin(&sys).install(uid()).unwrap(), ListOutcome::Kept);
+        assert!(approved::load(&sys).unwrap().find(&default).is_none());
+
         sys.put(paths::HELPER_STAGED, b"helper v2");
         let other = Uid::new(502).unwrap();
         assert_eq!(admin(&sys).install(other).unwrap(), ListOutcome::Reset);
@@ -370,11 +409,71 @@ mod tests {
         assert_eq!(sys.get(paths::APPROVED), None);
     }
 
+    fn fully_installed() -> FakeSystem {
+        let sys = staged();
+        admin(&sys).install(uid()).unwrap();
+        sys.clear_events();
+        sys
+    }
+
+    /// 規則還在時，小工具的路徑不可空出來；其他東西也都不動，修好原因後可以重來。
+    #[test]
+    fn uninstall_stops_when_the_rule_cannot_be_removed() {
+        let sys = fully_installed();
+        let before = sys.snapshot();
+        sys.fail_always(&format!("remove {}", paths::SUDOERS));
+        let f = admin(&sys).uninstall().unwrap_err();
+        assert_eq!(f.code, Code::UninstallFailed);
+        assert_eq!(sys.snapshot(), before);
+        assert_eq!(sys.changes(), [format!("remove {}", paths::SUDOERS)]);
+    }
+
+    /// 呼叫者一直佔住鎖也擋不住規則被刪除；等待有期限。
+    #[test]
+    fn uninstall_revokes_access_even_if_the_lock_is_never_released() {
+        let sys = fully_installed();
+        let held = sys.lock(paths::LOCK).unwrap();
+        assert_eq!(admin(&sys).uninstall().unwrap_err().code, Code::Busy);
+        assert_eq!(sys.get(paths::SUDOERS), None);
+        assert_eq!(sys.get(paths::APPROVED), None);
+        assert!(sys.get(paths::HELPER).is_some()); // 可能還有行程在使用
+        drop(held);
+        admin(&sys).uninstall().unwrap();
+        assert_eq!(sys.get(paths::HELPER), None);
+    }
+
     #[test]
     fn uninstall_waits_for_a_running_switch() {
-        let sys = FakeSystem::installed(&[]);
-        let _held = sys.lock(paths::LOCK).unwrap();
-        assert_eq!(admin(&sys).uninstall().unwrap_err().code, Code::Busy);
-        assert_eq!(sys.changes(), Vec::<String>::new());
+        let sys = fully_installed();
+        sys.busy_for(3);
+        admin(&sys).uninstall().unwrap();
+        assert_eq!(sys.get(paths::HELPER), None);
+    }
+
+    /// 等鎖期間另一個安裝寫入了規則：要再刪一次，刪不掉就保留小工具。
+    #[test]
+    fn uninstall_removes_a_rule_written_while_waiting() {
+        for fails in [false, true] {
+            let sys = fully_installed();
+            sys.busy_for(1);
+            sys.put_on_pause(paths::SUDOERS, b"rule");
+            if fails {
+                sys.fail_from(&format!("remove {}", paths::SUDOERS), 1);
+            }
+            assert_eq!(admin(&sys).uninstall().is_err(), fails);
+            assert_eq!(sys.get(paths::SUDOERS).is_some(), fails);
+            assert_eq!(sys.get(paths::HELPER).is_some(), fails);
+        }
+    }
+
+    /// 解除安裝不可成為清掉稽核紀錄的方法。
+    #[test]
+    fn uninstall_keeps_the_audit_log() {
+        let sys = fully_installed();
+        sys.ensure_dir(paths::LOG_DIR, 0o700).unwrap();
+        let log = format!("{}/audit_rCURRENT.log", paths::LOG_DIR);
+        sys.put(&log, b"{}\n");
+        admin(&sys).uninstall().unwrap();
+        assert!(sys.get(&log).is_some());
     }
 }

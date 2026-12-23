@@ -66,9 +66,15 @@ pub struct FakeSystem {
     dying: RefCell<BTreeMap<String, u32>>,
     slow: Cell<u32>,
     locked: Rc<Cell<bool>>,
+    /// 下一次等待時出現的檔案（另一個行程寫入的）。
+    on_pause: RefCell<Option<(String, Vec<u8>)>>,
+    /// 接下來幾次取鎖會回報忙碌。
+    busy: Cell<u32>,
     events: RefCell<Vec<String>>,
     rules: RefCell<Vec<Rule>>,
     nth: Cell<Option<(usize, bool)>>,
+    /// `begin` 時（檢查之後、停止之前）被管理員停止的工作。
+    unload_at_begin: Cell<Option<&'static str>>,
     /// None 代表官方簽署。
     app: Cell<Option<AppTrust>>,
     on_bootout: RefCell<Option<Vec<u8>>>,
@@ -160,8 +166,29 @@ impl FakeSystem {
         self.is_running(AGENT) && self.is_running(SERVICE)
     }
 
-    pub fn unload_all(&self) {
-        self.loaded.borrow_mut().clear();
+    /// 管理員停止了某個工作。
+    pub fn unload(&self, job: &str) {
+        self.loaded.borrow_mut().remove(job);
+    }
+
+    pub fn put_on_pause(&self, path: &str, data: &[u8]) {
+        *self.on_pause.borrow_mut() = Some((path.into(), data.to_vec()));
+    }
+
+    pub fn busy_for(&self, tries: u32) {
+        self.busy.set(tries);
+    }
+
+    pub fn unload_at_begin(&self, job: &'static str) {
+        self.unload_at_begin.set(Some(job));
+    }
+
+    /// 給 `Switcher::begin` 使用。
+    pub fn begin(&self) {
+        self.events.borrow_mut().push("begin".into());
+        if let Some(job) = self.unload_at_begin.get() {
+            self.unload(job);
+        }
     }
 
     pub fn clear_events(&self) {
@@ -325,6 +352,10 @@ impl RootFiles for FakeSystem {
     fn lock(&self, path: &str) -> io::Result<Box<dyn Held>> {
         let fate = self.op(format!("lock {path}"))?;
         self.need_parent(path)?;
+        if self.busy.get() > 0 {
+            self.busy.set(self.busy.get() - 1);
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
         if self.locked.replace(true) {
             return Err(io::ErrorKind::WouldBlock.into());
         }
@@ -343,7 +374,10 @@ impl InstallFiles for FakeSystem {
 
     fn remove_dir(&self, path: &str) -> io::Result<()> {
         let fate = self.op(format!("rmdir {path}"))?;
-        if !self.names(path).is_empty() {
+        let prefix = format!("{path}/");
+        let used = self.files.borrow().keys().any(|p| p.starts_with(&prefix))
+            || self.dirs.borrow().iter().any(|d| d.starts_with(&prefix));
+        if used {
             return Err(io::ErrorKind::DirectoryNotEmpty.into());
         }
         self.dirs.borrow_mut().remove(path);
@@ -430,7 +464,11 @@ impl SudoersCheck for FakeSystem {
 }
 
 impl Pause for FakeSystem {
-    fn pause(&self, _: Duration) {}
+    fn pause(&self, _: Duration) {
+        if let Some((path, data)) = self.on_pause.take() {
+            self.put(&path, &data);
+        }
+    }
 }
 
 impl Stamp for FakeSystem {
