@@ -97,3 +97,10 @@ jobs:
       # 這裡跑的是單元測試與其餘整合測試。
       - name: cargo test
         run: cargo test --locked --manifest-path src-tauri/Cargo.toml
+
+      # root 小工具只在 macOS 使用、預設不建置，上面的步驟不會編譯到它的執行檔
+      - name: macOS root 小工具（clippy 與編譯）
+        if: matrix.label == 'macOS'
+        run: |
+          cargo clippy --locked --manifest-path src-tauri/Cargo.toml --features macos-helper --bin rdswitch-helper -- -D warnings
+          cargo build --locked --manifest-path src-tauri/Cargo.toml --features macos-helper --bin rdswitch-helper
