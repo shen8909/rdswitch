@@ -5,6 +5,7 @@
 //! 可以用假資料測試每一種失敗的時機。
 
 use crate::i18n::{tr, trf};
+use crate::logging;
 
 /// 一組（選項名稱, 值）；空字串代表官方預設。
 pub type Options<'a> = [(&'a str, &'a str)];
@@ -78,11 +79,14 @@ pub fn verify(
     Ok(())
 }
 
-/// 讀回的值與預期不符的錯誤訊息。
+/// 讀回的值與預期不符的錯誤訊息：畫面顯示兩個值，日誌只記選項名稱。
 pub fn mismatch(key: &str, now: &str, expected: &str) -> String {
-    trf(
-        "err.mismatch",
-        &[("field", key), ("now", now), ("expected", expected)],
+    logging::hide_message(
+        trf(
+            "err.mismatch",
+            &[("field", key), ("now", now), ("expected", expected)],
+        ),
+        format!("{key} 讀回的值與預期不符"),
     )
 }
 
@@ -92,6 +96,18 @@ pub fn with_rollback(cause: &str, rollback: Result<(), String>) -> String {
         Ok(()) => trf("err.rolled_back", &[("err", cause)]),
         Err(e) => trf("err.rollback_failed", &[("err", cause), ("detail", &e)]),
     }
+}
+
+/// 還原執行完畢：留下操作紀錄，並回傳併入還原結果的錯誤訊息（見 `with_rollback`）。
+/// `target` 是被還原的設定（`user` 或 `service`，與備份的標籤一致）；
+/// 還原發生在切換的操作範圍內，以 correlation ID 對應到那次切換。
+pub fn finish_rollback(target: &str, cause: &str, rollback: Result<(), String>) -> String {
+    const ACTION: &str = "profile.rollback";
+    match &rollback {
+        Ok(()) => logging::audit(ACTION, target, logging::Outcome::Success),
+        Err(e) => logging::failure(ACTION, target, e),
+    }
+    with_rollback(cause, rollback)
 }
 
 /// 把所有選項寫成 `values`，再讀回驗證。`keep_going`：寫入失敗後是否繼續寫其餘選項
@@ -123,7 +139,7 @@ pub fn switch(store: &dyn OptionStore, target: &Options) -> Result<(), String> {
         .collect::<Result<Vec<_>, _>>()?;
     write_all(store, target, false).map_err(|cause| {
         let old: Vec<(&str, &str)> = old.iter().map(|(k, v)| (*k, v.as_str())).collect();
-        with_rollback(&cause, write_all(store, &old, true))
+        finish_rollback("service", &cause, write_all(store, &old, true))
     })
 }
 
@@ -240,6 +256,30 @@ mod tests {
             let e = switch(&f, &target()).unwrap_err();
             assert!(e.contains(key), "{key}: {e}");
             assert_eq!(f.now(), OLD, "{key}");
+        }
+    }
+
+    /// 讀回不符的訊息含有欄位值：畫面照舊顯示，外層再包上還原結果後，日誌仍不可出現任何值。
+    #[test]
+    fn field_values_in_errors_never_reach_the_log() {
+        const OLD: [&str; 4] = ["before.test:1", "before-relay.test", "", "BeforeKey"];
+        for (key, new) in KEYS.into_iter().zip([
+            "after.test:1",
+            "after-relay.test",
+            "https://after.test",
+            "AfterKey",
+        ]) {
+            let f = Fake {
+                ignores: Some((key, new)),
+                ..Fake::with(OLD)
+            };
+            let e = switch(&f, &[(key, new)]).unwrap_err();
+            assert!(e.contains(new), "畫面訊息不變：{e}");
+            let logged = logging::sanitize(&format!("profile.switch 失敗：{e}"));
+            assert!(logged.contains(key), "{logged}");
+            for value in ["before", "Before", "after", "After"] {
+                assert!(!logged.contains(value), "{logged}");
+            }
         }
     }
 

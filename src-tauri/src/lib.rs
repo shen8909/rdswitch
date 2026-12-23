@@ -5,6 +5,7 @@ mod autostart;
 mod backup;
 mod elevate;
 mod i18n;
+mod logging;
 mod parse;
 mod platform;
 mod probe;
@@ -100,6 +101,12 @@ fn autostart_enabled(app: &AppHandle) -> bool {
 
 #[allow(unused_variables)]
 fn set_autostart_inner(app: &AppHandle, enabled: bool) -> Result<(), String> {
+    let target = if enabled { "on" } else { "off" };
+    logging::audited("autostart.set", target, || apply_autostart(app, enabled))
+}
+
+#[allow(unused_variables)]
+fn apply_autostart(app: &AppHandle, enabled: bool) -> Result<(), String> {
     #[cfg(windows)]
     {
         platform::set_autostart(enabled)
@@ -138,6 +145,9 @@ fn build_menu(app: &AppHandle, current: &Profile) -> tauri::Result<Menu<Wry>> {
         Vec::new()
     });
     load_errors.extend(settings::load().err());
+    for e in &load_errors {
+        logging::error("tray", e);
+    }
     let (favs, others): (Vec<&Profile>, Vec<&Profile>) =
         ps.iter().partition(|p| fav.contains(&p.name));
 
@@ -227,10 +237,10 @@ fn refresh_tray(app: &AppHandle) {
         match build_menu(app, &current) {
             Ok(m) => {
                 if let Err(e) = tray.set_menu(Some(m)) {
-                    eprintln!("設定系統匣選單失敗：{e}");
+                    logging::error("tray", &format!("設定系統匣選單失敗：{e}"));
                 }
             }
-            Err(e) => eprintln!("建立系統匣選單失敗：{e}"),
+            Err(e) => logging::error("tray", &format!("建立系統匣選單失敗：{e}")),
         }
         let ps = profiles::all().unwrap_or_else(|_| vec![profiles::default_profile()]);
         let what = current_label(&ps, &current);
@@ -240,7 +250,13 @@ fn refresh_tray(app: &AppHandle) {
 }
 
 fn do_switch(name: &str) -> Result<(), String> {
-    exclusive(|| profiles::apply(&profiles::find(name)?))
+    exclusive(|| {
+        logging::audited("profile.switch", name, || {
+            // 切換途中行程可能被結束，先留下「已開始」
+            logging::audit("profile.switch", name, logging::Outcome::Started);
+            profiles::apply(&profiles::find(name)?)
+        })
+    })
 }
 
 /// 在背景執行緒切換，完成後以 toast 事件通知。
@@ -256,7 +272,10 @@ fn switch_async(app: AppHandle, name: String) {
 
 fn handle_menu(app: &AppHandle, id: &str) {
     match id {
-        "quit" => app.exit(0),
+        "quit" => {
+            logging::info("app", "使用者結束程式");
+            app.exit(0)
+        }
         "manage" | "update" => show_window(app),
         "autostart" => {
             if let Err(e) = set_autostart_inner(app, !autostart_enabled(app)) {
@@ -362,8 +381,11 @@ fn get_state(app: AppHandle) -> Result<State, String> {
         platform::can_elevate_on_demand(),
     );
     let current = profiles::current();
-    let (profiles, favorites_error) =
-        build_profile_views(profiles::load_favorites(), profiles::all()?, &current);
+    let (profiles, favorites_error) = build_profile_views(
+        profiles::load_favorites(),
+        profiles::all().inspect_err(|e| logging::error("command", e))?,
+        &current,
+    );
     Ok(State {
         platform: std::env::consts::OS,
         elevated,
@@ -391,21 +413,36 @@ fn save_profile(
     if profile.name.is_empty() {
         return Err(tr("err.name_required"));
     }
-    exclusive(|| profiles::save_as(old_name.as_deref(), profile))?;
+    // 只記名稱（改名時含原名稱），不記任何欄位值
+    let (action, target) = match old_name.as_deref() {
+        None => ("profile.create", profile.name.clone()),
+        Some(old) if old == profile.name => ("profile.update", profile.name.clone()),
+        Some(old) => ("profile.update", format!("{old} -> {}", profile.name)),
+    };
+    exclusive(|| {
+        logging::audited(action, &target, || {
+            profiles::save_as(old_name.as_deref(), profile)
+        })
+    })?;
     refresh_tray(&app);
     Ok(())
 }
 
 #[tauri::command(async)]
 fn delete_profile(app: AppHandle, name: String) -> Result<(), String> {
-    exclusive(|| profiles::delete(&name))?;
+    exclusive(|| logging::audited("profile.delete", &name, || profiles::delete(&name)))?;
     refresh_tray(&app);
     Ok(())
 }
 
 #[tauri::command(async)]
 fn set_favorite(app: AppHandle, name: String, favorite: bool) -> Result<(), String> {
-    exclusive(|| profiles::set_favorite(&name, favorite))?;
+    let action = if favorite {
+        "profile.favorite"
+    } else {
+        "profile.unfavorite"
+    };
+    exclusive(|| logging::audited(action, &name, || profiles::set_favorite(&name, favorite)))?;
     refresh_tray(&app);
     Ok(())
 }
@@ -445,8 +482,10 @@ fn set_language(app: AppHandle, lang: String) -> Result<(), String> {
         return Err(format!("unsupported language: {lang}"));
     }
     exclusive(|| {
-        settings::save(&settings::Settings {
-            language: lang.clone(),
+        logging::audited("settings.language", &lang, || {
+            settings::save(&settings::Settings {
+                language: lang.clone(),
+            })
         })
     })?;
     i18n::set(i18n::resolve(&lang));
@@ -457,7 +496,9 @@ fn set_language(app: AppHandle, lang: String) -> Result<(), String> {
 /// 手動檢查更新。
 #[tauri::command]
 async fn check_update(app: AppHandle) -> Result<updater::UpdateCheck, String> {
-    let r = updater::check(&app).await?;
+    let r = updater::check(&app)
+        .await
+        .inspect_err(|e| logging::error("updater", e))?;
     refresh_tray(&app); // 選單最上方的「有新版本」要跟著更新
     Ok(r)
 }
@@ -465,7 +506,17 @@ async fn check_update(app: AppHandle) -> Result<updater::UpdateCheck, String> {
 /// 使用者按「立即更新」後才會呼叫：下載、驗證簽章、安裝並重新啟動。
 #[tauri::command]
 async fn install_update(app: AppHandle) -> Result<(), String> {
-    updater::install(&app).await
+    // Windows 的安裝程式會直接結束本行程，所以開始前就先記一筆
+    let id = logging::new_correlation_id();
+    let version = updater::pending_info(&app)
+        .map(|u| u.version)
+        .unwrap_or_default();
+    logging::in_scope(&id, || {
+        logging::audit("update.install", &version, logging::Outcome::Started)
+    });
+    updater::install(&app)
+        .await
+        .inspect_err(|e| logging::in_scope(&id, || logging::failure("update.install", &version, e)))
 }
 
 #[tauri::command]
@@ -476,6 +527,7 @@ fn set_autostart(app: AppHandle, enabled: bool) -> Result<(), String> {
 }
 
 pub fn run() {
+    logging::install_panic_hook();
     // 設定檔損毀時仍要能啟動：先跟隨系統語言，錯誤由系統匣選單顯示（見 build_menu）
     i18n::set(i18n::resolve(
         &settings::load().unwrap_or_default().language,
@@ -519,6 +571,10 @@ pub fn run() {
         })
         .setup(|app| {
             let handle = app.handle().clone();
+            logging::info(
+                "app",
+                &format!("程式啟動，版本 {}", app.package_info().version),
+            );
             let menu = build_menu(&handle, &profiles::current())?;
             TrayIconBuilder::with_id(TRAY_ID)
                 .icon(app.default_window_icon().expect("missing app icon").clone())

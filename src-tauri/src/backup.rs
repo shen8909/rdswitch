@@ -7,11 +7,12 @@
 //!   檔案一律透過已開啟的 `SecureDir` 建立，不以路徑重新解析資料夾。
 //!
 //! 備份成功寫入後，只保留最新的 `MAX_BACKUPS` 份：依檔名中的時間判斷新舊，只刪除符合本程式
-//! 命名格式的一般檔案；清理失敗只記錄，不影響切換。
+//! 命名格式的一般檔案；清理留下操作紀錄（只記份數），失敗不影響切換。
 //!
 //! 時間、亂數與保留份數由呼叫端注入，方便測試。
 
 use crate::i18n::trf;
+use crate::logging;
 use crate::platform::{securefs, CONFIG_NAME};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -83,6 +84,25 @@ pub fn unix_now() -> u64 {
         .unwrap_or_default()
 }
 
+/// 清理舊備份的操作紀錄名稱。
+const PRUNE: &str = "backup.prune";
+
+/// 清理沒有全部完成：已刪除的份數與第一個錯誤。
+#[derive(Debug)]
+struct PruneFailed {
+    deleted: usize,
+    error: String,
+}
+
+impl From<io::Error> for PruneFailed {
+    fn from(e: io::Error) -> Self {
+        Self {
+            deleted: 0,
+            error: e.to_string(),
+        }
+    }
+}
+
 /// 備份寫入器。
 pub struct Writer<'a> {
     pub dir: &'a Path,
@@ -134,25 +154,39 @@ impl Writer<'_> {
                 Err(e2) => self.err(&path, format!("{e}; cleanup failed: {e2}")),
             });
         }
-        if let Err(e) = self.prune(&dir, &name) {
-            eprintln!("清理舊備份失敗：{e}"); // 新備份已寫好，不影響切換
+        // 新備份已寫好，清理失敗只留下紀錄，不影響切換
+        match self.prune(&dir, &name) {
+            Ok(0) => {}
+            Ok(n) => logging::audit(PRUNE, &format!("deleted={n}"), logging::Outcome::Success),
+            Err(f) => logging::failure(PRUNE, &format!("deleted={}", f.deleted), &f.error),
         }
         Ok(path)
     }
 
-    /// 刪除超過保留份數的舊備份。某一份刪不掉時仍繼續處理其餘的，最後回報第一個錯誤。
-    fn prune(&self, dir: &securefs::SecureDir, newest: &str) -> io::Result<()> {
+    /// 刪除超過保留份數的舊備份，回傳刪除的份數。某一份刪不掉時仍繼續處理其餘的，
+    /// 最後回報第一個錯誤。
+    fn prune(&self, dir: &securefs::SecureDir, newest: &str) -> Result<usize, PruneFailed> {
         // 這裡只取得檔名；刪除一律相對於已開啟的資料夾，且只刪一般檔案
         let names = std::fs::read_dir(self.dir)?
             .filter_map(|entry| entry.map(|e| e.file_name().into_string().ok()).transpose())
             .collect::<io::Result<Vec<String>>>()?;
-        let mut first_error = None;
+        let (mut deleted, mut first_error) = (0, None);
         for name in expired(names, newest, self.keep) {
-            if let Err(e) = dir.remove_regular_file(&name) {
-                first_error.get_or_insert(e);
+            match dir.remove_regular_file(&name) {
+                Ok(true) => deleted += 1,
+                Ok(false) => {} // 不是一般檔案，刻意不動
+                Err(e) => {
+                    first_error.get_or_insert(e);
+                }
             }
         }
-        first_error.map_or(Ok(()), Err)
+        match first_error {
+            None => Ok(deleted),
+            Some(e) => Err(PruneFailed {
+                deleted,
+                error: e.to_string(),
+            }),
+        }
     }
 }
 
@@ -324,6 +358,24 @@ mod tests {
         assert_eq!(left.len(), MAX_BACKUPS);
         assert!(dir.join("notes.txt").exists());
         assert!(dir.join("0-user-RustDesk2.toml").join("sub").is_dir());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// 操作紀錄用的份數：只計真的刪掉的，略過的不是一般檔案不算。
+    #[test]
+    fn prune_reports_how_many_files_were_deleted() {
+        let dir = temp_dir("prune-count");
+        fs::create_dir_all(&dir).unwrap();
+        for ts in 1..=3 {
+            fs::write(dir.join(format!("{ts}-user-RustDesk2.toml")), "old").unwrap();
+        }
+        fs::create_dir_all(dir.join("0-user-RustDesk2.toml")).unwrap();
+        let guard = securefs::prepare_private_dir(&dir, false).unwrap();
+        let prune = |keep| writer_at(&dir, &|| 9, keep).prune(&guard, "3-user-RustDesk2.toml");
+        assert_eq!(prune(2).unwrap(), 1);
+        assert_eq!(prune(1).unwrap(), 1);
+        assert_eq!(prune(1).unwrap(), 0);
+        drop(guard);
         let _ = fs::remove_dir_all(&dir);
     }
 

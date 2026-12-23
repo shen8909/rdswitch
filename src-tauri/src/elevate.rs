@@ -1,6 +1,7 @@
 //! 提升權限執行 `rustdesk --option` 的指令組裝與結果解析。
 //!
-//! 這裡全是純函式、不判斷作業系統、不啟動行程，方便測試；實際呼叫 pkexec 在 platform.rs。
+//! 這裡不判斷作業系統、不啟動行程，方便測試；實際呼叫 pkexec 在 platform.rs。
+//! 除了 `describe_failure` 會登記日誌遮蔽與還原的操作紀錄，其餘都是純函式。
 //! （macOS 暫不支援提權切換，見 `platform::ensure_service_switch_supported`。）
 //!
 //! 安全重點：值會被放進 shell 腳本，由系統以 root 身分執行。
@@ -18,6 +19,7 @@
 //!   寫入（見 profiles.rs）。
 
 use crate::i18n::{tr, trf};
+use crate::logging;
 use crate::switch;
 
 /// 腳本輸出中的標記（各自獨立一行）。
@@ -175,7 +177,15 @@ pub struct Failure<'a> {
     pub stderr: &'a str,
 }
 
-/// 組出給使用者的錯誤：取消、執行失敗或讀回不符，並說明設定是否已還原。
+/// stderr 來自帶著欄位值的腳本與 RustDesk：只顯示在畫面上，不寫進日誌。
+fn screen_only(stderr: &str) -> String {
+    match stderr.trim() {
+        "" => String::new(), // 空字串不可登記，否則日誌的每個位置都會被插入替代文字
+        text => logging::hide_message(text.to_string(), "（錯誤輸出不記入日誌）".into()),
+    }
+}
+
+/// 組出給使用者的錯誤：取消、執行失敗或讀回不符，並說明設定是否已還原（還原另留操作紀錄）。
 pub fn describe_failure(f: &Failure, changes: &[(&str, &str)]) -> String {
     let rollback = parse_rollback(f.stdout);
     if rollback.is_none() && is_cancelled(f.code) {
@@ -185,15 +195,18 @@ pub fn describe_failure(f: &Failure, changes: &[(&str, &str)]) -> String {
     let cause = match mismatch {
         Some(((key, expected), now)) => switch::mismatch(key, now, expected),
         None if f.stderr.lines().any(|l| l == DISABLED_NOTE) => tr("err.settings_disabled"),
-        None => trf(
-            "err.elevate_failed",
-            &[("err", f.stderr.trim()), ("status", f.status)],
+        None => logging::hide_message(
+            trf(
+                "err.elevate_failed",
+                &[("err", f.stderr.trim()), ("status", f.status)],
+            ),
+            format!("提升權限執行失敗（{}）", f.status),
         ),
     };
     match rollback {
         None => cause,
-        Some(true) => switch::with_rollback(&cause, Ok(())),
-        Some(false) => switch::with_rollback(&cause, Err(f.stderr.trim().to_string())),
+        Some(true) => switch::finish_rollback("service", &cause, Ok(())),
+        Some(false) => switch::finish_rollback("service", &cause, Err(screen_only(f.stderr))),
     }
 }
 
@@ -768,6 +781,35 @@ printf '%s\n' "$3" > "$D/state/$2"
             .unwrap();
         assert!(!out.status.success());
         assert_eq!(parse_rollback(&String::from_utf8_lossy(&out.stdout)), None);
+    }
+
+    /// stderr 與讀回的值只顯示在畫面上，不論有沒有還原、還原是否成功，都不寫進日誌。
+    #[test]
+    fn failure_details_never_reach_the_log() {
+        let changes = [("key", "WantedKey")];
+        for stdout in [
+            "",
+            "__RDSWITCH_ROLLBACK__ok\n",
+            "__RDSWITCH_ROLLBACK__fail\n",
+            "__RDSWITCH_MISMATCH__0\nStaleKey\n__RDSWITCH_ROLLBACK__fail\n",
+        ] {
+            let e = describe_failure(
+                &Failure {
+                    code: Some(1),
+                    status: "exit 1",
+                    stdout,
+                    stderr: "rejected elevated.test:21116\nsecond line\n",
+                },
+                &changes,
+            );
+            assert!(e.contains("elevated.test") || e.contains("StaleKey"), "{e}");
+            let logged = logging::sanitize(&format!("profile.switch 失敗：{e}"));
+            for value in ["elevated.test", "second line", "WantedKey", "StaleKey"] {
+                assert!(!logged.contains(value), "{stdout:?}: {logged}");
+            }
+        }
+        assert_eq!(screen_only(" \n"), "");
+        assert_eq!(logging::sanitize("未受影響"), "未受影響");
     }
 
     #[test]

@@ -35,7 +35,14 @@ pub fn load() -> Result<Settings, String> {
 
 fn load_from(path: &Path) -> Result<Settings, String> {
     match fs::read_to_string(path) {
-        Ok(s) => serde_json::from_str(&s).map_err(|e| path_error("err.settings_format", path, e)),
+        Ok(s) => serde_json::from_str(&s).map_err(|e| {
+            // 解析錯誤可能引用檔案內容：畫面照舊顯示，日誌只記行列
+            let place = format!("第 {} 行第 {} 欄", e.line(), e.column());
+            crate::logging::hide_message(
+                path_error("err.settings_format", path, e),
+                format!("settings.json 格式錯誤（{place}）"),
+            )
+        }),
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(Settings::default()),
         Err(e) => Err(path_error("err.read_failed", path, e)),
     }
@@ -74,6 +81,11 @@ mod tests {
         assert_eq!(load_from(&path).unwrap(), ja);
         save_to(&path, &Settings::default(), &writer).unwrap();
         assert_eq!(load_from(&path).unwrap(), Settings::default());
+        // 解析錯誤引用的檔案內容不可寫進日誌
+        fs::write(&path, r#"{"language": 98761234}"#).unwrap();
+        let e = load_from(&path).unwrap_err();
+        assert!(e.contains("98761234"), "{e}");
+        assert!(!crate::logging::sanitize(&e).contains("98761234"));
         // 損毀（被截斷、空檔、型別不符、不是 UTF-8）：回報錯誤，原檔一個位元組都不變
         for bad in [
             &b"{\"language\": \"ja"[..],

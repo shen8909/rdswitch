@@ -31,12 +31,18 @@ base64 = "0.23"
 regex = "1"
 # 備份檔名的隨機成分（作業系統的密碼學安全亂數）。這個版本原本就在相依樹中，由 Cargo.lock 鎖定。
 getrandom = "0.4.3"
+# 日誌的大小輪替與 gzip（只用它的 FileLogWriter）；固定版本。授權 MIT OR Apache-2.0。
+flexi_logger = { version = "=0.32.1", default-features = false, features = ["compress"] }
+# 日誌的 UTC 時間格式；flexi_logger 本身就依賴它
+jiff = "1"
 
 [dev-dependencies]
 # 更新流程的整合測試需要 mock 應用程式
 tauri = { version = "2", features = ["test"] }
 # 更新整合測試用的本機假伺服器（成熟的套件，避免自己手寫 socket 收尾的問題）
 tiny_http = "0.12"
+# 輪替測試解開 gzip 驗證內容
+flate2 = "1"
 # 驗證出貨設定裡的公鑰格式（更新外掛本來就依賴它，這裡只是在測試中直接使用）
 minisign-verify = "0.3"
 
