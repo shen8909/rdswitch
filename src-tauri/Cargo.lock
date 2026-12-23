@@ -3059,6 +3059,7 @@ dependencies = [
  "tauri-plugin-updater",
  "tempfile",
  "tiny_http",
+ "toml 1.1.8+spec-1.1.0",
  "windows-sys 0.61.2",
 ]
 

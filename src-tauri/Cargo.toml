@@ -4,6 +4,8 @@ version = "0.2.0"
 description = "System-tray app for switching RustDesk servers"
 license = "MIT"
 edition = "2021"
+# 有兩個執行檔時，cargo run 與 tauri 以這個為主程式
+default-run = "rdswitch"
 
 [lib]
 name = "rdswitch_lib"
@@ -15,6 +17,17 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 name = "rdswitch"
 path = "src/main.rs"
 test = false
+
+# macOS 免密碼切換的 root 小工具（docs/adr/0001）。需要 `--features macos-helper` 才會建置，
+# 所以目前不會被打包。邏輯在 src/machelper，由 lib 的測試涵蓋。
+[[bin]]
+name = "rdswitch-helper"
+path = "helper/main.rs"
+required-features = ["macos-helper"]
+test = false
+
+[features]
+macos-helper = []
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
@@ -31,6 +44,12 @@ base64 = "0.23"
 regex = "1"
 # 備份檔名的隨機成分（作業系統的密碼學安全亂數）。這個版本原本就在相依樹中，由 Cargo.lock 鎖定。
 getrandom = "0.4.3"
+# SHA-256：Linux 與 macOS 更新時由 root 核對內容，以及 macOS root 小工具（src/machelper）的核准清單 ID。
+# 小工具的測試在所有平台執行，所以不限平台。這個版本原本就在相依樹中（wry 依賴它）。授權 MIT OR Apache-2.0。
+sha2 = "0.10"
+# 只有 macOS root 小工具使用：確認逐行改寫後的設定檔「只有伺服器選項改變」；只需要解析。
+# 這個版本原本就在相依樹中，由 Cargo.lock 鎖定。
+toml = { version = "1.1.8", default-features = false, features = ["std", "parse", "serde"] }
 # 日誌的大小輪替與 gzip（只用它的 FileLogWriter）；固定版本。授權 MIT OR Apache-2.0。
 flexi_logger = { version = "=0.32.1", default-features = false, features = ["compress"] }
 # 日誌的 UTC 時間格式；flexi_logger 本身就依賴它
@@ -58,8 +77,6 @@ tauri-plugin-autostart = "2"
 # 這個版本原本就在相依樹中（tauri 等間接依賴），不增加新的來源；實際版本由 Cargo.lock 鎖定。
 [target.'cfg(unix)'.dependencies]
 libc = "0.2.190"
-# 更新時由 root 核對內容用的 SHA-256。這個版本原本就在相依樹中（wry 依賴它）。授權 MIT OR Apache-2.0。
-sha2 = "0.10"
 
 # macOS 更新的暫存資料夾：隨機名稱、只有自己可進入、結束時自動移除。更新外掛本來就依賴它。授權 MIT OR Apache-2.0。
 [target.'cfg(target_os = "macos")'.dependencies]
