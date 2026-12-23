@@ -309,6 +309,19 @@ const TABLE: &[(&str, [&str; 4])] = &[
         "err.update_missing",
         ["沒有可安裝的更新，請先檢查更新", "There is no update to install. Check for updates first.", "没有可安装的更新，请先检查更新", "インストールできる更新がありません。先に更新を確認してください"],
     ),
+    (
+        "err.update_unsafe_staging",
+        [
+            "無法把安裝檔放到只有系統管理員可寫入的位置（{path}）：{err}。為避免安裝檔被其他程式替換，已中止更新",
+            "The installer could not be placed in a location that only administrators can write to ({path}): {err}. The update was stopped so that other programs cannot replace the installer.",
+            "无法把安装文件放到只有系统管理员可写入的位置（{path}）：{err}。为避免安装文件被其他程序替换，已中止更新",
+            "管理者だけが書き込める場所（{path}）にインストーラーを配置できませんでした：{err}。他のプログラムに置き換えられるのを防ぐため、更新を中止しました",
+        ],
+    ),
+    (
+        "err.update_launch",
+        ["無法啟動安裝程式：{err}", "Could not start the installer: {err}", "无法启动安装程序：{err}", "インストーラーを起動できませんでした：{err}"],
+    ),
     ("err.empty_input", ["內容是空的", "The input is empty", "内容为空", "入力が空です"]),
     (
         "err.unrecognized",
