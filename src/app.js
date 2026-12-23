@@ -327,6 +327,17 @@ $("menu").addEventListener("click", async (e) => {
     load();
   }
 });
+// 選單鍵盤操作：上下鍵與 Home／End 移動焦點，Tab 離開時收起
+$("menu").addEventListener("keydown", (e) => {
+  // 先把焦點還給開啟按鈕，瀏覽器的預設行為再由那裡移到前後一個元素
+  if (e.key === "Tab") return closeMenu(true);
+  const items = [...$("menu").querySelectorAll('[role="menuitem"]')];
+  const at = items.indexOf(document.activeElement);
+  const next = { ArrowDown: at + 1, ArrowUp: at - 1, Home: 0, End: items.length - 1 }[e.key];
+  if (next === undefined) return;
+  e.preventDefault();
+  items[(next + items.length) % items.length].focus();
+});
 document.addEventListener("click", (e) => {
   if (!$("menu").hidden && !e.target.closest("#menu") && !e.target.closest('[data-act="more"]')) closeMenu(false);
 });

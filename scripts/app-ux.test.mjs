@@ -266,3 +266,22 @@ test("刪除確認中重新載入狀態，選單仍顯示確認文字", async ()
   assert.equal(del.textContent, armed);
   assert.notEqual(armed, "刪除");
 });
+
+test("選單支援方向鍵與 Home／End，Tab 離開時收起", async () => {
+  const app = await boot();
+  const menu = app.$("menu");
+  const items = [app.el(), app.el()];
+  menu.querySelectorAll = () => items;
+  const press = (key) => menu.listeners.keydown({ key, preventDefault() {} });
+  const opener = app.button("b", "more");
+  await app.click(opener);
+  items[0].focus();
+  for (const [key, expected] of [["ArrowDown", 1], ["ArrowDown", 0], ["ArrowUp", 1], ["Home", 0], ["End", 1]]) {
+    press(key);
+    assert.equal(app.doc.activeElement, items[expected], key);
+  }
+  press("Tab");
+  assert.equal(menu.hidden, true);
+  assert.equal(app.doc.activeElement, opener);
+  assert.equal(opener.attrs["aria-expanded"], "false");
+});
