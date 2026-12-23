@@ -97,10 +97,10 @@ impl Relation {
     }
 }
 
-/// 在背景執行緒比對帳號並記住結果。
+/// 比對帳號並記住結果，每次最多等待指定的時間。
 ///
-/// 由帳號名稱查 SID 可能要等網域控制站回應，離線時會等很久，因此不在呼叫端的執行緒查詢：
-/// 畫面以 `peek` 取得目前已知的結果、不等待；執行操作的背景執行緒以 `wait` 等待，有時間上限。
+/// 由帳號名稱查 SID 可能要等網域控制站回應，離線時會等很久，而且不能中止。因此在另一個執行緒
+/// 查詢，呼叫端等到時限就先繼續；查詢仍會做完，結果晚到時以 `on_change` 通知。
 pub struct Lookup {
     query: Box<dyn Fn() -> Relation + Send + Sync>,
     on_change: OnceLock<Box<dyn Fn() + Send + Sync>>,
@@ -113,6 +113,8 @@ struct Progress {
     /// 最近一次的結果；第一次查詢完成前是 `None`。
     last: Option<Relation>,
     running: bool,
+    /// 這次查詢期間有呼叫端等不到結果，用的是 `last`。
+    overdue: bool,
 }
 
 impl Lookup {
@@ -125,29 +127,21 @@ impl Lookup {
         })
     }
 
-    /// 設定結論改變時的通知（在背景執行緒呼叫）；只有第一次設定有效。
+    /// 設定結果晚到、而且結論與呼叫端先前拿到的不同時的通知（在背景執行緒呼叫）；只有第一次設定有效。
     pub fn on_change(&self, notify: impl Fn() + Send + Sync + 'static) {
         let _ = self.on_change.set(Box::new(notify));
     }
 
-    /// 目前已知的結果，不等待；第一次查詢完成前是 `None`。還不確定時順便在背景再查一次，
-    /// 例如登入時桌面還沒準備好。
-    pub fn peek(self: &Arc<Self>) -> Option<Relation> {
+    /// 取得結果，最多等待 `limit`；等不到時是上一次的結果，第一次查詢完成前是 `None`。
+    /// 還不確定時每次都重新查詢，例如登入時桌面還沒準備好。不可在主執行緒呼叫。
+    pub fn get(self: &Arc<Self>, limit: Duration) -> Option<Relation> {
         self.start();
-        self.lock().last.clone()
-    }
-
-    /// 等待結果，最多 `limit`；逾時是 `Unknown`，不可當成相同。不可在主執行緒呼叫。
-    pub fn wait(self: &Arc<Self>, limit: Duration) -> Relation {
-        self.start();
-        let (progress, timeout) = self
+        let (mut progress, _) = self
             .finished
             .wait_timeout_while(self.lock(), limit, |p| p.running)
             .unwrap_or_else(|e| e.into_inner());
-        match &progress.last {
-            Some(known) if !timeout.timed_out() => known.clone(),
-            _ => Relation::Unknown("the account lookup has not finished".into()),
-        }
+        progress.overdue |= progress.running;
+        progress.last.clone()
     }
 
     /// 已經確定，或正在查詢時不做任何事。
@@ -159,6 +153,7 @@ impl Lookup {
                 return;
             }
             progress.running = true;
+            progress.overdue = false;
         }
         let this = Arc::clone(self);
         let spawned = std::thread::Builder::new()
@@ -172,16 +167,16 @@ impl Lookup {
     fn finish(&self, relation: Relation) {
         // 只比較結論：原因的文字每次可能不同，而通知會讓畫面更新、再次查詢，不可因此循環
         let conclusion = |r: &Relation| r.issue(true);
-        let changed = {
+        let outdated = {
             let mut progress = self.lock();
             let before = progress.last.as_ref().map(conclusion);
             let changed = before != Some(conclusion(&relation));
             progress.last = Some(relation);
             progress.running = false;
-            changed
+            changed && progress.overdue
         };
         self.finished.notify_all();
-        if let (true, Some(notify)) = (changed, self.on_change.get()) {
+        if let (true, Some(notify)) = (outdated, self.on_change.get()) {
             notify();
         }
     }
@@ -194,7 +189,7 @@ impl Lookup {
 /// 畫面要顯示的查詢結果。只供顯示；執行操作前要等到確定的結果。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Status {
-    /// 第一次查詢還沒完成。
+    /// 第一次查詢還沒完成，等不到結果。
     Pending,
     Known(Option<Issue>),
 }
@@ -421,57 +416,53 @@ mod tests {
         Relation::Unknown(reason.into())
     }
 
-    /// 查詢卡住時（例如網域離線），畫面不可跟著等；操作等到上限後視為無法確認。
+    /// 查詢卡住時（例如網域離線）只等到時限；結果晚到時通知一次，之後不再查詢。
     #[test]
-    fn slow_lookup_never_blocks_the_display() {
+    fn stuck_lookup_is_bounded_and_reported_when_it_finishes() {
         let c = controlled();
         let started = Instant::now();
         for _ in 0..3 {
-            assert_eq!(c.lookup.peek(), None);
+            assert_eq!(c.lookup.get(SHORT), None);
         }
         assert!(started.elapsed() < LONG / 4, "{:?}", started.elapsed());
-        let timed_out = c.lookup.wait(SHORT);
-        assert!(matches!(timed_out, Relation::Unknown(_)), "{timed_out:?}");
-        assert_eq!(timed_out.issue(true), Some(Issue::Unknown));
+        assert!(c.changes.try_recv().is_err());
 
         c.answer.send(Relation::Same).unwrap();
-        assert_eq!(c.lookup.wait(LONG), Relation::Same);
-        assert_eq!(c.lookup.peek(), Some(Relation::Same));
         c.changes.recv_timeout(LONG).unwrap();
+        assert_eq!(c.lookup.get(Duration::ZERO), Some(Relation::Same));
         // 確定之後不再查詢，前面重複的要求也只查了一次
         assert_eq!(c.queries.load(Ordering::SeqCst), 1);
+        assert!(c.changes.recv_timeout(SHORT).is_err());
     }
 
-    /// 查不到時之後再查；再查期間沿用上次的結果，畫面不會回到「查詢中」。
+    /// 呼叫端已經等到結果時不必通知，否則啟動時每次都會重畫兩次。
     #[test]
-    fn unknown_result_is_kept_while_retrying() {
+    fn result_in_time_is_not_reported_again() {
+        let c = controlled();
+        c.answer.send(Relation::Other).unwrap();
+        assert_eq!(c.lookup.get(LONG), Some(Relation::Other));
+        assert!(c.changes.recv_timeout(SHORT).is_err());
+    }
+
+    /// 查不到時之後再查；再查太慢時沿用上次的結果，結論沒變就不通知，
+    /// 否則「通知、更新畫面、再查詢」會不斷循環。
+    #[test]
+    fn unknown_result_is_retried_without_looping() {
         let c = controlled();
         c.answer.send(unknown("first")).unwrap();
-        assert_eq!(c.lookup.wait(LONG), unknown("first"));
-        assert_eq!(c.lookup.peek(), Some(unknown("first")));
-        // 操作要等的是新的一次查詢，等不到仍是無法確認
-        assert!(matches!(c.lookup.wait(SHORT), Relation::Unknown(_)));
-        c.answer.send(Relation::Same).unwrap();
-        assert_eq!(c.lookup.wait(LONG), Relation::Same);
-        assert_eq!(c.queries.load(Ordering::SeqCst), 2);
-    }
+        assert_eq!(c.lookup.get(LONG), Some(unknown("first")));
 
-    /// 結論改變才通知，否則「通知、更新畫面、再查詢」會不斷循環。
-    #[test]
-    fn only_changed_conclusions_are_reported() {
-        let c = controlled();
-        for (relation, reported) in [
-            (unknown("first"), true),
-            (unknown("second"), false),
-            (Relation::Other, true),
-        ] {
-            c.answer.send(relation.clone()).unwrap();
-            assert_eq!(c.lookup.wait(LONG), relation);
-            let limit = if reported { LONG } else { SHORT };
-            assert_eq!(c.changes.recv_timeout(limit).is_ok(), reported);
-        }
-        assert_eq!(c.lookup.peek(), Some(Relation::Other));
+        assert_eq!(c.lookup.get(SHORT), Some(unknown("first")));
+        c.answer.send(unknown("second")).unwrap();
         assert!(c.changes.recv_timeout(SHORT).is_err());
+
+        // 上一次查詢可能還在收尾，因此等到新的結論為止
+        c.answer.send(Relation::Same).unwrap();
+        let deadline = Instant::now() + LONG;
+        while c.lookup.get(SHORT) != Some(Relation::Same) {
+            assert!(Instant::now() < deadline);
+        }
+        assert_eq!(c.queries.load(Ordering::SeqCst), 3);
     }
 
     /// 查詢中不顯示警告，也不把設定檔當成登入者的。

@@ -203,27 +203,56 @@ test("檢查進行中新增的伺服器，結束後會補查", async () => {
   assert.ok(!app.$("groups").innerHTML.includes("st-wait"));
 });
 
-const uses = (app) => app.calls.filter(([c]) => c === "use_profile").length;
+test("較舊的狀態查詢較晚回來時，不會蓋掉較新的結果", async () => {
+  const pending = [];
+  let queue = false;
+  const app = await boot({ get_state: () => (queue ? new Promise((resolve, reject) => pending.push({ resolve, reject })) : baseState()) });
+  queue = true;
+  for (let i = 0; i < 3; i++) app.events.changed();
+  await flush();
+  pending[2].resolve(baseState({ profiles: [profile("new", "n.example:21116")] }));
+  await flush();
+  pending[0].resolve(baseState({ profiles: [profile("old", "o.example:21116")] }));
+  pending[1].reject(new Error("stale"));
+  await flush();
+  assert.ok(app.$("groups").innerHTML.includes('data-n="new"'));
+  assert.ok(!app.$("groups").innerHTML.includes('data-n="old"'));
+  assert.ok(!app.$("toast").textContent.includes("stale"));
+});
 
-test("切換完成前停用切換按鈕，無關的成功訊息不會提早解除", async () => {
+const uses = (app) => app.calls.filter(([c]) => c === "use_profile").length;
+/** 最近一次切換的操作編號。 */
+const lastOp = (app) => app.calls.findLast(([c]) => c === "use_profile")[1].op;
+
+test("切換完成前停用切換按鈕，其他操作的結果不會提早解除", async () => {
   const app = await boot();
   await app.click(app.button("b", "use"));
   const locked = () => app.$("groups").innerHTML.includes('data-act="use" aria-disabled="true"');
   assert.ok(locked());
   assert.equal(app.$("apply-btn").disabled, true);
-  app.events.toast({ payload: { ok: true, msg: "已切換到「zzz」" } });
-  assert.ok(locked());
+  const op = lastOp(app);
+  // 訊息內容含有同一個名稱也不算；失敗訊息同樣要看編號
+  for (const other of [null, undefined, op + 1]) {
+    app.events.toast({ payload: { ok: true, msg: "已切換到「b」", op: other } });
+    app.events.toast({ payload: { ok: false, msg: "失敗", op: other } });
+    assert.ok(locked(), String(other));
+  }
   await app.click(app.button("b", "use"));
   assert.equal(uses(app), 1);
-  app.events.toast({ payload: { ok: true, msg: "已切換到「b」" } });
+  app.events.toast({ payload: { ok: true, msg: "完成", op } });
   assert.ok(!locked());
   assert.equal(app.$("apply-btn").disabled, false);
+  // 上一次切換的結果不可解除下一次切換
+  await app.click(app.button("b", "use"));
+  assert.notEqual(lastOp(app), op);
+  app.events.toast({ payload: { ok: true, msg: "完成", op } });
+  assert.ok(locked());
 });
 
 test("切換失敗訊息或指令本身失敗都會解除停用", async () => {
   const app = await boot();
   await app.click(app.button("b", "use"));
-  app.events.toast({ payload: { ok: false, msg: "失敗" } });
+  app.events.toast({ payload: { ok: false, msg: "失敗", op: lastOp(app) } });
   assert.ok(!app.$("groups").innerHTML.includes("aria-disabled"));
 
   const broken = await boot({ use_profile: () => Promise.reject(new Error("ipc")) });

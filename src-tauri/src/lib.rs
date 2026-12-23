@@ -6,7 +6,9 @@ mod atomicfile;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod autostart;
 mod backup;
+mod cache;
 mod elevate;
+mod gate;
 mod i18n;
 mod logging;
 mod parse;
@@ -24,34 +26,63 @@ mod updater;
 mod validate;
 
 use account::Restrictions;
+use cache::Cache;
+use gate::{Closing, OPERATIONS};
 use i18n::{tr, trf};
 use profiles::Profile;
 use serde::Serialize;
 use std::sync::Mutex;
+use std::time::Duration;
 use tauri::menu::{
     CheckMenuItem, CheckMenuItemBuilder, IsMenuItem, Menu, MenuBuilder, MenuItemBuilder,
     SubmenuBuilder,
 };
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Emitter, Manager, WindowEvent, Wry};
+use tauri::{AppHandle, Emitter, Manager, RunEvent, WindowEvent, Wry};
 #[cfg(not(windows))]
 use tauri_plugin_autostart::ManagerExt as _;
 
 const TRAY_ID: &str = "main";
-/// 同一時間只允許一個會動到設定的操作（切換，以及 profile、最愛、語言設定的「讀出-修改-寫回」）。
-static OP_LOCK: Mutex<()> = Mutex::new(());
+/// 作業系統直接要求結束（例如 macOS 的 Cmd+Q）時，最多等進行中的操作多久。
+const EXIT_WAIT: Duration = Duration::from_secs(90);
+/// 從選單結束時，最多等安裝更新多久：密碼視窗的 5 分鐘，加上安裝的時間。
+/// 之後不等也安全：安裝由系統的安裝程式自行做完，見 `linuxupdate` 與 `macupdate`。
+const INSTALL_WAIT: Duration = Duration::from_secs(7 * 60);
 
-/// 持有 `OP_LOCK` 執行 `f`。切換可能持續數秒以上（例如等待使用者輸入密碼），
-/// 因此會用到它的前端命令都要標成 `async`，在背景執行緒等待，不可卡住主執行緒。
-fn exclusive<T>(f: impl FnOnce() -> T) -> T {
-    let _g = OP_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    f()
+/// 要啟動外部程式才能得知的狀態。查詢可能要數秒，不可在主執行緒進行。
+#[derive(Clone)]
+struct Observed {
+    /// 執行本程式的帳號是不是登入者。
+    account: account::Status,
+    /// 見 `profiles::current`。
+    current: Option<Profile>,
+    autostart: bool,
+    /// 見 `foreign_autostart_task`。
+    autostart_foreign: Option<String>,
+}
+
+/// 系統匣選單與主視窗接連更新時共用同一次查詢；使用者在別處改了設定，最多這麼久之後就會重新查詢。
+static OBSERVED: Cache<Observed> = Cache::new(Duration::from_secs(10));
+
+fn observe(app: &AppHandle) -> Observed {
+    OBSERVED.get(|| {
+        let account = platform::account_status();
+        Observed {
+            account,
+            current: profiles::current(account),
+            // 只供顯示；查不到時顯示為未啟用（原因已寫入日誌）
+            autostart: autostart_enabled(app).unwrap_or(false),
+            autostart_foreign: foreign_autostart_task(),
+        }
+    })
 }
 
 #[derive(Serialize, Clone)]
 struct Toast {
     ok: bool,
     msg: String,
+    /// 這則訊息是哪一個操作的結果（前端呼叫時給的編號）；不是由前端發起的操作為 `None`。
+    op: Option<u32>,
 }
 
 fn show_window(app: &AppHandle) {
@@ -63,11 +94,17 @@ fn show_window(app: &AppHandle) {
 }
 
 fn toast(app: &AppHandle, ok: bool, msg: impl Into<String>) {
+    toast_for(app, None, ok, msg);
+}
+
+/// 通知前端編號為 `op` 的操作結果。
+fn toast_for(app: &AppHandle, op: Option<u32>, ok: bool, msg: impl Into<String>) {
     let _ = app.emit(
         "toast",
         Toast {
             ok,
             msg: msg.into(),
+            op,
         },
     );
     if !ok {
@@ -95,16 +132,29 @@ fn current_label(ps: &[Profile], current: Option<&Profile>) -> String {
 
 // ---- 開機自動啟動：Windows 用最高權限排程工作，其他平台用 plugin ----
 
+/// 目前是否開機自動啟動；查不到時記入日誌並回傳錯誤。
 #[allow(unused_variables)]
-fn autostart_enabled(app: &AppHandle) -> bool {
+fn autostart_enabled(app: &AppHandle) -> Result<bool, String> {
+    static UNKNOWN: logging::OnChange = logging::OnChange::new();
     #[cfg(windows)]
-    {
-        platform::autostart_enabled()
-    }
+    let query = platform::autostart_enabled();
     #[cfg(not(windows))]
-    {
-        app.autolaunch().is_enabled().unwrap_or(false)
-    }
+    let query = app.autolaunch().is_enabled().map_err(|e| e.to_string());
+    UNKNOWN.observe(query.as_ref().err().cloned(), |reason| {
+        logging::warn(
+            "autostart",
+            &format!("無法查詢是否已開機自動啟動：{reason}"),
+        )
+    });
+    query.map_err(|e| trf("err.autostart_query", &[("err", &e)]))
+}
+
+/// 切換成與目前相反的狀態；不知道目前的狀態就不變更，否則可能做出相反的動作。
+fn toggle(
+    current: Result<bool, String>,
+    set: impl FnOnce(bool) -> Result<(), String>,
+) -> Result<(), String> {
+    set(!current?)
 }
 
 /// 開機時會以最高權限執行「別的程式」的排程（例如舊版留下的），回傳它的路徑。
@@ -133,7 +183,9 @@ fn autostart_audit_target(enabled: bool, foreign_task: bool) -> &'static str {
 
 fn set_autostart_inner(app: &AppHandle, enabled: bool) -> Result<(), String> {
     let target = autostart_audit_target(enabled, foreign_autostart_task().is_some());
-    logging::audited("autostart.set", target, || apply_autostart(app, enabled))
+    let result = logging::audited("autostart.set", target, || apply_autostart(app, enabled));
+    OBSERVED.invalidate();
+    result
 }
 
 #[allow(unused_variables)]
@@ -172,16 +224,13 @@ fn profile_item(
 }
 
 /// 執行本程式的帳號不是登入者時的限制；沒有這個問題時不會查詢是否安裝服務。
-/// 不等待帳號的查詢：完成後會更新選單與視窗（見 `platform::watch_account`）。
-fn account_restrictions() -> Restrictions {
-    Restrictions::of(
-        platform::account_status().issue(),
-        platform::service_installed,
-    )
+fn account_restrictions(observed: &Observed) -> Restrictions {
+    Restrictions::of(observed.account.issue(), platform::service_installed)
 }
 
-fn build_menu(app: &AppHandle, current: Option<&Profile>) -> tauri::Result<Menu<Wry>> {
-    let restricted = account_restrictions();
+fn build_menu(app: &AppHandle, observed: &Observed) -> tauri::Result<Menu<Wry>> {
+    let current = observed.current.as_ref();
+    let restricted = account_restrictions(observed);
     // 讀取失敗時不能讓選單默默變空：退回內建 Default，並在選單最上方顯示錯誤
     let mut load_errors: Vec<String> = Vec::new();
     let ps = profiles::all().unwrap_or_else(|e| {
@@ -274,10 +323,9 @@ fn build_menu(app: &AppHandle, current: Option<&Profile>) -> tauri::Result<Menu<
         }
     }
 
-    let autostart_on = autostart_enabled(app);
     let autostart = CheckMenuItemBuilder::with_id("autostart", tr("tray.autostart"))
-        .checked(autostart_on)
-        .enabled(autostart_on || !restricted.autostart)
+        .checked(observed.autostart)
+        .enabled(observed.autostart || !restricted.autostart)
         .build(app)?;
 
     mb.separator()
@@ -289,10 +337,23 @@ fn build_menu(app: &AppHandle, current: Option<&Profile>) -> tauri::Result<Menu<
         .build()
 }
 
+/// 啟動時先顯示的選單：查詢目前設定之前就能開啟視窗與結束程式。
+fn initial_menu(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
+    MenuBuilder::new(app)
+        .text("manage", tr("tray.open"))
+        .separator()
+        .text("quit", tr("tray.quit"))
+        .build()
+}
+
+/// 更新系統匣選單並通知主視窗。會查詢外部程式，不可在主執行緒呼叫。
 fn refresh_tray(app: &AppHandle) {
+    // 依序進行，較早開始的更新才不會蓋掉較新的內容
+    static REFRESHING: Mutex<()> = Mutex::new(());
+    let _refreshing = REFRESHING.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(tray) = app.tray_by_id(TRAY_ID) {
-        let current = profiles::current();
-        match build_menu(app, current.as_ref()) {
+        let observed = observe(app);
+        match build_menu(app, &observed) {
             Ok(m) => {
                 if let Err(e) = tray.set_menu(Some(m)) {
                     logging::error("tray", &format!("設定系統匣選單失敗：{e}"));
@@ -301,54 +362,71 @@ fn refresh_tray(app: &AppHandle) {
             Err(e) => logging::error("tray", &format!("建立系統匣選單失敗：{e}")),
         }
         let ps = profiles::all().unwrap_or_else(|_| vec![profiles::default_profile()]);
-        let what = current_label(&ps, current.as_ref());
+        let what = current_label(&ps, observed.current.as_ref());
         let _ = tray.set_tooltip(Some(trf("tray.tooltip", &[("name", &what)])));
     }
     let _ = app.emit("changed", ());
 }
 
 fn do_switch(name: &str) -> Result<(), String> {
-    exclusive(|| {
-        logging::audited("profile.switch", name, || {
+    OPERATIONS.run(|| {
+        let result = logging::audited("profile.switch", name, || {
             // 切換途中行程可能被結束，先留下「已開始」
             logging::audit("profile.switch", name, logging::Outcome::Started);
             profiles::apply(&profiles::find(name)?)
-        })
+        });
+        OBSERVED.invalidate(); // 失敗時也可能只還原了一部分
+        result
     })
 }
 
-/// 在背景執行緒切換，完成後以 toast 事件通知。
-fn switch_async(app: AppHandle, name: String) {
+/// 在背景執行緒切換，完成後以 toast 事件通知；`op` 原樣帶回，讓前端認得是哪一次切換。
+fn switch_async(app: AppHandle, name: String, op: Option<u32>) {
     std::thread::spawn(move || {
         match do_switch(&name) {
-            Ok(()) => toast(&app, true, trf("toast.switched", &[("name", &name)])),
-            Err(e) => toast(&app, false, e),
+            Ok(()) => toast_for(&app, op, true, trf("toast.switched", &[("name", &name)])),
+            Err(e) => toast_for(&app, op, false, e),
         }
         refresh_tray(&app);
     });
 }
 
-/// 在背景執行緒切換開機自動啟動：開啟前要確認帳號，可能需要等待。
-fn toggle_autostart_async(app: AppHandle) {
-    std::thread::spawn(move || {
-        if let Err(e) = exclusive(|| set_autostart_inner(&app, !autostart_enabled(&app))) {
-            toast(&app, false, e);
+/// 等進行中的操作做完再結束，避免留下只改了一半的設定，或 RustDesk 被關閉後沒有重新開啟。
+fn quit(app: &AppHandle) {
+    logging::info("app", "使用者結束程式");
+    if OPERATIONS.is_busy() {
+        show_window(app);
+        toast(app, true, tr("toast.quit_waiting"));
+    }
+    let app = app.clone();
+    std::thread::spawn(move || match OPERATIONS.close(INSTALL_WAIT) {
+        Closing::Closed => app.exit(0),
+        Closing::Failed => logging::warn("app", "等待期間有操作失敗，取消結束以顯示錯誤"),
+        Closing::Abandoned => {
+            logging::warn("app", "安裝更新太久沒有完成，不再等待；安裝程式會自行做完");
+            app.exit(0);
         }
-        refresh_tray(&app);
     });
 }
 
 fn handle_menu(app: &AppHandle, id: &str) {
     match id {
-        "quit" => {
-            logging::info("app", "使用者結束程式");
-            app.exit(0)
-        }
+        "quit" => quit(app),
         "manage" | "update" => show_window(app),
-        "autostart" => toggle_autostart_async(app.clone()),
+        "autostart" => {
+            let app = app.clone();
+            std::thread::spawn(move || {
+                if let Err(e) = OPERATIONS
+                    .run(|| toggle(autostart_enabled(&app), |on| set_autostart_inner(&app, on)))
+                {
+                    toast(&app, false, e);
+                }
+                refresh_tray(&app);
+            });
+        }
         other => {
             if let Some(name) = other.strip_prefix("use:") {
-                switch_async(app.clone(), name.to_string());
+                switch_async(app.clone(), name.to_string(), None);
             }
         }
     }
@@ -443,22 +521,22 @@ fn build_profile_views(
     (views, favorites_error)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn get_state(app: AppHandle) -> Result<State, String> {
+    let observed = observe(&app);
     let elevated = platform::elevation().allows_admin_operations();
     let service = platform::service_installed();
-    let restricted = Restrictions::of(platform::account_status().issue(), || service);
+    let restricted = Restrictions::of(observed.account.issue(), || service);
     let warn = ServiceWarning::of(
         service,
         platform::service_switch_supported(),
         elevated,
         platform::can_elevate_on_demand(),
     );
-    let current = profiles::current();
     let (profiles, favorites_error) = build_profile_views(
         profiles::load_favorites(),
         profiles::all().inspect_err(|e| logging::error("command", e))?,
-        current.as_ref(),
+        observed.current.as_ref(),
     );
     Ok(State {
         platform: std::env::consts::OS,
@@ -468,15 +546,15 @@ fn get_state(app: AppHandle) -> Result<State, String> {
         account_warning: restricted.warning,
         switch_blocked: restricted.switch,
         autostart_blocked: restricted.autostart,
-        autostart: autostart_enabled(&app),
-        autostart_foreign: foreign_autostart_task(),
+        autostart: observed.autostart,
+        autostart_foreign: observed.autostart_foreign,
         lang: i18n::get().code(),
         // 讀取失敗的原因顯示在系統匣選單；修改語言時也會回報
         lang_setting: settings::load().unwrap_or_default().language,
         version: app.package_info().version.to_string(),
         update: updater::pending_info(&app),
-        current_unknown: current.is_none(),
-        current: current.map(|c| c.server).unwrap_or_default(),
+        current_unknown: observed.current.is_none(),
+        current: observed.current.map(|c| c.server).unwrap_or_default(),
         profiles,
         favorites_error,
     })
@@ -498,7 +576,7 @@ fn save_profile(
         Some(old) if old == profile.name => ("profile.update", profile.name.clone()),
         Some(old) => ("profile.update", format!("{old} -> {}", profile.name)),
     };
-    exclusive(|| {
+    OPERATIONS.run(|| {
         logging::audited(action, &target, || {
             profiles::save_as(old_name.as_deref(), profile)
         })
@@ -509,7 +587,7 @@ fn save_profile(
 
 #[tauri::command(async)]
 fn delete_profile(app: AppHandle, name: String) -> Result<(), String> {
-    exclusive(|| logging::audited("profile.delete", &name, || profiles::delete(&name)))?;
+    OPERATIONS.run(|| logging::audited("profile.delete", &name, || profiles::delete(&name)))?;
     refresh_tray(&app);
     Ok(())
 }
@@ -521,14 +599,15 @@ fn set_favorite(app: AppHandle, name: String, favorite: bool) -> Result<(), Stri
     } else {
         "profile.unfavorite"
     };
-    exclusive(|| logging::audited(action, &name, || profiles::set_favorite(&name, favorite)))?;
+    OPERATIONS
+        .run(|| logging::audited(action, &name, || profiles::set_favorite(&name, favorite)))?;
     refresh_tray(&app);
     Ok(())
 }
 
 #[tauri::command]
-fn use_profile(app: AppHandle, name: String) {
-    switch_async(app, name);
+fn use_profile(app: AppHandle, name: String, op: u32) {
+    switch_async(app, name, Some(op));
 }
 
 #[tauri::command]
@@ -547,11 +626,9 @@ async fn check_servers(servers: Vec<String>) -> Result<Vec<probe::Reach>, String
             &[("max", &probe::MAX_SERVERS.to_string())],
         )
     })?;
-    tauri::async_runtime::spawn_blocking(move || {
-        probe::probe_all(targets, std::time::Duration::from_secs(3))
-    })
-    .await
-    .map_err(|e| e.to_string())
+    tauri::async_runtime::spawn_blocking(move || probe::probe_all(targets, Duration::from_secs(3)))
+        .await
+        .map_err(|e| e.to_string())
 }
 
 /// 設定語言：`auto` 跟隨系統，或指定語言代碼。立即生效並重建系統匣選單。
@@ -560,7 +637,7 @@ fn set_language(app: AppHandle, lang: String) -> Result<(), String> {
     if lang != "auto" && i18n::Lang::from_code(&lang).is_none() {
         return Err(format!("unsupported language: {lang}"));
     }
-    exclusive(|| {
+    OPERATIONS.run(|| {
         logging::audited("settings.language", &lang, || {
             settings::save(&settings::Settings {
                 language: lang.clone(),
@@ -578,7 +655,10 @@ async fn check_update(app: AppHandle) -> Result<updater::UpdateCheck, String> {
     let r = updater::check(&app)
         .await
         .inspect_err(|e| logging::error("updater", e))?;
-    refresh_tray(&app); // 選單最上方的「有新版本」要跟著更新
+    // 選單最上方的「有新版本」要跟著更新
+    tauri::async_runtime::spawn_blocking(move || refresh_tray(&app))
+        .await
+        .map_err(|e| e.to_string())?;
     Ok(r)
 }
 
@@ -600,7 +680,7 @@ async fn install_update(app: AppHandle) -> Result<(), String> {
 
 #[tauri::command(async)]
 fn set_autostart(app: AppHandle, enabled: bool) -> Result<(), String> {
-    exclusive(|| set_autostart_inner(&app, enabled))?;
+    OPERATIONS.run(|| set_autostart_inner(&app, enabled))?;
     refresh_tray(&app);
     Ok(())
 }
@@ -654,10 +734,13 @@ pub fn run() {
                 "app",
                 &format!("程式啟動，版本 {}", app.package_info().version),
             );
-            // 要在建立選單之前開始，結果才會盡早出來；晚於選單才完成時由通知更新
+            // 帳號的查詢太慢時畫面先顯示「無法得知」，查到之後在這裡更新
             let watcher = handle.clone();
-            platform::watch_account(move || refresh_tray(&watcher));
-            let menu = build_menu(&handle, profiles::current().as_ref())?;
+            platform::watch_account(move || {
+                OBSERVED.invalidate();
+                refresh_tray(&watcher);
+            });
+            let menu = initial_menu(&handle)?;
             TrayIconBuilder::with_id(TRAY_ID)
                 .icon(app.default_window_icon().expect("missing app icon").clone())
                 .tooltip("rdswitch")
@@ -675,24 +758,47 @@ pub fn run() {
                 })
                 .on_menu_event(|app, event| handle_menu(app, event.id().as_ref()))
                 .build(app)?;
-            refresh_tray(&handle);
+            let first = handle.clone();
+            std::thread::spawn(move || refresh_tray(&first));
             updater::spawn_auto_check(handle.clone(), refresh_tray);
             if !std::env::args().any(|a| a == "--minimized") {
                 show_window(&handle);
             }
             Ok(())
         })
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while running tauri application")
+        .run(|_, event| {
+            // 不經過選單的結束方式無法取消，只能在離開前等待；從選單結束時閘門已經關閉，不會等待
+            if matches!(event, RunEvent::Exit) && !OPERATIONS.close_within(EXIT_WAIT) {
+                logging::error("app", "程式結束時仍有操作在進行，設定可能不完整");
+            }
+        });
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        autostart_audit_target, build_profile_views, current_label, exclusive, ServiceWarning as W,
+        autostart_audit_target, build_profile_views, current_label, toggle, ServiceWarning as W,
     };
     use crate::i18n::tr;
     use crate::profiles::Profile;
+
+    /// 查詢失敗時不可當成「未啟用」而反過來啟用。
+    #[test]
+    fn an_unknown_state_is_never_toggled() {
+        let refused = toggle(Err("timeout".into()), |_| panic!("不應該變更"));
+        assert_eq!(refused, Err("timeout".into()));
+        for current in [true, false] {
+            let mut set = None;
+            toggle(Ok(current), |on| {
+                set = Some(on);
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(set, Some(!current));
+        }
+    }
 
     fn prof(name: &str) -> Profile {
         Profile {
@@ -727,28 +833,6 @@ mod tests {
         // Linux 可用 pkexec、或已是 root
         assert_eq!(W::of(true, true, false, true), W::None);
         assert_eq!(W::of(true, true, true, false), W::None);
-    }
-
-    /// 同時進行的「讀出-修改-寫回」必須依序執行，否則後寫的會蓋掉先寫的變更。
-    #[test]
-    fn exclusive_serializes_read_modify_write() {
-        use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
-        static VALUE: AtomicU32 = AtomicU32::new(0);
-        let threads: Vec<_> = (0..8)
-            .map(|_| {
-                std::thread::spawn(|| {
-                    exclusive(|| {
-                        let v = VALUE.load(SeqCst);
-                        std::thread::sleep(std::time::Duration::from_millis(5));
-                        VALUE.store(v + 1, SeqCst);
-                    })
-                })
-            })
-            .collect();
-        for t in threads {
-            t.join().unwrap();
-        }
-        assert_eq!(VALUE.load(SeqCst), 8);
     }
 
     #[test]

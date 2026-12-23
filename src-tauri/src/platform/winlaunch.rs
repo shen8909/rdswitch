@@ -201,7 +201,7 @@ impl Drop for Suspended {
         // SAFETY: process 有效，且建立時取得完整權限。
         if unsafe { TerminateProcess(self.process.as_raw_handle(), 1) } == 0 {
             let e = io::Error::last_os_error();
-            eprintln!("無法結束未放行的子行程：{e}");
+            crate::logging::error("platform", &format!("無法結束未放行的子行程：{e}"));
         }
     }
 }

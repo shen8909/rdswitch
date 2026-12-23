@@ -197,6 +197,27 @@ pub fn error(module: &str, message: &str) {
     with_logger(|l| l.log(Level::Error, module, message, None));
 }
 
+/// 反覆檢查的狀態只在問題改變時記錄。畫面每次更新都會重新查詢，同樣的原因只記一次，
+/// 才不會洗掉其他紀錄；恢復正常之後再次發生會重新記錄。
+pub struct OnChange(std::sync::Mutex<Option<String>>);
+
+impl OnChange {
+    pub const fn new() -> Self {
+        Self(std::sync::Mutex::new(None))
+    }
+
+    /// `problem`：這次檢查的結果，`None` 代表正常。
+    pub fn observe(&self, problem: Option<String>, log: impl FnOnce(&str)) {
+        let mut last = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if *last != problem {
+            if let Some(reason) = &problem {
+                log(reason);
+            }
+            *last = problem;
+        }
+    }
+}
+
 pub fn audit(action: &str, target: &str, result: Outcome) {
     with_logger(|l| l.audit(action, target, result));
 }
@@ -269,6 +290,25 @@ mod tests {
     use super::*;
     use std::sync::{Arc, Mutex};
     use std::time::UNIX_EPOCH;
+
+    /// 畫面反覆更新時不重複記錄；原因改變，或恢復之後再次發生，都要再記一次。
+    #[test]
+    fn the_same_problem_is_logged_once_until_something_changes() {
+        let problems = OnChange::new();
+        let mut logged = vec![];
+        for problem in [
+            Some("a"),
+            Some("a"),
+            Some("b"),
+            None,
+            None,
+            Some("b"),
+            Some("b"),
+        ] {
+            problems.observe(problem.map(str::to_string), |r| logged.push(r.to_string()));
+        }
+        assert_eq!(logged, ["a", "b", "b"]);
+    }
 
     #[derive(Clone, Default)]
     struct Memory(Arc<Mutex<Vec<String>>>);
