@@ -75,6 +75,8 @@ Windows 上切換免安裝／無服務的 RustDesk 時，本程式會以**桌面
 
 本程式的 profile 與設定是每個帳號各自一份，因此這時看到的是那個管理員的。
 
+開啟 Windows 11 的[系統管理員保護](https://learn.microsoft.com/zh-tw/windows/security/application-security/application-control/administrator-protection/)（Administrator protection，預設關閉）時，即使在提示中同意的是你自己，也會受到相同的限制：Windows 會改用另一個由系統管理、設定檔分開的帳號執行提升權限的程式。在這種電腦上，請將 RustDesk 安裝為系統服務再用本程式切換。
+
 切換的設定：`custom-rendezvous-server`、`relay-server`、`api-server`、`key`。每次變更前都會把原本的設定備份到本程式的資料夾。
 
 ## 伺服器狀態
@@ -225,7 +227,7 @@ src-tauri/windows-admin.manifest   Windows 以系統管理員執行
 
 - 目前只在 Windows 驗證過。macOS／Linux 的設定路徑、`--option`、服務偵測，以及關閉與啟動 RustDesk 的方式都沒在實機測過；已安裝服務時切換需要 root；Linux 會在切換當下以 `pkexec` 跳出系統密碼視窗要求授權。這條路徑已實作，指令組裝有單元測試（含注入攻擊的案例），但密碼視窗本身尚未在實體 Linux 上試過。macOS 上以系統服務型態安裝的 RustDesk 暫不支援切換（見[切換如何生效](#切換如何生效)）。
 - macOS 更新時要求管理員授權的步驟尚未在實體 Mac 試過；其中由 root 執行的腳本有自動化測試（以一般權限執行）。
-- 「UAC 輸入另一個管理員帳號」的檢查以模擬的帳號做自動化測試，尚未以兩個真實帳號試過。
+- 「UAC 輸入另一個管理員帳號」的檢查以模擬的帳號做自動化測試，尚未以兩個真實帳號試過。Windows「系統管理員保護」的影響是依 Microsoft 文件判斷，也還沒有實際試過。
 - 安裝檔沒有程式碼簽章（Windows Authenticode／macOS 公證），作業系統會顯示安全警告。
 - RustDesk 以服務執行時，每次切換都需要系統管理員權限（Windows 為啟動時的 UAC）；目前沒有獨立的特權輔助程式。
 - UDP、中繼與 API 的連線檢查只做了一部分，見[伺服器狀態](#伺服器狀態)。

@@ -75,6 +75,8 @@ If you sign in to Windows with one account and enter **another administrator's a
 
 Profiles and settings of this app are stored per account, so in this situation you see the administrator's.
 
+The same restrictions apply when Windows 11's [Administrator protection](https://learn.microsoft.com/en-us/windows/security/application-security/application-control/administrator-protection/) is turned on (it is off by default), even if you approve the prompt as yourself: Windows then runs elevated programs under a separate, system-managed account with its own profile. Install RustDesk as a system service to switch with this app on such a computer.
+
 The settings that are switched: `custom-rendezvous-server`, `relay-server`, `api-server` and `key`. A backup of the previous config is written to the app data folder before every change.
 
 ## Server status
@@ -225,7 +227,7 @@ To add a language: add it to `Lang`/`ALL`/`TABLE` in `i18n.rs`, to `LANGS`/`DICT
 
 - Only verified on Windows. The macOS/Linux config paths, `--option`, service detection and the way RustDesk is closed/started have not been tested on real machines. With an installed service, switching needs root; on Linux the app asks for it with a `pkexec` password dialog at switch time. That path is implemented and its command building is unit-tested (including injection attempts), but the dialog itself has not been tried on a real Linux machine. On macOS, switching a RustDesk installed as a system service is not supported yet (see [How switching takes effect](#how-switching-takes-effect)).
 - The macOS update step that asks for an administrator has not been tried on a real Mac yet; its root script is covered by automated tests that run without administrator rights.
-- The check for a different administrator account in the UAC prompt is covered by automated tests with simulated accounts; it has not been tried with two real accounts yet.
+- The check for a different administrator account in the UAC prompt is covered by automated tests with simulated accounts; it has not been tried with two real accounts yet. The effect of Windows Administrator protection is derived from Microsoft's documentation and has not been tried either.
 - Installers are not code-signed (Windows Authenticode / macOS notarization), so the OS will show a security warning.
 - Every switch needs administrator privileges when RustDesk runs as a service (on Windows: the UAC prompt at launch); there is no privileged helper yet.
 - UDP/relay/API reachability is only partly covered; see [Server status](#server-status).
