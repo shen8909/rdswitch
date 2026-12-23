@@ -59,6 +59,8 @@ macOS 上若 RustDesk 已安裝為系統服務，本程式暫不支援切換，�
 
 Windows 版本帶有 `requireAdministrator` manifest，啟動時會跳 UAC。同樣的原因，「開機自動啟動」使用最高權限的排程工作（一般的 `Run` 登錄項目無法在登入時啟動需提升權限的程式）。
 
+Windows 上以系統管理員權限執行已安裝為服務的 RustDesk 之前，本程式會檢查執行檔、它會從自己的資料夾載入的檔案（所有 DLL 與 `data` 底下的全部內容），以及每一層上層資料夾的擁有者與權限。只要非系統管理員可以更改或替換其中任何一個，或無法確認（包含路徑經過連結），就會拒絕切換，並在畫面與日誌說明是哪個位置、什麼原因。安裝在哪個磁碟都可以，重點是權限：一般安裝在 `Program Files` 會通過；直接在資料磁碟上建立的資料夾，通常預設讓所有使用者都能修改，因此不會通過。
+
 Windows 上切換免安裝／無服務的 RustDesk 時，本程式會以**桌面使用者的一般權限**重新開啟 RustDesk，不會讓它繼承管理員權限。無法降低權限時（例如檔案總管沒有執行），本程式會顯示錯誤，不會改以管理員身分啟動，請自行開啟 RustDesk。唯一的例外是整個桌面本來就沒有一般權限可用的電腦（停用了 UAC，或以內建的 Administrator 帳號登入）：RustDesk 會以管理員權限重新開啟，與你自己點兩下開啟時相同。
 
 這個排程會在每次登入時以最高權限執行本程式，因此只有當本程式安裝在 `Program Files`（一般使用者無法替換執行檔）時才會建立。Windows 安裝檔在 0.1.3 之後的版本改為安裝到 `Program Files`（perMachine）。**若你安裝的是 0.1.3 或更早的版本**（每位使用者各自安裝在 `%LOCALAPPDATA%`），在那個位置會被拒絕開啟「開機自動啟動」：請先解除安裝舊版，再安裝新版；`%APPDATA%\rdswitch` 內的 profile 與設定會保留。
@@ -82,7 +84,10 @@ Windows 上切換免安裝／無服務的 RustDesk 時，本程式會以**桌面
 
 - 啟動後幾秒、之後每 6 小時，程式會向發佈來源查詢是否有較新的版本。有的話，視窗上方會出現橫幅，顯示新版本與更新內容。**沒有你的點選就不會安裝任何東西**：選「立即更新」（下載、驗證簽章、安裝，然後程式重新啟動），或選「稍後」（收起橫幅，下次啟動才會再提醒）。
 - 每個更新都有簽章。程式只會安裝簽章與內嵌公鑰相符的更新；簽章不正確的更新會被拒絕。發佈清單本身（`latest.json`）*沒有*簽章，所以程式也要求簽章裡帶有「簽章時的版本號」（`requireSignedVersion`），並在它與清單宣告的版本不一致時拒絕更新。這能擋下偽造的清單把「很高的版本號」配上「舊版、真的有簽章但已過時」的安裝檔。
-- 在 Windows，通過驗證的安裝檔會放在只有系統管理員可寫入的 `C:\Program Files\rdswitch-update`，並從那裡啟動；做不到時會中止更新並顯示錯誤。程式下次啟動後幾秒會移除這個資料夾。
+- 在 Windows，通過驗證的安裝檔會放在只有系統管理員可寫入的 `C:\Program Files\rdswitch-update`，並從那裡啟動。安裝程式自己的暫存檔也放在其中的 `temp` 子資料夾，不使用你的 `%TEMP%`；重新啟動程式之前，安裝掛鉤（`src-tauri/windows/hooks.nsh`）會把 `TEMP`、`TMP` 還原為原值。無法準備好受保護的資料夾時會中止更新並顯示錯誤。程式下次啟動後幾秒會移除這個資料夾。
+- 在 Linux，以 `.deb`／`.rpm` 安裝的版本會跳出 `pkexec` 密碼視窗要求授權。root 會先把套件複製到只有 root 可寫入的資料夾，確認 SHA-256 與通過簽章驗證的內容相符，才執行 `dpkg`／`rpm`。沒有 `pkexec` 時，程式會請你自行下載套件。AppImage 不需要授權即可替換。
+- 在 macOS，你的帳號有權限時會直接替換 App；否則會跳出密碼視窗要求管理員授權，由 root 以同樣方式核對下載的壓縮檔、自己解壓並安裝。以這種方式安裝的 App 屬於 `root:wheel`，所以之後每次更新都會再要求管理員授權，管理員帳號也一樣。
+- **從 0.2.0 或更早的版本更新**：更新是由已安裝的版本執行的，所以這一次仍會使用舊的、較不安全的步驟。如果你用的是 `.deb`／`.rpm`，或在 macOS 使用非管理員帳號，請不要按「立即更新」，改從 [Releases](https://github.com/shen8909/rdswitch/releases/latest) 下載新版並手動安裝。
 - 檢查更新只會透過 HTTPS 連到設定的發佈來源（GitHub Releases），沒有任何遙測。
 - 只有在 `plugins.updater.pubkey` 與 `plugins.updater.endpoints` 都設定好時，更新功能才會運作；本儲存庫兩者都已設定，所以官方版本會檢查更新。如果缺任何一項（例如 fork 後還沒設定自己的金鑰），更新功能會維持關閉，設定中會顯示「尚未設定更新來源」。見[發佈與啟用更新](#發佈與啟用更新)。
 
@@ -167,7 +172,7 @@ RDS_E2E_PROFILE=<已存在的 profile 名稱> cargo test --manifest-path src-tau
 5. 執行 `src-tauri/target/release/bundle/nsis/` 裡的安裝檔（會覆蓋已安裝的 rdswitch；profile 會保留）。啟動幾秒後，橫幅應顯示 `0.3.0-rc.1`。按「立即更新」，確認程式重新啟動、版本號已更新、profile 仍在。
 6. 更新後的預發行版會改回使用正式的更新清單，正式版 `0.3.0` 發佈後會自動收到。測完用 `git worktree remove ../rdswitch-old` 移除測試資料夾。
 
-**簽章測試（Windows x64）。** `src-tauri/tests/updater_e2e.rs` 會讓真正的更新外掛對著本機的假發佈來源與一個真實簽章過的安裝檔運作，全程不安裝任何東西。它檢查：真實的更新能下載並逐位元組驗證通過；檔案被竄改、金鑰不符、假造較高的版本號都會被拒絕。這些測試標了 `#[ignore]`；設定下列環境變數並加上 `--ignored` 才會執行：
+**簽章測試。** `src-tauri/tests/updater_e2e.rs` 會讓真正的更新外掛對著本機的假發佈來源運作，全程不安裝任何東西。它檢查：真實的更新能下載並逐位元組驗證通過；檔案被竄改、金鑰不符、假造較高的版本號都會被拒絕；以及 `requireSignedVersion` 防的是什麼。一般的 `cargo test`（含 CI）就會用記憶體中臨時產生的金鑰執行。要改用真實簽章過的安裝檔，請一起設定下列三個環境變數：
 
 ```
 npx tauri signer generate --ci -w /tmp/test.key            # 一次性的測試金鑰，不是你的發佈金鑰
@@ -177,10 +182,8 @@ npx tauri signer generate --ci -w /tmp/other.key           # 另一組不相干�
 RDS_UPDATER_TEST_EXE=<簽章過的 *-setup.exe 路徑> \
 RDS_UPDATER_TEST_PUB=/tmp/test.key.pub \
 RDS_UPDATER_TEST_OTHER_PUB=/tmp/other.key.pub \
-cargo test --manifest-path src-tauri/Cargo.toml --test updater_e2e -- --ignored --nocapture
+cargo test --manifest-path src-tauri/Cargo.toml --test updater_e2e -- --nocapture
 ```
-
-另可設定 `RDS_UPDATER_TEST_UNVERSIONED_EXE`，指向用 `npx tauri signer sign` 簽的安裝檔副本（它不會記錄版本號），就能一併示範 `requireSignedVersion` 防的是什麼。
 
 ## 架構
 
@@ -211,6 +214,7 @@ src-tauri/windows-admin.manifest   Windows 以系統管理員執行
 ## 已知限制
 
 - 目前只在 Windows 驗證過。macOS／Linux 的設定路徑、`--option`、服務偵測，以及關閉與啟動 RustDesk 的方式都沒在實機測過；已安裝服務時切換需要 root；Linux 會在切換當下以 `pkexec` 跳出系統密碼視窗要求授權。這條路徑已實作，指令組裝有單元測試（含注入攻擊的案例），但密碼視窗本身尚未在實體 Linux 上試過。macOS 上以系統服務型態安裝的 RustDesk 暫不支援切換（見[切換如何生效](#切換如何生效)）。
+- macOS 更新時要求管理員授權的步驟尚未在實體 Mac 試過；其中由 root 執行的腳本有自動化測試（以一般權限執行）。
 - 安裝檔沒有程式碼簽章（Windows Authenticode／macOS 公證），作業系統會顯示安全警告。
 - RustDesk 以服務執行時，每次切換都需要系統管理員權限（Windows 為啟動時的 UAC）；目前沒有獨立的特權輔助程式。
 - UDP、中繼與 API 的連線檢查只做了一部分，見[伺服器狀態](#伺服器狀態)。

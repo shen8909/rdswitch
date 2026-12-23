@@ -35,6 +35,7 @@ pub enum NodeKind {
 pub struct NodeFacts {
     pub kind: NodeKind,
     pub uid: u32,
+    pub gid: u32,
     pub mode: u32,
 }
 
@@ -81,6 +82,8 @@ impl Untrusted {
 
 /// 群組或其他人可寫入的權限位元。
 const GROUP_OTHER_WRITE: u32 = 0o022;
+/// 群組可寫入的權限位元。
+const GROUP_WRITE: u32 = 0o020;
 /// 任何人可執行的權限位元。
 const ANY_EXEC: u32 = 0o111;
 
@@ -118,6 +121,26 @@ pub fn check_root_owned_chain(
             break;
         }
         check_node(dir, stat(dir)?, NodeKind::Dir)?;
+    }
+    Ok(())
+}
+
+/// 檢查資料夾本身與每一層上層：都是真的目錄、由 root 擁有，且只有 root 與 `admin_gid`
+/// 群組可寫。通過代表一般使用者無法把路徑中的任何一段換掉。
+///
+/// 用於 macOS 的 /Applications（root:admin 0775）；`path` 必須是已解析 symlink 的絕對路徑。
+pub fn check_admin_dir_chain(
+    dir: &Path,
+    admin_gid: u32,
+    lstat: &dyn Fn(&Path) -> io::Result<NodeFacts>,
+) -> Result<(), Untrusted> {
+    for dir in dir.ancestors() {
+        let mut facts =
+            lstat(dir).map_err(|e| Untrusted::Unreadable(dir.to_path_buf(), e.to_string()))?;
+        if facts.gid == admin_gid {
+            facts.mode &= !GROUP_WRITE;
+        }
+        check_node(dir, facts, NodeKind::Dir)?;
     }
     Ok(())
 }
@@ -160,11 +183,13 @@ mod tests {
     const ROOT_DIR: NodeFacts = NodeFacts {
         kind: NodeKind::Dir,
         uid: 0,
+        gid: 0,
         mode: 0o40755,
     };
     const ROOT_EXE: NodeFacts = NodeFacts {
         kind: NodeKind::File,
         uid: 0,
+        gid: 0,
         mode: 0o100755,
     };
 
@@ -369,6 +394,61 @@ mod tests {
             }
         });
         assert!(matches!(r, Err(Untrusted::Unreadable(..))));
+    }
+
+    #[test]
+    fn admin_dir_chain_allows_only_the_admin_group_to_write() {
+        const ADMIN: u32 = 80;
+        const STAFF: u32 = 20;
+        let check = |apps: NodeFacts, root: NodeFacts| {
+            check_admin_dir_chain(Path::new("/Applications"), ADMIN, &|p| match p.to_str() {
+                Some("/Applications") => Ok(apps),
+                Some("/") => Ok(root),
+                _ => Err(io::Error::from(io::ErrorKind::NotFound)),
+            })
+        };
+        let apps = NodeFacts {
+            gid: ADMIN,
+            mode: 0o40775,
+            ..ROOT_DIR
+        };
+        assert_eq!(check(apps, ROOT_DIR), Ok(()));
+
+        let p = || PathBuf::from("/Applications");
+        // 所有本機使用者都在 staff 群組：它可寫就等於任何人可寫
+        let staff = NodeFacts { gid: STAFF, ..apps };
+        assert_eq!(
+            check(staff, ROOT_DIR),
+            Err(Untrusted::WritableByOthers(p()))
+        );
+        let world = NodeFacts {
+            mode: 0o40777,
+            ..apps
+        };
+        assert_eq!(
+            check(world, ROOT_DIR),
+            Err(Untrusted::WritableByOthers(p()))
+        );
+        let user = NodeFacts { uid: 501, ..apps };
+        assert_eq!(check(user, ROOT_DIR), Err(Untrusted::NotRootOwned(p())));
+        let link = NodeFacts {
+            kind: NodeKind::Symlink,
+            ..apps
+        };
+        assert_eq!(check(link, ROOT_DIR), Err(Untrusted::NotDirectory(p())));
+        // 上層有問題也要拒絕，查不到同樣拒絕
+        let bad_root = NodeFacts {
+            uid: 501,
+            ..ROOT_DIR
+        };
+        assert_eq!(
+            check(apps, bad_root),
+            Err(Untrusted::NotRootOwned(PathBuf::from("/")))
+        );
+        let missing = check_admin_dir_chain(Path::new("/nowhere"), ADMIN, &|_| {
+            Err(io::Error::from(io::ErrorKind::NotFound))
+        });
+        assert!(matches!(missing, Err(Untrusted::Unreadable(..))));
     }
 
     #[test]

@@ -18,8 +18,9 @@ mod profiles;
 mod settings;
 mod switch;
 mod tomledit;
-// 判斷邏輯為純函式，所有平台都編譯以便測試；實際只在 Linux 的提權流程使用
-#[cfg_attr(any(windows, target_os = "macos"), allow(dead_code))]
+// 判斷邏輯為純函式，所有平台都編譯以便測試；實際上 Linux 用於提權執行 RustDesk，
+// macOS 用於更新，各只用到一部分
+#[allow(dead_code)]
 mod trust;
 mod updater;
 mod validate;

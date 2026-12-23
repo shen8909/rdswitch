@@ -59,6 +59,8 @@ On macOS, switching is not supported yet when RustDesk is installed as a system 
 
 The Windows build carries a `requireAdministrator` manifest, so it asks for UAC at launch. For the same reason, "Start at login" uses a scheduled task with highest privileges (a plain `Run` registry entry cannot start an elevated program at logon).
 
+On Windows, the app runs the RustDesk registered as a service with administrator privileges only after checking the owner and permissions of the executable, of the files it loads from its folder (every DLL and everything under `data`), and of every folder above them. If someone other than an administrator could change or replace any of these, or if this cannot be confirmed (including when the path goes through a link), the switch is refused, and both the message and the log name the location and the reason. Any drive is fine as long as the permissions are: a normal installation under `Program Files` passes, while a folder created directly on a data drive usually lets every user modify it and does not.
+
 When switching a portable / no-service RustDesk on Windows, the app reopens RustDesk with the **desktop user's normal privileges**; it does not inherit administrator rights. If privileges cannot be lowered (for example Explorer is not running), the app shows an error instead of starting RustDesk as administrator, and you need to open RustDesk yourself. The only exception is a computer whose desktop has no normal privileges to begin with (UAC is turned off, or you are signed in as the built-in Administrator): RustDesk is then reopened as administrator, the same as when you double-click it yourself.
 
 Because that task runs the app with the highest privileges at every logon, the app only creates it when it is installed under `Program Files`, where regular users cannot replace the executable. The Windows installer therefore installs per machine (`Program Files`) in releases after 0.1.3. **If you installed 0.1.3 or earlier** (a per-user install under `%LOCALAPPDATA%`), "Start at login" is refused there: uninstall that version and install the new one; your profiles and settings in `%APPDATA%\rdswitch` are kept.
@@ -82,7 +84,10 @@ The app can check for a newer version and install it in place — no need to dow
 
 - A few seconds after start and then every 6 hours, the app asks the release feed whether a newer version exists. If so, a banner appears at the top of the window showing the new version and its release notes. **Nothing is installed without your click**: choose *Update now* (the update is downloaded, its signature verified, installed, and the app restarts) or *Later* (dismisses the banner until the next launch).
 - Every update is signed. The app only installs updates whose signature matches the public key embedded in the app; an update without a valid signature is rejected. The release feed itself (`latest.json`) is *not* signed, so the app also requires the signature to carry the version it was signed for (`requireSignedVersion`) and rejects the update if that differs from the version the feed announces. This blocks a forged feed from pairing a high version number with an older, genuinely signed (but outdated) build.
-- On Windows the verified installer is placed in `C:\Program Files\rdswitch-update`, which only administrators can write to, and started from there. If that is not possible the update stops with an error. The app removes the folder a few seconds after its next start.
+- On Windows the verified installer is placed in `C:\Program Files\rdswitch-update`, which only administrators can write to, and started from there. The installer's own temporary files go to a `temp` folder inside it instead of your `%TEMP%`; an installer hook (`src-tauri/windows/hooks.nsh`) puts the original `TEMP`/`TMP` back before the app is restarted. If the protected folders cannot be set up, the update stops with an error. The app removes the folder a few seconds after its next start.
+- On Linux, a `.deb`/`.rpm` install asks for authorization with a `pkexec` password dialog. Root copies the package to a folder only root can write to, checks that its SHA-256 matches the content whose signature was verified, and only then runs `dpkg`/`rpm`. Without `pkexec` the app asks you to download the package yourself. The AppImage is replaced without authorization.
+- On macOS the app is replaced directly when your account is allowed to. Otherwise a password dialog asks for an administrator, and root verifies the downloaded archive the same way, unpacks it itself and installs it. An app installed that way belongs to `root:wheel`, so later updates ask for an administrator again, even on an administrator account.
+- **Updating from 0.2.0 or earlier**: the version already installed performs the update, so this one update still uses the old, less safe steps. If you installed the `.deb`/`.rpm`, or use macOS with a non-administrator account, download the new version from [Releases](https://github.com/shen8909/rdswitch/releases/latest) and install it manually instead of choosing *Update now*.
 - Checks only contact the configured release feed (GitHub Releases) over HTTPS. There is no telemetry.
 - The updater only runs when both `plugins.updater.pubkey` and `plugins.updater.endpoints` are configured; this repository ships with both, so official builds check for updates. If either is missing (for example in a fork that has not set up its own key), the updater stays off and Settings shows "no update source is configured". See [Releasing](#releasing-and-enabling-updates).
 
@@ -167,7 +172,7 @@ Before announcing it, test the whole chain once with a prerelease, as described 
 5. Run the installer from `src-tauri/target/release/bundle/nsis/` (it replaces the installed rdswitch; profiles are kept). A few seconds after start the banner should offer `0.3.0-rc.1`. Choose *Update now*, then confirm that the app restarts, reports the new version and still has your profiles.
 6. The installed prerelease uses the official feed again, so it updates to `0.3.0` once that is published. Remove the test folder with `git worktree remove ../rdswitch-old`.
 
-**Signature tests (Windows x64).** `src-tauri/tests/updater_e2e.rs` runs the real updater plugin against a local fake feed and a real signed installer, without installing anything. It checks that a genuine update verifies and downloads byte-for-byte, and that a tampered file, a wrong key, and a forged higher version number are all rejected. These tests are marked `#[ignore]`; set these variables and pass `--ignored` to run them:
+**Signature tests.** `src-tauri/tests/updater_e2e.rs` runs the real updater plugin against a local fake feed, without installing anything. It checks that a genuine update verifies and downloads byte-for-byte, that a tampered file, a wrong key, and a forged higher version number are all rejected, and what `requireSignedVersion` protects against. A plain `cargo test` (and CI) runs them with throwaway keys generated in memory. To run them against a real signed installer instead, set all three variables below:
 
 ```
 npx tauri signer generate --ci -w /tmp/test.key            # throw-away key, not your release key
@@ -177,10 +182,8 @@ npx tauri signer generate --ci -w /tmp/other.key           # an unrelated key
 RDS_UPDATER_TEST_EXE=<path to the signed *-setup.exe> \
 RDS_UPDATER_TEST_PUB=/tmp/test.key.pub \
 RDS_UPDATER_TEST_OTHER_PUB=/tmp/other.key.pub \
-cargo test --manifest-path src-tauri/Cargo.toml --test updater_e2e -- --ignored --nocapture
+cargo test --manifest-path src-tauri/Cargo.toml --test updater_e2e -- --nocapture
 ```
-
-Optionally set `RDS_UPDATER_TEST_UNVERSIONED_EXE` to a copy of the installer signed with `npx tauri signer sign` (which records no version) to also show what `requireSignedVersion` protects against.
 
 ## Architecture
 
@@ -211,6 +214,7 @@ To add a language: add it to `Lang`/`ALL`/`TABLE` in `i18n.rs`, to `LANGS`/`DICT
 ## Known limitations
 
 - Only verified on Windows. The macOS/Linux config paths, `--option`, service detection and the way RustDesk is closed/started have not been tested on real machines. With an installed service, switching needs root; on Linux the app asks for it with a `pkexec` password dialog at switch time. That path is implemented and its command building is unit-tested (including injection attempts), but the dialog itself has not been tried on a real Linux machine. On macOS, switching a RustDesk installed as a system service is not supported yet (see [How switching takes effect](#how-switching-takes-effect)).
+- The macOS update step that asks for an administrator has not been tried on a real Mac yet; its root script is covered by automated tests that run without administrator rights.
 - Installers are not code-signed (Windows Authenticode / macOS notarization), so the OS will show a security warning.
 - Every switch needs administrator privileges when RustDesk runs as a service (on Windows: the UAC prompt at launch); there is no privileged helper yet.
 - UDP/relay/API reachability is only partly covered; see [Server status](#server-status).

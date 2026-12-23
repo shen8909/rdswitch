@@ -62,12 +62,23 @@ pub fn config_complete(cfg: &serde_json::Value) -> bool {
     pubkey_ok && endpoints_ok
 }
 
+fn config(app: &AppHandle) -> Option<&serde_json::Value> {
+    app.config().plugins.0.get("updater")
+}
+
 pub fn configured(app: &AppHandle) -> bool {
-    app.config()
-        .plugins
-        .0
-        .get("updater")
-        .is_some_and(config_complete)
+    config(app).is_some_and(config_complete)
+}
+
+/// 手動下載的頁面：由內嵌設定的更新網址推得（GitHub 的 `releases/latest`），
+/// 不使用更新清單裡的網址，清單本身沒有簽章。
+fn download_page(cfg: &serde_json::Value) -> Option<&str> {
+    let endpoint = cfg.get("endpoints")?.get(0)?.as_str()?;
+    Some(
+        endpoint
+            .strip_suffix("/download/latest.json")
+            .unwrap_or(endpoint),
+    )
 }
 
 fn info_of(u: &Update) -> UpdateInfo {
@@ -114,8 +125,14 @@ pub async fn check(app: &AppHandle) -> Result<UpdateCheck, String> {
     }
 }
 
+fn manual_page(app: &AppHandle) -> &str {
+    config(app).and_then(download_page).unwrap_or_default()
+}
+
 /// 下載、驗證簽章並安裝先前找到的更新，然後重新啟動。Windows 的安裝程式會自行結束並重新啟動本程式。
 pub async fn install(app: &AppHandle) -> Result<(), String> {
+    // 不能自動更新的安裝形式在下載前就說明，待安裝的更新保留著
+    crate::platform::ensure_update_supported(manual_page(app))?;
     let update = app
         .state::<Pending>()
         .0
@@ -161,9 +178,20 @@ fn apply(app: &AppHandle, _update: &Update, installer: &[u8]) -> Result<(), Stri
     std::process::exit(0)
 }
 
-#[cfg(not(windows))]
+/// macOS 不使用外掛的安裝步驟，見 `platform::macupdate`。
+#[cfg(target_os = "macos")]
+fn apply(app: &AppHandle, update: &Update, installer: &[u8]) -> Result<(), String> {
+    update.verify(installer).map_err(|e| e.to_string())?;
+    crate::platform::install_app_update(installer, manual_page(app))
+}
+
+/// Linux 的 deb/rpm 不使用外掛的安裝步驟，見 `platform::linuxupdate`；
+/// AppImage 不需要提升權限，仍由外掛安裝。
+#[cfg(all(unix, not(target_os = "macos")))]
 fn apply(_app: &AppHandle, update: &Update, installer: &[u8]) -> Result<(), String> {
-    update.install(installer).map_err(|e| e.to_string())
+    update.verify(installer).map_err(|e| e.to_string())?;
+    crate::platform::install_update_package(installer)
+        .unwrap_or_else(|| update.install(installer).map_err(|e| e.to_string()))
 }
 
 /// 背景定期檢查；找到新版本就通知前端並更新系統匣。失敗（例如離線）只記日誌，下次再試。
@@ -223,6 +251,25 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn download_page_comes_from_the_embedded_endpoint() {
+        let page = |url: &str| {
+            let cfg = json!({ "endpoints": [url] });
+            download_page(&cfg).map(str::to_string)
+        };
+        assert_eq!(
+            page("https://github.com/acme/tool/releases/latest/download/latest.json").as_deref(),
+            Some("https://github.com/acme/tool/releases/latest")
+        );
+        // 其他形式的網址原樣顯示
+        assert_eq!(
+            page("https://example.com/feed.json").as_deref(),
+            Some("https://example.com/feed.json")
+        );
+        assert_eq!(download_page(&json!({ "endpoints": [] })), None);
+        assert_eq!(download_page(&json!({})), None);
+    }
+
     /// 專案實際發佈用的設定檔：確認 JSON 結構是外掛看得懂的（欄位名稱、型別），並反映目前是否已設定。
     #[test]
     fn shipped_config_has_the_updater_section() {
@@ -266,6 +313,18 @@ mod tests {
         let windows = &conf["plugins"]["updater"]["windows"];
         assert_eq!(windows["installMode"], "passive");
         assert!(windows.get("installerArgs").is_none());
+    }
+
+    /// 更新時安裝程式的 TEMP、TMP 會改向受保護的資料夾，靠這個掛鉤在重新啟動本程式前還原；
+    /// 少了它，更新後的程式會使用一個已被清除的暫存資料夾。
+    #[test]
+    fn shipped_config_includes_the_installer_hook() {
+        let conf: serde_json::Value =
+            serde_json::from_str(include_str!("../tauri.conf.json")).unwrap();
+        assert_eq!(
+            conf["bundle"]["windows"]["nsis"]["installerHooks"],
+            "./windows/hooks.nsh"
+        );
     }
 
     /// 出貨的設定必須是「更新已啟用」（公鑰與網址都已填寫）。

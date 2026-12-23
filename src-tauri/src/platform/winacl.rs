@@ -1,9 +1,10 @@
-//! 確認已開啟的檔案或資料夾「只有系統管理員可寫入」（擁有者與 DACL）。
+//! 確認已開啟的檔案或資料夾「非管理員最多只有指定的權限」（擁有者與 DACL）。
 //!
 //! 判斷規則是純函式（`check`），與讀取 Win32 安全性描述元的部分（`read`）分開。
-//! 採允許清單：不認得的 ACE 種類、唯讀以外的權限一律拒絕。
+//! 採允許清單：不認得的 ACE 種類、`OthersMay` 以外的權限一律拒絕。
 
 use std::ffi::c_void;
+use std::fmt;
 use std::fs::File;
 use std::io;
 use std::os::windows::io::AsRawHandle;
@@ -25,6 +26,66 @@ const READ_ONLY_MASK: u32 = 0x0000_0001 // FILE_READ_DATA / FILE_LIST_DIRECTORY
     | 0x0010_0000 // SYNCHRONIZE
     | 0x2000_0000 // GENERIC_EXECUTE
     | 0x8000_0000; // GENERIC_READ
+
+const FILE_ADD_FILE: u32 = 0x0000_0002;
+const FILE_ADD_SUBDIRECTORY: u32 = 0x0000_0004;
+const FILE_WRITE_EA: u32 = 0x0000_0010;
+const FILE_WRITE_ATTRIBUTES: u32 = 0x0000_0100;
+const DELETE: u32 = 0x0001_0000;
+
+/// 受信任的主體以外，其他人在某個物件上最多可以有的權限。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OthersMay(u32);
+
+impl OthersMay {
+    /// 只能讀取與執行。
+    pub const READ: Self = Self(READ_ONLY_MASK);
+
+    /// 只用於資料夾：另外可以新增檔案與子資料夾。無法改名、刪除或取代既有的項目
+    /// （需要該項目的 DELETE 或這裡的 FILE_DELETE_CHILD），也無法改名這個資料夾本身。
+    pub const ADD_ENTRIES: Self = Self(Self::READ.0 | FILE_ADD_FILE | FILE_ADD_SUBDIRECTORY);
+
+    /// 只用於磁碟根目錄：Windows 格式化資料磁碟時，預設讓 Authenticated Users 有「修改」權限。
+    /// 根目錄本身不能改名或刪除，所以 DELETE 與屬性寫入在這裡影響不到底下既有的項目；
+    /// 刪除子項（FILE_DELETE_CHILD）、改寫 DACL 或擁有者仍然不允許。
+    pub const VOLUME_ROOT: Self =
+        Self(Self::ADD_ENTRIES.0 | DELETE | FILE_WRITE_EA | FILE_WRITE_ATTRIBUTES);
+
+    fn permits(self, mask: u32) -> bool {
+        mask & !self.0 == 0
+    }
+}
+
+/// 不符合要求的原因。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Violation {
+    /// 擁有者不是受信任的主體（擁有者可以改寫 DACL）。
+    Owner(String),
+    /// 沒有 DACL，等於所有人都有完整權限。
+    NoAcl,
+    /// 不認得的 ACE 種類，無法判斷。
+    UnknownEntry,
+    /// 其他主體有超出允許範圍的權限。
+    Writable { sid: String, mask: u32 },
+}
+
+impl fmt::Display for Violation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Owner(sid) => write!(f, "owned by {sid}"),
+            Self::NoAcl => f.write_str("no access control list"),
+            Self::UnknownEntry => f.write_str("unsupported access control entry"),
+            Self::Writable { sid, mask } => write!(f, "writable by {sid} ({mask:#010x})"),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub enum AclError {
+    Violation(Violation),
+    /// 查詢失敗，無法判斷。
+    Query(io::Error),
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AceKind {
@@ -55,18 +116,20 @@ fn trusted(sid: &str) -> bool {
 }
 
 /// 擁有者可以改寫 DACL，所以擁有者也必須是受信任的主體。
-fn check(s: &Security) -> Result<(), String> {
+fn check(s: &Security, others: OthersMay) -> Result<(), Violation> {
     if !trusted(&s.owner) {
-        return Err(format!("owned by {}", s.owner));
+        return Err(Violation::Owner(s.owner.clone()));
     }
-    let aces = s.dacl.as_ref().ok_or("no access control list")?;
-    for ace in aces {
+    for ace in s.dacl.as_ref().ok_or(Violation::NoAcl)? {
         match ace.kind {
-            AceKind::Other => return Err("unsupported access control entry".into()),
+            AceKind::Other => return Err(Violation::UnknownEntry),
             AceKind::Allow
-                if !ace.inherit_only && !trusted(&ace.sid) && ace.mask & !READ_ONLY_MASK != 0 =>
+                if !ace.inherit_only && !trusted(&ace.sid) && !others.permits(ace.mask) =>
             {
-                return Err(format!("writable by {} ({:#010x})", ace.sid, ace.mask));
+                return Err(Violation::Writable {
+                    sid: ace.sid.clone(),
+                    mask: ace.mask,
+                });
             }
             AceKind::Allow | AceKind::Deny => {}
         }
@@ -74,14 +137,20 @@ fn check(s: &Security) -> Result<(), String> {
     Ok(())
 }
 
-/// 擁有者與所有可寫入者都必須是系統管理員層級，否則回傳 PermissionDenied。
+/// 擁有者必須是系統管理員層級，其他主體的權限不得超過 `others`。
 /// 查詢的是已開啟的 handle（需要 READ_CONTROL），不會受路徑被替換影響。
+pub fn verify(file: &File, others: OthersMay) -> Result<(), AclError> {
+    check(&read(file).map_err(AclError::Query)?, others).map_err(AclError::Violation)
+}
+
+/// 擁有者與所有可寫入者都必須是系統管理員層級，否則回傳 PermissionDenied。
 pub fn verify_admin_only(file: &File) -> io::Result<()> {
-    check(&read(file)?).map_err(|reason| {
-        io::Error::new(
+    verify(file, OthersMay::READ).map_err(|e| match e {
+        AclError::Query(e) => e,
+        AclError::Violation(v) => io::Error::new(
             io::ErrorKind::PermissionDenied,
-            format!("not restricted to administrators: {reason}"),
-        )
+            format!("not restricted to administrators: {v}"),
+        ),
     })
 }
 
@@ -254,6 +323,12 @@ mod tests {
     const PERSON: &str = "S-1-5-21-1-2-3-1001";
     const READ_EXECUTE: u32 = 0x0012_00a9;
     const FULL: u32 = 0x001f_01ff;
+    /// 由嚴格到寬鬆。
+    const ALL_LIMITS: [OthersMay; 3] = [
+        OthersMay::READ,
+        OthersMay::ADD_ENTRIES,
+        OthersMay::VOLUME_ROOT,
+    ];
 
     fn allow(sid: &str, mask: u32) -> Ace {
         Ace {
@@ -282,7 +357,7 @@ mod tests {
                     allow(USERS, READ_EXECUTE),
                 ]),
             };
-            assert_eq!(check(&s), Ok(()));
+            assert_eq!(check(&s, OthersMay::READ), Ok(()));
         }
     }
 
@@ -292,7 +367,9 @@ mod tests {
             owner: PERSON.into(),
             dacl: Some(vec![allow(ADMINS, FULL)]),
         };
-        assert!(check(&s).unwrap_err().contains(PERSON));
+        let violation = check(&s, OthersMay::READ).unwrap_err();
+        assert_eq!(violation, Violation::Owner(PERSON.into()));
+        assert!(violation.to_string().contains(PERSON));
     }
 
     #[test]
@@ -301,14 +378,20 @@ mod tests {
             owner: ADMINS.into(),
             dacl: None,
         };
-        assert!(check(&s).is_err());
+        for others in ALL_LIMITS {
+            assert_eq!(check(&s, others), Err(Violation::NoAcl));
+        }
     }
 
     #[test]
     fn every_right_beyond_reading_is_rejected_for_other_principals() {
         for bit in (0..32).map(|n| 1u32 << n) {
             let s = admin_owned(vec![allow(ADMINS, FULL), allow(USERS, READ_EXECUTE | bit)]);
-            assert_eq!(check(&s).is_ok(), bit & READ_ONLY_MASK != 0, "{bit:#010x}");
+            assert_eq!(
+                check(&s, OthersMay::READ).is_ok(),
+                bit & READ_ONLY_MASK != 0,
+                "{bit:#010x}"
+            );
         }
         // 寫入、附加、刪除子項、刪除、改 DACL、改擁有者、GENERIC_WRITE、GENERIC_ALL
         for bit in [
@@ -329,13 +412,58 @@ mod tests {
     fn unknown_entries_are_rejected_and_inherit_only_or_deny_entries_are_not() {
         let mut other = allow(ADMINS, 0);
         other.kind = AceKind::Other;
-        assert!(check(&admin_owned(vec![other])).is_err());
+        for others in ALL_LIMITS {
+            let result = check(&admin_owned(vec![other.clone()]), others);
+            assert_eq!(result, Err(Violation::UnknownEntry));
+        }
 
         let mut inherit_only = allow("S-1-3-0", FULL); // CREATOR OWNER
         inherit_only.inherit_only = true;
         let mut deny = allow(USERS, FULL);
         deny.kind = AceKind::Deny;
-        assert_eq!(check(&admin_owned(vec![inherit_only, deny])), Ok(()));
+        assert_eq!(
+            check(&admin_owned(vec![inherit_only, deny]), OthersMay::READ),
+            Ok(())
+        );
+    }
+
+    /// 能改名、刪除或取代既有項目，或能改寫權限的，在任何位置都不允許。
+    #[test]
+    fn rights_that_allow_replacing_entries_are_never_permitted() {
+        const DELETE_CHILD: u32 = 0x40;
+        const WRITE_DAC: u32 = 0x4_0000;
+        const WRITE_OWNER: u32 = 0x8_0000;
+        const GENERIC_ALL: u32 = 0x1000_0000;
+        const GENERIC_WRITE: u32 = 0x4000_0000;
+        for bit in [
+            DELETE_CHILD,
+            WRITE_DAC,
+            WRITE_OWNER,
+            GENERIC_ALL,
+            GENERIC_WRITE,
+            FULL,
+        ] {
+            for others in ALL_LIMITS {
+                let s = admin_owned(vec![allow(USERS, READ_EXECUTE | bit)]);
+                assert!(check(&s, others).is_err(), "{others:?} {bit:#010x}");
+            }
+        }
+    }
+
+    /// 取自真實電腦的預設權限：C: 的根目錄可新增資料夾，資料磁碟的根目錄可「修改」。
+    /// 只在相符的位置接受；同樣的權限出現在一般資料夾就代表它可以被改名或刪除。
+    #[test]
+    fn default_volume_roots_are_accepted_only_where_they_are_harmless() {
+        const AUTHENTICATED_USERS: &str = "S-1-5-11";
+        const MODIFY: u32 = 0x0013_01bf;
+        let accepted = |mask| {
+            let s = admin_owned(vec![allow(ADMINS, FULL), allow(AUTHENTICATED_USERS, mask)]);
+            ALL_LIMITS.map(|others| check(&s, others).is_ok())
+        };
+        assert_eq!(accepted(FILE_ADD_SUBDIRECTORY), [false, true, true]);
+        assert_eq!(accepted(MODIFY), [false, false, true]);
+        assert_eq!(accepted(READ_EXECUTE), [true, true, true]);
+        assert_eq!(accepted(READ_EXECUTE | DELETE), [false, false, true]);
     }
 
     fn open(p: &Path) -> File {

@@ -44,10 +44,11 @@ base64 = "0.23"
 regex = "1"
 # 備份檔名的隨機成分（作業系統的密碼學安全亂數）。這個版本原本就在相依樹中，由 Cargo.lock 鎖定。
 getrandom = "0.4.3"
-# 以下兩個只有 macOS 的 root 小工具使用（src/machelper）；版本原本就在相依樹中，由 Cargo.lock 鎖定。
-# 核准清單的 ID（SHA-256）
-sha2 = "0.11.1"
-# 確認逐行改寫後的設定檔「只有伺服器選項改變」；只需要解析
+# SHA-256：Linux 與 macOS 更新時由 root 核對內容，以及 macOS root 小工具（src/machelper）的核准清單 ID。
+# 小工具的測試在所有平台執行，所以不限平台。這個版本原本就在相依樹中（wry 依賴它）。授權 MIT OR Apache-2.0。
+sha2 = "0.10"
+# 只有 macOS root 小工具使用：確認逐行改寫後的設定檔「只有伺服器選項改變」；只需要解析。
+# 這個版本原本就在相依樹中，由 Cargo.lock 鎖定。
 toml = { version = "1.1.8", default-features = false, features = ["std", "parse", "serde"] }
 # 日誌的大小輪替與 gzip（只用它的 FileLogWriter）；固定版本。授權 MIT OR Apache-2.0。
 flexi_logger = { version = "=0.32.1", default-features = false, features = ["compress"] }
@@ -63,6 +64,10 @@ tiny_http = "0.12"
 flate2 = "1"
 # 驗證出貨設定裡的公鑰格式（更新外掛本來就依賴它，這裡只是在測試中直接使用）
 minisign-verify = "0.3"
+# 更新整合測試臨時產生金鑰並簽章（與 minisign-verify 同一位作者）；固定版本。授權 MIT。
+minisign = "=0.7.9"
+# 測試用的暫存資料夾（更新外掛本來就依賴它）
+tempfile = "3"
 
 # Windows 的開機自動啟動改用排程工作（見 platform.rs），其他平台才用 plugin
 [target.'cfg(not(windows))'.dependencies]
@@ -72,6 +77,10 @@ tauri-plugin-autostart = "2"
 # 這個版本原本就在相依樹中（tauri 等間接依賴），不增加新的來源；實際版本由 Cargo.lock 鎖定。
 [target.'cfg(unix)'.dependencies]
 libc = "0.2.190"
+
+# macOS 更新的暫存資料夾：隨機名稱、只有自己可進入、結束時自動移除。更新外掛本來就依賴它。授權 MIT OR Apache-2.0。
+[target.'cfg(target_os = "macos")'.dependencies]
+tempfile = "3"
 
 # Windows：直接呼叫系統 API 查詢權杖、行程與登錄，不解析外部指令的輸出。只有 FFI 宣告（MIT OR Apache-2.0）。
 # 這個版本原本就在相依樹中（tauri 等間接依賴），不增加新的來源；實際版本由 Cargo.lock 鎖定。

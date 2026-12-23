@@ -322,6 +322,32 @@ const TABLE: &[(&str, [&str; 4])] = &[
         ],
     ),
     (
+        "err.unprotected_exe",
+        [
+            "無法確認 RustDesk 只有系統管理員能更改，因此拒絕以系統管理員權限執行：{path}（{reason}）。請將 RustDesk 重新安裝到 Program Files，或修正這個位置的權限後再試",
+            "Could not confirm that only administrators can change RustDesk, so it was not run with administrator privileges: {path} ({reason}). Reinstall RustDesk under Program Files, or correct the permissions of this location, and try again.",
+            "无法确认 RustDesk 只有系统管理员能更改，因此拒绝以管理员权限运行：{path}（{reason}）。请将 RustDesk 重新安装到 Program Files，或修正这个位置的权限后再试",
+            "RustDesk を変更できるのが管理者だけであることを確認できないため、管理者権限での実行を拒否しました：{path}（{reason}）。RustDesk を Program Files に再インストールするか、この場所のアクセス許可を修正してから再度お試しください",
+        ],
+    ),
+    ("trust.not_local", ["不是本機磁碟上的完整路徑", "not a full path on a local disk", "不是本机磁盘上的完整路径", "ローカルディスク上の完全なパスではありません"]),
+    (
+        "trust.redirected",
+        [
+            "路徑經過連結、掛載點或對應的磁碟代號，實際位置不同",
+            "the path goes through a link, mount point, or mapped drive letter and leads to a different location",
+            "路径经过链接、挂载点或映射的盘符，实际位置不同",
+            "パスがリンク、マウントポイント、または割り当てられたドライブ文字を経由しており、実際の場所が異なります",
+        ],
+    ),
+    ("trust.wrong_type", ["不是一般的檔案或資料夾", "not a regular file or folder", "不是普通的文件或文件夹", "通常のファイルまたはフォルダーではありません"]),
+    ("trust.too_many", ["要檢查的檔案太多，無法逐一確認", "there are too many files to check one by one", "要检查的文件太多，无法逐一确认", "確認するファイルが多すぎるため、すべてを確認できません"]),
+    ("trust.owner", ["擁有者不是系統管理員：{sid}", "the owner is not an administrator: {sid}", "所有者不是系统管理员：{sid}", "所有者が管理者ではありません：{sid}"]),
+    ("trust.writable", ["非系統管理員可以更改它：{sid}", "it can be changed by non-administrators: {sid}", "非系统管理员可以更改它：{sid}", "管理者以外が変更できます：{sid}"]),
+    ("trust.no_acl", ["沒有設定權限，任何人都能更改", "no permissions are set, so anyone can change it", "没有设置权限，任何人都能更改", "アクセス許可が設定されておらず、誰でも変更できます"]),
+    ("trust.unknown_entry", ["含有無法判讀的權限設定", "it has a permission entry that cannot be interpreted", "含有无法解读的权限设置", "解釈できないアクセス許可の設定が含まれています"]),
+    ("trust.unreadable", ["無法確認權限：{err}", "its permissions could not be checked: {err}", "无法确认权限：{err}", "アクセス許可を確認できません：{err}"]),
+    (
         "err.mismatch",
         [
             "切換後讀回的 {field} 為「{now}」，與預期「{expected}」不符",
@@ -424,8 +450,57 @@ const TABLE: &[(&str, [&str; 4])] = &[
         ],
     ),
     (
+        "err.update_invalid_temp",
+        [
+            "環境變數 {name} 的值不是有效的資料夾路徑，已中止更新。請修正後重新啟動本程式再試",
+            "The environment variable {name} is not a valid folder path, so the update was stopped. Correct it, restart this app and try again.",
+            "环境变量 {name} 的值不是有效的文件夹路径，已中止更新。请修正后重新启动本程序再试",
+            "環境変数 {name} の値が有効なフォルダーのパスではないため、更新を中止しました。修正してからこのアプリを再起動し、もう一度お試しください",
+        ],
+    ),
+    (
         "err.update_launch",
         ["無法啟動安裝程式：{err}", "Could not start the installer: {err}", "无法启动安装程序：{err}", "インストーラーを起動できませんでした：{err}"],
+    ),
+    (
+        "err.update_tampered",
+        [
+            "安裝前發現更新檔與通過簽章驗證的內容不同，已中止更新，未做任何變更",
+            "The update file no longer matched the content whose signature was verified. The update was stopped; nothing was changed.",
+            "安装前发现更新文件与通过签名验证的内容不同，已中止更新，未做任何更改",
+            "インストール前に、更新ファイルが署名を検証した内容と異なることを検出しました。更新を中止し、変更は行っていません",
+        ],
+    ),
+    (
+        "err.update_no_pkexec",
+        [
+            "這個版本由系統套件（deb／rpm）安裝，更新需要系統管理員授權，但找不到 pkexec，無法自動安裝。請到 {url} 下載新版套件後自行安裝",
+            "This copy was installed from a system package (deb/rpm), so updating needs administrator authorization, but pkexec was not found. Download the new package from {url} and install it yourself.",
+            "这个版本由系统软件包（deb／rpm）安装，更新需要系统管理员授权，但找不到 pkexec，无法自动安装。请到 {url} 下载新版软件包后自行安装",
+            "このアプリはシステムパッケージ（deb／rpm）でインストールされており、更新には管理者の認証が必要ですが、pkexec が見つかりません。{url} から新しいパッケージをダウンロードしてインストールしてください",
+        ],
+    ),
+    (
+        "err.update_location",
+        [
+            "App 所在的位置無法安全地自動更新（{path}：{err}）。請到 {url} 下載新版後自行安裝",
+            "The app cannot be updated safely where it is ({path}: {err}). Download the new version from {url} and install it yourself.",
+            "App 所在的位置无法安全地自动更新（{path}：{err}）。请到 {url} 下载新版后自行安装",
+            "アプリの場所では安全に自動更新できません（{path}：{err}）。{url} から新しいバージョンをダウンロードしてインストールしてください",
+        ],
+    ),
+    (
+        "err.update_not_restored",
+        [
+            "無法放入新版，舊版也沒能放回原位。舊版保留在 {path}，請儘快移回",
+            "The new version could not be put in place and the previous one could not be put back. The previous version is kept at {path}; move it back soon.",
+            "无法放入新版，旧版也没能放回原位。旧版保留在 {path}，请尽快移回",
+            "新しいバージョンを配置できず、以前のバージョンも元に戻せませんでした。以前のバージョンは {path} にあります。早めに元の場所へ戻してください",
+        ],
+    ),
+    (
+        "update.auth_prompt",
+        ["rdswitch 要安裝更新。", "rdswitch wants to install an update.", "rdswitch 要安装更新。", "rdswitch が更新をインストールしようとしています。"],
     ),
     ("err.empty_input", ["內容是空的", "The input is empty", "内容为空", "入力が空です"]),
     (
@@ -481,6 +556,17 @@ mod tests {
             "err.unelevated_no_desktop",
             "err.unelevated_desktop_is_admin",
             "err.unelevated_failed",
+            "err.untrusted_exe",
+            "err.unprotected_exe",
+            "trust.not_local",
+            "trust.redirected",
+            "trust.wrong_type",
+            "trust.too_many",
+            "trust.owner",
+            "trust.writable",
+            "trust.no_acl",
+            "trust.unknown_entry",
+            "trust.unreadable",
         ] {
             assert!(TABLE.iter().any(|(k, _)| *k == key), "缺少鍵：{key}");
         }
