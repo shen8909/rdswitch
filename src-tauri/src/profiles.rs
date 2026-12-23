@@ -9,6 +9,7 @@ use crate::atomicfile::AtomicWriter;
 use crate::backup;
 use crate::i18n::{tr, trf};
 use crate::platform::{self, CONFIG_NAME};
+use crate::switch::{self, OptionStore};
 use crate::tomledit::{self, Change};
 use crate::validate::{self, Invalid};
 use serde::{Deserialize, Serialize};
@@ -28,27 +29,29 @@ pub struct Profile {
     pub key: String, // 公鑰
 }
 
+/// 切換時當成一個整體處理的 RustDesk 選項（依寫入順序）。
+const OPTION_KEYS: [&str; 4] = [
+    "custom-rendezvous-server",
+    "relay-server",
+    "api-server",
+    "key",
+];
+
 impl Profile {
+    /// 每個選項應有的值；空字串代表官方預設。
+    fn options(&self) -> [(&'static str, &str); 4] {
+        let values = [&self.server, &self.relay, &self.api, &self.key];
+        std::array::from_fn(|i| (OPTION_KEYS[i], values[i].as_str()))
+    }
+
     fn changes(&self) -> Vec<Change> {
-        let opt = |v: &str| (!v.is_empty()).then(|| v.to_string());
-        vec![
-            Change {
-                key: "custom-rendezvous-server",
-                value: opt(&self.server),
-            },
-            Change {
-                key: "relay-server",
-                value: opt(&self.relay),
-            },
-            Change {
-                key: "api-server",
-                value: opt(&self.api),
-            },
-            Change {
-                key: "key",
-                value: opt(&self.key),
-            },
-        ]
+        self.options()
+            .into_iter()
+            .map(|(key, v)| Change {
+                key,
+                value: (!v.is_empty()).then(|| v.to_string()),
+            })
+            .collect()
     }
 }
 
@@ -356,7 +359,22 @@ pub fn apply(p: &Profile) -> Result<(), String> {
     }
 }
 
-/// 已安裝服務：以 `rustdesk --option` 通知執行中的服務，並讀回驗證。
+/// 以 `rustdesk --option` 讀寫執行中服務的選項（需已提權）。
+struct ServiceOptions<'a> {
+    exe: &'a Path,
+}
+
+impl OptionStore for ServiceOptions<'_> {
+    fn get(&self, key: &str) -> Option<String> {
+        platform::rustdesk_get_option(key)
+    }
+
+    fn set(&self, key: &str, value: &str) -> Result<(), String> {
+        platform::rustdesk_set_option(self.exe, key, value)
+    }
+}
+
+/// 已安裝服務：以 `rustdesk --option` 通知執行中的服務，讀回驗證，失敗時還原。
 fn apply_via_cli(p: &Profile) -> Result<(), String> {
     // 平台不支援（macOS）時直接說明原因，不論目前是否已是管理員，都不以管理員權限執行 RustDesk
     platform::ensure_service_switch_supported()?;
@@ -366,52 +384,29 @@ fn apply_via_cli(p: &Profile) -> Result<(), String> {
         return Err(tr("err.need_admin"));
     }
     let exe = platform::rustdesk_exe()?;
-    let now = if elevated {
+    let options = p.options();
+    if elevated {
         backup(&user_config(), "user")?;
         backup(&platform::service_config_dir().join(CONFIG_NAME), "service")?;
-        for c in p.changes() {
-            platform::rustdesk_set_option(&exe, c.key, c.value.as_deref().unwrap_or(""))?;
-        }
-        platform::rustdesk_get_option("custom-rendezvous-server")
+        switch::switch(&ServiceOptions { exe: &exe }, &options)
     } else {
         // 整批設定只問一次密碼。root 完全不接觸使用者可控的路徑：腳本固定 HOME 為 root 的
         // 家目錄，root 的 rustdesk 只使用 root 自己的設定；使用者設定檔由本程式以一般權限先備份；
         // 服務設定只有 root 讀得到，由腳本印出後再由本程式以一般權限寫成備份。
         backup(&user_config(), "user")?;
         with_backup_writer(|w| w.preflight())?; // 備份資料夾不安全就在變更之前取消
-        let changes = p.changes();
-        let pairs: Vec<(&str, &str)> = changes
-            .iter()
-            .map(|c| (c.key, c.value.as_deref().unwrap_or("")))
-            .collect();
         let service_cfg = platform::service_config_dir()
             .join(CONFIG_NAME)
             .to_string_lossy()
             .to_string();
-        let outcome = platform::rustdesk_set_options_elevated(
-            &exe,
-            &pairs,
-            "custom-rendezvous-server",
-            &[&service_cfg],
-        )?;
-        // 走到這裡設定已經生效；備份失敗要明確告知，不可吞掉
+        let dumps = platform::rustdesk_set_options_elevated(&exe, &options, &[&service_cfg])?;
+        // 走到這裡設定已經生效並驗證過；備份失敗要明確告知，不可吞掉
         let after = |e: String| trf("err.backup_after_apply", &[("err", &e)]);
-        let outcome = outcome.map_err(after)?;
-        if let Some(Some(data)) = outcome.dumps.first() {
+        if let Some(Some(data)) = dumps.map_err(after)?.first() {
             write_backup("service", data).map_err(after)?;
         }
-        outcome.readback
-    };
-    // 讀回驗證（讀不到就略過，不誤報失敗）
-    if let Some(now) = now {
-        if now != p.server {
-            return Err(trf(
-                "err.mismatch",
-                &[("now", &now), ("expected", &p.server)],
-            ));
-        }
+        Ok(())
     }
-    Ok(())
 }
 
 /// 離開作用域時一定會重新啟動先前關閉的 GUI（含失敗的提早返回），避免使用者的 RustDesk 被關掉就不再開。
@@ -465,7 +460,7 @@ fn apply_via_file(p: &Profile) -> Result<(), String> {
         .map_err(|e| trf("err.start_gui_failed", &[("err", &e)]))
 }
 
-/// 備份 -> 原子寫入 -> 讀回驗證。只讀一次原檔，備份的內容就是被改寫的內容。
+/// 備份 -> 原子寫入 -> 讀回驗證，驗證不過就還原。只讀一次原檔，備份的內容就是被改寫的內容。
 /// `writer` 與 `backup_fn` 由呼叫端注入，讓這段邏輯可以在暫存資料夾裡測試。
 fn write_config_file(
     cfg: &Path,
@@ -483,22 +478,25 @@ fn write_config_file(
         backup_fn(d)?;
     }
     writer.write(cfg, tomledit::set_options(text, &p.changes()).as_bytes())?;
-    verify_written(cfg, p)
+    verify_written(cfg, p, writer.strict).map_err(|cause| {
+        let restored = match &old {
+            Some(d) => writer.write(cfg, d),
+            None => writer.remove(cfg),
+        };
+        switch::with_rollback(&cause, restored)
+    })
 }
 
-/// 寫入後讀回，確認 ID 伺服器真的是預期的值（與 CLI 路徑的讀回驗證一致）。
-fn verify_written(cfg: &Path, p: &Profile) -> Result<(), String> {
-    let text = read_optional(cfg)?.unwrap_or_default();
-    let now = tomledit::get_options(&text)
-        .remove("custom-rendezvous-server")
+/// 寫入後讀回，確認四個選項真的都是預期的值（與 CLI 路徑的讀回驗證一致）。
+fn verify_written(cfg: &Path, p: &Profile, strict: bool) -> Result<(), String> {
+    let data = read_source(cfg, strict)
+        .map_err(|e| file_error("err.read_failed", cfg, e))?
         .unwrap_or_default();
-    if now != p.server {
-        return Err(trf(
-            "err.mismatch",
-            &[("now", &now), ("expected", &p.server)],
-        ));
-    }
-    Ok(())
+    let now = tomledit::get_options(&String::from_utf8_lossy(&data));
+    // 檔案中沒有這個選項 = 官方預設（空字串）
+    switch::verify(&p.options(), |k| {
+        Some(now.get(k).cloned().unwrap_or_default())
+    })
 }
 
 #[cfg(test)]
@@ -746,6 +744,37 @@ key = 'old'
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// 重複的 key（不合法的 TOML）只有第一個會被改寫，讀回仍是舊值：要發現並還原成原本的內容。
+    #[test]
+    fn write_config_file_restores_the_original_when_verification_fails() {
+        let dir = temp_dir("write-restore");
+        let cfg = dir.join(CONFIG_NAME);
+        let original = "[options]\nkey = 'a'\nkey = 'b'\n";
+        fs::write(&cfg, original).unwrap();
+        let mut target = p("lab", "h:1");
+        target.key = "NEW".into();
+        let e = write_config_file(&cfg, &target, &writer(), |_| Ok(())).unwrap_err();
+        assert_eq!(
+            e,
+            switch::with_rollback(&switch::mismatch("key", "b", "NEW"), Ok(()))
+        );
+        assert_eq!(fs::read_to_string(&cfg).unwrap(), original);
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1, "不可留下暫存檔");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_config_file_creates_a_missing_file_without_backup() {
+        let dir = temp_dir("write-new");
+        let cfg = dir.join("config").join(CONFIG_NAME);
+        write_config_file(&cfg, &p("lab", "h:1"), &writer(), |_| {
+            panic!("沒有原檔就沒有東西要備份")
+        })
+        .unwrap();
+        assert!(verify_written(&cfg, &p("lab", "h:1"), false).is_ok());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn verify_written_detects_mismatch() {
         let dir = temp_dir("verify");
@@ -757,8 +786,19 @@ custom-rendezvous-server = 'other:1'
 ",
         )
         .unwrap();
-        assert!(verify_written(&cfg, &p("lab", "h:1")).is_err());
-        assert!(verify_written(&cfg, &p("lab", "other:1")).is_ok());
+        let check = |q: &Profile| verify_written(&cfg, q, false);
+        assert!(check(&p("lab", "h:1")).is_err());
+        assert!(check(&p("lab", "other:1")).is_ok());
+        // 其餘三欄同樣要驗證
+        for field in ["relay", "api", "key"] {
+            let mut q = p("lab", "other:1");
+            match field {
+                "relay" => q.relay = "r:1".into(),
+                "api" => q.api = "https://a.example.com".into(),
+                _ => q.key = "K".into(),
+            }
+            assert!(check(&q).is_err(), "{field}");
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 

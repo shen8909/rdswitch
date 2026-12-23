@@ -72,6 +72,17 @@ impl AtomicWriter<'_> {
             Err(e2) => format!("{e}; cleanup failed: {e2}"),
         })
     }
+
+    /// 刪除 `path`（還原成「原本沒有這個檔案」）；資料夾的檢查與 `write` 相同。
+    pub fn remove(&self, path: &Path) -> Result<(), String> {
+        let (Some(dir), Some(name)) = (path.parent(), path.file_name().and_then(|n| n.to_str()))
+        else {
+            return Err(err("err.write_failed", path, "invalid path"));
+        };
+        securefs::prepare_dir(dir, self.strict)
+            .and_then(|d| d.remove_file(name))
+            .map_err(|e| err("err.write_failed", path, e))
+    }
 }
 
 #[cfg(test)]
@@ -117,6 +128,9 @@ mod tests {
             writer(strict).write(&path, b"2").unwrap(); // 較短的內容不可留下舊內容的尾巴
             assert_eq!(fs::read(&path).unwrap(), b"2");
             assert_eq!(entries(&dir), ["profiles.json"]);
+            writer(strict).remove(&path).unwrap();
+            assert!(entries(&dir).is_empty());
+            assert!(writer(strict).remove(&path).is_err());
         }
         let _ = fs::remove_dir_all(&base);
     }
@@ -178,6 +192,7 @@ mod tests {
             .output()
             .unwrap();
         assert!(out.status.success(), "{out:?}");
+        assert!(writer(true).remove(&link.join("a.json")).is_err());
         for p in ["a.json", "new.json", "sub/a.json", "made/a.json"] {
             assert!(writer(true).write(&link.join(p), b"evil").is_err(), "{p}");
         }

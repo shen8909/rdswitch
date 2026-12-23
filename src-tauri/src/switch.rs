@@ -1,0 +1,220 @@
+//! 切換一組 RustDesk 選項：記下原值 -> 逐項寫入 -> 讀回驗證；任何一步失敗就還原。
+//!
+//! RustDesk 一次只能設定一個選項，中途失敗會留下新舊混合的設定（例如新伺服器配舊公鑰），
+//! 因此四個欄位要當成一個整體處理。選項的讀寫由呼叫端注入（`OptionStore`），
+//! 可以用假資料測試每一種失敗的時機。
+
+use crate::i18n::trf;
+
+/// 一組（選項名稱, 值）；空字串代表官方預設。
+pub type Options<'a> = [(&'a str, &'a str)];
+
+/// 讀寫執行中的 RustDesk 選項。
+pub trait OptionStore {
+    /// 讀不到時回傳 None（不可用空字串代替，空字串是合法的值）。
+    fn get(&self, key: &str) -> Option<String>;
+    fn set(&self, key: &str, value: &str) -> Result<(), String>;
+}
+
+/// 逐項比對讀回的值，回傳第一個不符（或讀不到）的錯誤訊息。
+pub fn verify(expected: &Options, get: impl Fn(&str) -> Option<String>) -> Result<(), String> {
+    for (key, want) in expected {
+        match get(key) {
+            Some(now) if now == *want => {}
+            Some(now) => return Err(mismatch(key, &now, want)),
+            None => return Err(trf("err.option_unreadable", &[("key", key)])),
+        }
+    }
+    Ok(())
+}
+
+/// 讀回的值與預期不符的錯誤訊息。
+pub fn mismatch(key: &str, now: &str, expected: &str) -> String {
+    trf(
+        "err.mismatch",
+        &[("field", key), ("now", now), ("expected", expected)],
+    )
+}
+
+/// 把還原的結果併入原本的錯誤：使用者必須知道目前的設定是完整的舊設定，還是可能新舊混合。
+pub fn with_rollback(cause: &str, rollback: Result<(), String>) -> String {
+    match rollback {
+        Ok(()) => trf("err.rolled_back", &[("err", cause)]),
+        Err(e) => trf("err.rollback_failed", &[("err", cause), ("detail", &e)]),
+    }
+}
+
+/// 把所有選項寫成 `values`，再讀回驗證。`keep_going`：寫入失敗後是否繼續寫其餘選項
+/// （切換時一失敗就停；還原時要盡量多還原幾項）。
+fn write_all(store: &dyn OptionStore, values: &Options, keep_going: bool) -> Result<(), String> {
+    let mut first_error = None;
+    for (key, value) in values {
+        if let Err(e) = store.set(key, value) {
+            if !keep_going {
+                return Err(e);
+            }
+            first_error.get_or_insert(e);
+        }
+    }
+    first_error.map_or(Ok(()), Err)?;
+    verify(values, |k| store.get(k))
+}
+
+/// 切換到 `target`。原值讀不到時不做任何變更（否則失敗了也無法還原）。
+pub fn switch(store: &dyn OptionStore, target: &Options) -> Result<(), String> {
+    let old = target
+        .iter()
+        .map(|(key, _)| {
+            store
+                .get(key)
+                .map(|v| (*key, v))
+                .ok_or_else(|| trf("err.snapshot_failed", &[("key", key)]))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    write_all(store, target, false).map_err(|cause| {
+        let old: Vec<(&str, &str)> = old.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        with_rollback(&cause, write_all(store, &old, true))
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::{Cell, RefCell};
+    use std::collections::HashMap;
+
+    const KEYS: [&str; 4] = [
+        "custom-rendezvous-server",
+        "relay-server",
+        "api-server",
+        "key",
+    ];
+
+    /// 假的 RustDesk：可指定第幾次寫入開始失敗、哪個選項讀不到或寫了沒效果。
+    #[derive(Default)]
+    struct Fake {
+        values: RefCell<HashMap<String, String>>,
+        sets: Cell<usize>,
+        fail_sets: Vec<usize>,
+        unreadable: Option<&'static str>,
+        /// 這個選項寫入新值時回報成功但沒有生效。
+        ignores: Option<(&'static str, &'static str)>,
+    }
+
+    impl Fake {
+        fn with(values: [&str; 4]) -> Self {
+            let f = Self::default();
+            for (k, v) in KEYS.iter().zip(values) {
+                f.values.borrow_mut().insert(k.to_string(), v.into());
+            }
+            f
+        }
+
+        fn now(&self) -> Vec<String> {
+            KEYS.iter()
+                .map(|k| self.values.borrow()[*k].clone())
+                .collect()
+        }
+    }
+
+    impl OptionStore for Fake {
+        fn get(&self, key: &str) -> Option<String> {
+            (self.unreadable != Some(key)).then(|| self.values.borrow()[key].clone())
+        }
+
+        fn set(&self, key: &str, value: &str) -> Result<(), String> {
+            self.sets.set(self.sets.get() + 1);
+            if self.fail_sets.contains(&self.sets.get()) {
+                return Err(format!("set #{} failed", self.sets.get()));
+            }
+            if self.ignores != Some((key, value)) {
+                self.values.borrow_mut().insert(key.into(), value.into());
+            }
+            Ok(())
+        }
+    }
+
+    const OLD: [&str; 4] = ["old:1", "old-relay", "", "OLDKEY"];
+    const NEW: [&str; 4] = ["new:1", "", "https://new.example.com", "NEWKEY"];
+
+    fn target() -> Vec<(&'static str, &'static str)> {
+        KEYS.into_iter().zip(NEW).collect()
+    }
+
+    #[test]
+    fn switches_all_four_options() {
+        let f = Fake::with(OLD);
+        switch(&f, &target()).unwrap();
+        assert_eq!(f.now(), NEW);
+        assert_eq!(f.sets.get(), 4);
+    }
+
+    #[test]
+    fn any_failed_write_restores_every_option() {
+        for n in 1..=4 {
+            let f = Fake {
+                fail_sets: vec![n],
+                ..Fake::with(OLD)
+            };
+            let e = switch(&f, &target()).unwrap_err();
+            assert_eq!(
+                e,
+                trf("err.rolled_back", &[("err", &format!("set #{n} failed"))])
+            );
+            assert_eq!(f.now(), OLD, "第 {n} 次寫入失敗");
+        }
+    }
+
+    #[test]
+    fn a_silently_ignored_field_is_detected_and_restored() {
+        for (key, new) in target() {
+            let f = Fake {
+                ignores: Some((key, new)),
+                ..Fake::with(OLD)
+            };
+            let e = switch(&f, &target()).unwrap_err();
+            assert!(e.contains(key), "{key}: {e}");
+            assert_eq!(f.now(), OLD, "{key}");
+        }
+    }
+
+    #[test]
+    fn unreadable_original_value_cancels_before_any_change() {
+        for key in KEYS {
+            let f = Fake {
+                unreadable: Some(key),
+                ..Fake::with(OLD)
+            };
+            assert_eq!(
+                switch(&f, &target()).unwrap_err(),
+                trf("err.snapshot_failed", &[("key", key)])
+            );
+            assert_eq!(f.sets.get(), 0);
+        }
+    }
+
+    #[test]
+    fn failed_rollback_is_reported_and_still_restores_the_rest() {
+        // 第 2 次寫入失敗；還原時（第 3 次起）第一個選項也失敗
+        let f = Fake {
+            fail_sets: vec![2, 3],
+            ..Fake::with(OLD)
+        };
+        let e = switch(&f, &target()).unwrap_err();
+        assert_eq!(
+            e,
+            trf(
+                "err.rollback_failed",
+                &[("err", "set #2 failed"), ("detail", "set #3 failed")]
+            )
+        );
+        assert_eq!(f.now(), ["new:1", "old-relay", "", "OLDKEY"]);
+    }
+
+    #[test]
+    fn verify_treats_unreadable_as_failure() {
+        assert!(verify(&[("key", "")], |_| Some(String::new())).is_ok());
+        assert!(verify(&[("key", "")], |_| None).is_err());
+        assert!(verify(&[("key", "a")], |_| Some("b".into())).is_err());
+    }
+}

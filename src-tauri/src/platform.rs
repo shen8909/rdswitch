@@ -632,23 +632,21 @@ pub fn can_elevate_on_demand() -> bool {
     }
 }
 
-/// 以系統密碼視窗提升權限，一次執行所有 `--option` 設定並讀回 `readback_key` 的值。
+/// 以系統密碼視窗提升權限，一次執行所有 `--option` 設定並逐項讀回驗證；失敗時在同一次授權內還原。
 /// 整批只問一次密碼；使用者取消會回傳明確的錯誤。`dumps` 是要由 root 讀出、
 /// 交回本程式備份的檔案（root 擁有的服務設定）。root 不寫入任何使用者可控的路徑（見 elevate.rs）。
-/// 設定已執行但輸出無法解析時回傳 `Ok(Err(..))`，讓呼叫端知道變更已生效。
+/// 回傳 `dumps` 的內容；設定已生效但輸出無法解析時回傳 `Ok(Err(..))`，讓呼叫端知道變更已生效。
 pub fn rustdesk_set_options_elevated(
     exe: &std::path::Path,
     changes: &[(&str, &str)],
-    readback_key: &str,
     dumps: &[&str],
-) -> Result<Result<elevate::Outcome, String>, String> {
+) -> Result<Result<elevate::Dumps, String>, String> {
     if !can_elevate_on_demand() {
         return Err(tr("err.need_admin"));
     }
     let script = elevate::build_script(&elevate::Plan {
         exe: &exe.to_string_lossy(),
         changes,
-        readback_key,
         dumps,
         root_home: LINUX_ROOT_HOME,
     })?;
@@ -657,20 +655,19 @@ pub fn rustdesk_set_options_elevated(
         .output()
         .map_err(|e| trf("err.run_rustdesk", &[("err", &e.to_string())]))?;
 
-    let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+    let stdout = String::from_utf8_lossy(&out.stdout);
     if !out.status.success() {
-        if elevate::is_cancelled(out.status.code()) {
-            return Err(tr("err.elevate_cancelled"));
-        }
-        return Err(trf(
-            "err.elevate_failed",
-            &[("err", stderr.trim()), ("status", &out.status.to_string())],
+        return Err(elevate::describe_failure(
+            &elevate::Failure {
+                code: out.status.code(),
+                status: &out.status.to_string(),
+                stdout: &stdout,
+                stderr: &String::from_utf8_lossy(&out.stderr),
+            },
+            changes,
         ));
     }
-    Ok(elevate::parse_outcome(
-        &String::from_utf8_lossy(&out.stdout),
-        dumps.len(),
-    ))
+    Ok(elevate::parse_dumps(&stdout, dumps.len()))
 }
 
 /// 向執行中的 RustDesk 詢問某個 option 目前的值；讀不到（權限或輸出被吞）回傳 None。
@@ -1015,8 +1012,7 @@ mod elevate_tests {
     fn root_home_is_accepted_and_matches_the_service_config_dir() {
         let script = elevate::build_script(&elevate::Plan {
             exe: "/usr/bin/rustdesk",
-            changes: &[],
-            readback_key: "custom-rendezvous-server",
+            changes: &[("key", "")],
             dumps: &[],
             root_home: LINUX_ROOT_HOME,
         })

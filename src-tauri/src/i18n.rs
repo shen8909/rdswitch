@@ -73,16 +73,23 @@ pub fn resolve(setting: &str) -> Lang {
 
 /// 查表；找不到鍵時回傳鍵本身，讓缺漏在畫面上一眼就看得出來。
 pub fn tr(key: &str) -> String {
+    tr_in(get(), key)
+}
+
+fn tr_in(lang: Lang, key: &str) -> String {
     TABLE
         .iter()
         .find(|(k, _)| *k == key)
-        .map(|(_, v)| v[get().idx()].to_string())
+        .map(|(_, v)| v[lang.idx()].to_string())
         .unwrap_or_else(|| key.to_string())
 }
 
 /// 查表並代入 `{名稱}` 變數。
 pub fn trf(key: &str, vars: &[(&str, &str)]) -> String {
-    let mut s = tr(key);
+    fill(tr(key), vars)
+}
+
+fn fill(mut s: String, vars: &[(&str, &str)]) -> String {
     for (k, v) in vars {
         s = s.replace(&format!("{{{k}}}"), v);
     }
@@ -260,10 +267,46 @@ const TABLE: &[(&str, [&str; 4])] = &[
     (
         "err.mismatch",
         [
-            "RustDesk 回報目前伺服器為「{now}」，與預期「{expected}」不符",
-            "RustDesk reports the current server as “{now}”, which does not match the expected “{expected}”",
-            "RustDesk 报告当前服务器为“{now}”，与预期“{expected}”不符",
-            "RustDesk が報告した現在のサーバーは「{now}」で、期待値「{expected}」と一致しません",
+            "切換後讀回的 {field} 為「{now}」，與預期「{expected}」不符",
+            "After switching, {field} reads back as “{now}”, which does not match the expected “{expected}”",
+            "切换后读回的 {field} 为“{now}”，与预期“{expected}”不符",
+            "切り替え後に読み戻した {field} は「{now}」で、期待値「{expected}」と一致しません",
+        ],
+    ),
+    (
+        "err.option_unreadable",
+        [
+            "切換後無法讀回 {key}，不能確認設定是否生效",
+            "Could not read back {key} after switching, so the change cannot be confirmed",
+            "切换后无法读回 {key}，不能确认设置是否生效",
+            "切り替え後に {key} を読み戻せず、設定が反映されたか確認できません",
+        ],
+    ),
+    (
+        "err.snapshot_failed",
+        [
+            "無法讀取 RustDesk 目前的 {key}，已取消切換（未做任何變更）",
+            "Could not read the current {key} from RustDesk; switch cancelled (nothing was changed)",
+            "无法读取 RustDesk 当前的 {key}，已取消切换（未做任何更改）",
+            "RustDesk の現在の {key} を読み取れなかったため、切り替えを中止しました（変更は行われていません）",
+        ],
+    ),
+    (
+        "err.rolled_back",
+        [
+            "切換失敗，已還原成切換前的設定：{err}",
+            "Switching failed and the previous settings were restored: {err}",
+            "切换失败，已还原为切换前的设置：{err}",
+            "切り替えに失敗したため、以前の設定に戻しました：{err}",
+        ],
+    ),
+    (
+        "err.rollback_failed",
+        [
+            "切換失敗，而且無法完全還原，目前可能是新舊混合的設定，請再切換一次：{err}（還原失敗：{detail}）",
+            "Switching failed and the previous settings could not be fully restored; the current settings may be a mix of old and new, so please switch again: {err} (restore failed: {detail})",
+            "切换失败，而且无法完全还原，当前可能是新旧混合的设置，请再切换一次：{err}（还原失败：{detail}）",
+            "切り替えに失敗し、以前の設定に完全には戻せませんでした。新旧の設定が混在している可能性があるため、もう一度切り替えてください：{err}（復元の失敗：{detail}）",
         ],
     ),
     ("err.run_rustdesk", ["無法執行 RustDesk：{err}", "Cannot run RustDesk: {err}", "无法运行 RustDesk：{err}", "RustDesk を実行できません：{err}"]),
@@ -396,16 +439,9 @@ mod tests {
     #[test]
     fn missing_key_is_visible_and_vars_are_substituted() {
         assert_eq!(tr("no.such.key"), "no.such.key");
-        set(Lang::En);
-        assert_eq!(
-            trf("toast.switched", &[("name", "Lab")]),
-            "Switched to “Lab”"
-        );
-        set(Lang::Ja);
-        assert_eq!(
-            trf("toast.switched", &[("name", "Lab")]),
-            "「Lab」に切り替えました"
-        );
-        set(Lang::ZhTw); // 還原預設，避免影響其他測試
+        // 不切換全域語言：測試平行執行，會影響其他比對訊息的測試
+        let switched = |lang| fill(tr_in(lang, "toast.switched"), &[("name", "Lab")]);
+        assert_eq!(switched(Lang::En), "Switched to “Lab”");
+        assert_eq!(switched(Lang::Ja), "「Lab」に切り替えました");
     }
 }
