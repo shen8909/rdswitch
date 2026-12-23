@@ -55,6 +55,43 @@ pub fn task_command_path(canonical: &Path) -> Option<String> {
     (is_disk && !rest.contains('"')).then(|| rest.to_string())
 }
 
+/// 解碼工作排程器儲存的工作定義（UTF-16LE，開頭有 BOM）。格式不符回傳 None。
+pub fn decode_task_xml(bytes: &[u8]) -> Option<String> {
+    let body = bytes.strip_prefix(&[0xff, 0xfe])?;
+    let (pairs, rest) = body.as_chunks::<2>();
+    if !rest.is_empty() {
+        return None;
+    }
+    let units: Vec<u16> = pairs.iter().map(|p| u16::from_le_bytes(*p)).collect();
+    String::from_utf16(&units).ok()
+}
+
+/// 還原 XML 預先定義的五個實體（`&amp;` 必須最後處理，否則會重複還原）。
+fn xml_unescape(s: &str) -> String {
+    s.replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&amp;", "&")
+}
+
+/// 工作要執行的程式。不是剛好一個 `<Command>` 就回傳 None（本程式建立的工作只有一個動作）。
+fn task_command(xml: &str) -> Option<String> {
+    let mut parts = xml.split("<Command>").skip(1);
+    let (command, _) = parts.next()?.split_once("</Command>")?;
+    if parts.next().is_some() {
+        return None;
+    }
+    let command = xml_unescape(command.trim());
+    Some(command.trim_matches('"').to_string())
+}
+
+/// 工作執行的是不是 `exe`（`task_command_path` 的格式）。Windows 路徑不分大小寫。
+/// 只看工作是否存在不夠：舊版留下的工作可能指向別的位置，登入時啟動的並不是本程式。
+pub fn task_runs_exe(xml: &str, exe: &str) -> bool {
+    task_command(xml).is_some_and(|c| c.to_lowercase() == exe.to_lowercase())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -137,6 +174,82 @@ mod tests {
         ] {
             assert_eq!(task_command_path(Path::new(bad)), None, "{bad}");
         }
+    }
+
+    const INSTALLED: &str = r"C:\Program Files\rdswitch\rdswitch.exe";
+
+    fn task_xml(actions: &str) -> String {
+        format!("<?xml version=\"1.0\" encoding=\"UTF-16\"?>\n<Task><Actions>{actions}</Actions></Task>")
+    }
+
+    fn exec(command: &str) -> String {
+        format!("<Exec><Command>{command}</Command>\n<Arguments>--minimized</Arguments></Exec>")
+    }
+
+    #[test]
+    fn task_matches_only_the_running_exe() {
+        for same in [
+            INSTALLED,
+            r"c:\program files\RDSWITCH\rdswitch.exe",
+            r#""C:\Program Files\rdswitch\rdswitch.exe""#,
+            r"&quot;C:\Program Files\rdswitch\rdswitch.exe&quot;",
+        ] {
+            assert!(task_runs_exe(&task_xml(&exec(same)), INSTALLED), "{same}");
+        }
+        for other in [
+            // 舊版（每位使用者各自安裝）留下的工作
+            r"C:\Users\alice\AppData\Local\rdswitch\rdswitch.exe",
+            r"C:\Program Files\rdswitch\rdswitch.exe.bak",
+            r"%ProgramFiles%\rdswitch\rdswitch.exe",
+            "rdswitch.exe",
+            "",
+        ] {
+            assert!(
+                !task_runs_exe(&task_xml(&exec(other)), INSTALLED),
+                "{other}"
+            );
+        }
+    }
+
+    #[test]
+    fn task_command_unescapes_xml_entities_once() {
+        let exe = r"C:\Program Files\R&D 'x'\rdswitch.exe";
+        let xml = task_xml(&exec(
+            r"C:\Program Files\R&amp;D &apos;x&apos;\rdswitch.exe",
+        ));
+        assert!(task_runs_exe(&xml, exe));
+        assert_eq!(
+            task_command(&task_xml(&exec("a&amp;lt;b"))).as_deref(),
+            Some("a&lt;b")
+        );
+    }
+
+    #[test]
+    fn task_without_exactly_one_command_does_not_match() {
+        let twice = format!("{}{}", exec(INSTALLED), exec(r"C:\Temp\other.exe"));
+        for xml in [
+            String::new(),
+            task_xml(""),
+            task_xml(&twice),
+            format!("<Command>{INSTALLED}"), // 沒有結尾標籤
+        ] {
+            assert!(!task_runs_exe(&xml, INSTALLED), "{xml}");
+        }
+    }
+
+    #[test]
+    fn decode_task_xml_requires_utf16le_with_bom() {
+        let utf16 = |s: &str| -> Vec<u8> { s.encode_utf16().flat_map(u16::to_le_bytes).collect() };
+        let with_bom = [vec![0xff, 0xfe], utf16("<Command>工具</Command>")].concat();
+        assert_eq!(
+            decode_task_xml(&with_bom).as_deref(),
+            Some("<Command>工具</Command>")
+        );
+        assert_eq!(decode_task_xml(&with_bom[..with_bom.len() - 1]), None); // 半個字元
+        assert_eq!(decode_task_xml(&utf16("<Task/>")), None);
+        assert_eq!(decode_task_xml(b"<Task/>"), None);
+        assert_eq!(decode_task_xml(&[0xff, 0xfe, 0x00, 0xd8]), None); // 不成對的代理字元
+        assert_eq!(decode_task_xml(&[]), None);
     }
 
     /// 開機排程只接受 Program Files 內的安裝位置，因此 Windows 安裝檔必須是 perMachine；

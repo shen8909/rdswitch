@@ -793,13 +793,18 @@ mod e2e {
     #[test]
     #[ignore]
     fn autostart_task_roundtrip() {
-        assert!(!platform::autostart_enabled(), "測試前不應已存在排程工作");
+        // 以「工作是否存在」把關：指向別處的工作會回報未啟用，但仍不可被這個測試刪掉
+        assert_eq!(
+            platform::autostart_task_exists(),
+            Ok(false),
+            "測試前不應已存在排程工作"
+        );
         assert!(
             platform::set_autostart(true).is_err(),
             "不安全的位置必須拒絕"
         );
-        assert!(!platform::autostart_enabled());
+        assert_eq!(platform::autostart_task_exists(), Ok(false));
         platform::set_autostart(false).expect("delete");
-        assert!(!platform::autostart_enabled());
+        assert_eq!(platform::autostart_task_exists(), Ok(false));
     }
 }

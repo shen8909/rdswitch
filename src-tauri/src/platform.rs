@@ -694,16 +694,49 @@ pub fn rustdesk_get_option(key: &str) -> Option<String> {
 #[cfg(windows)]
 const TASK_NAME: &str = "rdswitch";
 
+/// 開機排程是否會啟動「目前這個執行檔」。同名工作指向別處（例如舊版安裝在使用者可寫入的位置）
+/// 或無法確認時都視為未啟用；使用者重新啟用時會覆蓋掉舊的工作。
 #[cfg(windows)]
 pub fn autostart_enabled() -> bool {
-    system_command(SystemTool::Schtasks)
-        .and_then(|mut c| {
-            c.args(["/Query", "/TN", TASK_NAME])
-                .output()
-                .map_err(|e| e.to_string())
-        })
+    let current = env::current_exe()
+        .and_then(std::fs::canonicalize)
+        .ok()
+        .and_then(|p| crate::autostart::task_command_path(&p));
+    match (current, registered_task_xml()) {
+        (Some(exe), Some(xml)) => crate::autostart::task_runs_exe(&xml, &exe),
+        _ => false,
+    }
+}
+
+/// 已登錄的工作定義；不存在或讀不到回傳 None。
+/// 直接讀工作排程器儲存的檔案：`schtasks /Query /XML` 的輸出會轉成主控台字碼頁，
+/// 路徑中該字碼頁沒有的字元會遺失，無法正確比對。
+#[cfg(windows)]
+fn registered_task_xml() -> Option<String> {
+    use std::io::Read;
+    /// 本程式的工作定義只有數 KB；超過上限的部分不讀，避免異常的大檔耗盡記憶體。
+    const MAX_TASK_BYTES: u64 = 1024 * 1024;
+    let path = known_folder(&FOLDERID_SYSTEM)
+        .ok()?
+        .join("Tasks")
+        .join(TASK_NAME);
+    let mut bytes = vec![];
+    std::fs::File::open(path)
+        .ok()?
+        .take(MAX_TASK_BYTES)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    crate::autostart::decode_task_xml(&bytes)
+}
+
+/// 同名的排程工作是否存在（不論它指向哪個執行檔）。
+#[cfg(windows)]
+pub fn autostart_task_exists() -> Result<bool, String> {
+    system_command(SystemTool::Schtasks)?
+        .args(["/Query", "/TN", TASK_NAME])
+        .output()
         .map(|o| o.status.success())
-        .unwrap_or(false)
+        .map_err(|e| e.to_string())
 }
 
 /// 目前登入者的 `DOMAIN\user`（GetUserNameExW / NameSamCompatible），並以白名單驗證。
@@ -913,7 +946,9 @@ pub fn set_autostart(on: bool) -> Result<(), String> {
             .output()
     }
     .map_err(|e| e.to_string())?;
-    if out.status.success() || (!on && !autostart_enabled()) {
+    // 刪除失敗時，只有確定工作原本就不存在才算成功；不可用 autostart_enabled 判斷，
+    // 它對指向別處的工作也回傳 false，會把「刪不掉」誤報成成功。
+    if out.status.success() || (!on && autostart_task_exists() == Ok(false)) {
         Ok(())
     } else {
         Err(trf(
@@ -996,6 +1031,13 @@ mod autostart_tests {
             assert!(crate::autostart::is_within(p, &roots), "{}", p.display());
             assert_eq!(p, &r.join("RustDesk").join("RustDesk.exe"));
         }
+    }
+
+    /// 測試執行檔從來不是排程的目標：不論這台機器有沒有同名工作（例如已安裝的正式版），
+    /// 都必須回報未啟用。
+    #[test]
+    fn task_for_another_exe_is_not_reported_as_enabled() {
+        assert!(!autostart_enabled());
     }
 
     /// 測試執行檔在 target 資料夾（一般使用者可寫入），必須拒絕建立排程。
