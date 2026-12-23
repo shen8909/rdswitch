@@ -114,6 +114,7 @@ pub fn log_dir() -> (PathBuf, bool) {
     }
     #[cfg(not(windows))]
     {
+        // 權限不明時視為提升：改用系統資料夾並做嚴格檢查
         if !elevation().requires_strict_checks() {
             (app_data_dir().join("logs"), false)
         } else if cfg!(target_os = "macos") {
