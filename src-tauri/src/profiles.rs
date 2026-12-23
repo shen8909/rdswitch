@@ -421,12 +421,12 @@ fn apply_via_cli(p: &Profile) -> Result<(), String> {
 
 /// 離開作用域時一定會重新啟動先前關閉的 GUI（含失敗的提早返回），避免使用者的 RustDesk 被關掉就不再開。
 struct GuiRestart {
-    stopped: Vec<String>,
+    stopped: Vec<platform::GuiProcess>,
     armed: bool,
 }
 
 impl GuiRestart {
-    fn new(stopped: Vec<String>) -> Self {
+    fn new(stopped: Vec<platform::GuiProcess>) -> Self {
         Self {
             stopped,
             armed: true,
