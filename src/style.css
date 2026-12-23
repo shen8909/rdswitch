@@ -129,7 +129,7 @@ h1 { font-size: 16px; margin: 0; font-weight: 650; min-width: 0; overflow: hidde
 .upd-actions { flex: none; display: flex; gap: 8px; }
 .upd-notes { margin-top: 4px; font-size: 13px; }
 .upd-notes summary { cursor: pointer; }
-.upd-notes pre { margin: 6px 0 0; white-space: pre-wrap; overflow-wrap: anywhere; font: 12px/1.5 inherit; max-height: 28vh; overflow: auto; }
+.upd-notes pre { margin: 6px 0 0; white-space: pre-wrap; overflow-wrap: anywhere; font-family: inherit; font-size: 12px; line-height: 1.5; max-height: 28vh; overflow: auto; }
 #upd-progress { display: block; width: 100%; height: 6px; margin-top: 6px; accent-color: var(--acc); }
 
 /* ---- 提示橫幅 ---- */
