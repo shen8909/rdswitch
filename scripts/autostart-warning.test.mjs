@@ -25,7 +25,6 @@ class FakeEl {
     this.innerHTML = "";
     this.dataset = {};
     this.style = {};
-    this.focused = false;
     this.classList = { add() {}, remove() {} };
   }
   get textContent() {
@@ -35,12 +34,12 @@ class FakeEl {
     this.text = value;
     this.textWrites += 1;
   }
-  focus() {
-    this.focused = true;
-  }
   addEventListener() {}
   setAttribute() {}
   removeAttribute() {}
+  contains() {
+    return false; // 清單內沒有任何按鈕
+  }
   querySelector() {
     return new FakeEl();
   }
@@ -54,15 +53,22 @@ const settle = async () => {
 async function boot(backend) {
   const els = new Map();
   const getEl = (id) => {
-    if (!els.has(id)) els.set(id, new FakeEl());
+    if (!els.has(id)) {
+      const el = new FakeEl();
+      el.focus = () => (ctx.document.activeElement = el);
+      els.set(id, el);
+    }
     return els.get(id);
   };
   const removals = [];
   const listeners = {};
+  const body = {};
   const ctx = {
     navigator: { language: "zh-TW" },
     document: {
       documentElement: {},
+      body,
+      activeElement: body, // 按鈕停用時瀏覽器會把焦點移到 body
       getElementById: getEl,
       querySelectorAll: () => [],
       addEventListener() {},
@@ -104,7 +110,7 @@ async function boot(backend) {
   vm.runInContext(read("src/i18n.js"), ctx);
   vm.runInContext(read("src/app.js"), ctx);
   await settle();
-  return { getEl, removals, listeners };
+  return { getEl, removals, listeners, doc: ctx.document };
 }
 
 test("沒有指向別處的排程：不顯示警告", async () => {
@@ -124,17 +130,17 @@ test("顯示排程的路徑；重新渲染時不重寫相同內容，也不當�
 });
 
 test("按下移除：停用排程、收起警告並把焦點移到仍存在的按鈕", async () => {
-  const { getEl, removals } = await boot({ foreign: OLD_EXE });
+  const { getEl, removals, doc } = await boot({ foreign: OLD_EXE });
   await getEl("task-remove").onclick();
   await settle();
   assert.deepEqual(removals, [false]);
   assert.equal(getEl("task-warn").hidden, true);
   assert.equal(getEl("toast").textContent, "已移除開機排程");
-  assert.equal(getEl("open-settings").focused, true);
+  assert.equal(doc.activeElement, getEl("open-settings"));
 });
 
-test("移除失敗：顯示後端的錯誤，警告保留且可以再試", async () => {
-  const { getEl, removals } = await boot({ foreign: OLD_EXE, fail: "排程工作操作失敗：存取被拒" });
+test("移除失敗：顯示後端的錯誤，警告保留、焦點接回按鈕且可以再試", async () => {
+  const { getEl, removals, doc } = await boot({ foreign: OLD_EXE, fail: "排程工作操作失敗：存取被拒" });
   await getEl("task-remove").onclick();
   await settle();
   assert.deepEqual(removals, [false]);
@@ -142,4 +148,5 @@ test("移除失敗：顯示後端的錯誤，警告保留且可以再試", async
   assert.equal(getEl("toast").textContent, "排程工作操作失敗：存取被拒");
   assert.equal(getEl("toast").className, "toast err");
   assert.equal(getEl("task-remove").disabled, false);
+  assert.equal(doc.activeElement, getEl("task-remove"));
 });

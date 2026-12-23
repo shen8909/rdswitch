@@ -215,6 +215,7 @@ $("task-remove").onclick = async () => {
     toast(String(e), true);
   }
   $("task-remove").disabled = false;
+  restoreFocus($("task-remove")); // 移除失敗時警告還在，焦點接回按鈕
   load();
 };
 
