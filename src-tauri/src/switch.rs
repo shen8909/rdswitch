@@ -16,6 +16,16 @@ pub trait OptionStore {
     fn set(&self, key: &str, value: &str) -> Result<(), String>;
 }
 
+/// 解析 `rustdesk --option <名稱>` 的原始輸出：必須恰為一行，且以換行結尾。
+/// RustDesk 以 println 輸出值，空值是「一個空行」；完全沒有輸出、多於一行（混入其他訊息）
+/// 或內含控制字元都視為讀不到。不可用 trim：空值前面若多一行雜訊，會把雜訊當成值，
+/// 還原時就寫回錯誤的設定。
+pub fn single_line(stdout: &[u8]) -> Option<&str> {
+    let line = std::str::from_utf8(stdout).ok()?.strip_suffix('\n')?;
+    let line = line.strip_suffix('\r').unwrap_or(line);
+    (!line.chars().any(char::is_control)).then_some(line)
+}
+
 /// 逐項比對讀回的值，回傳第一個不符（或讀不到）的錯誤訊息。
 pub fn verify(expected: &Options, get: impl Fn(&str) -> Option<String>) -> Result<(), String> {
     for (key, want) in expected {
@@ -209,6 +219,26 @@ mod tests {
             )
         );
         assert_eq!(f.now(), ["new:1", "old-relay", "", "OLDKEY"]);
+    }
+
+    #[test]
+    fn single_line_accepts_exactly_one_terminated_line() {
+        assert_eq!(single_line(b"\n"), Some("")); // 合法的空值
+        assert_eq!(single_line(b"\r\n"), Some(""));
+        assert_eq!(single_line(b"h:21116\n"), Some("h:21116"));
+        assert_eq!(single_line(b"h:21116\r\n"), Some("h:21116"));
+        assert_eq!(single_line(b" a \n"), Some(" a "), "不可更動原值");
+        for bad in [
+            &b""[..],        // 零輸出
+            b"h:21116",      // 沒有行尾：輸出被截斷
+            b"noise\n\n",    // 雜訊 + 空值
+            b"\nnoise\n",    // 空值 + 雜訊
+            b"noise\nh:1\n", // 雜訊 + 有值
+            b"a\rb\n",
+            b"\xff\n",
+        ] {
+            assert_eq!(single_line(bad), None, "{bad:?}");
+        }
     }
 
     #[test]

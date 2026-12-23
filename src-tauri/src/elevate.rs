@@ -87,9 +87,11 @@ fn prelude(root_home: &str) -> String {
 
 /// 組出要以管理員身分執行的 shell 腳本：印出要備份的檔案、記下每個選項的原值、依序設定，
 /// 最後逐項讀回比對。原值讀不到就中止（未做變更）；開始變更之後任何一步失敗，
-/// 由 EXIT trap 還原所有選項並讀回確認。
+/// 由 EXIT trap 還原所有選項並讀回確認（讀不到也算還原失敗）；還原期間忽略中斷訊號。
 ///
-/// `rds_get <名稱>`：讀取一個選項；失敗或輸出不只一行（混入其他訊息）就視為讀不到。
+/// `rds_get <名稱>`：讀取一個選項；原始輸出必須恰為一行（規則同 `switch::single_line`），
+/// 否則視為讀不到。`$(...)` 會去掉所有行尾，分不出「空值」「零輸出」與「雜訊加空值」，
+/// 因此在輸出後面補一個 `x` 保留行尾，再自行檢查。
 pub fn build_script(plan: &Plan) -> Result<String, String> {
     let bad = || tr("err.elevate_bad_input");
     if !valid_abs_path(plan.exe) || !valid_abs_path(plan.root_home) || plan.changes.is_empty() {
@@ -104,7 +106,7 @@ pub fn build_script(plan: &Plan) -> Result<String, String> {
         parts.push(format!("rds_dump {i} {}", sh_quote(src)));
     }
     parts.push(format!(
-        r#"rds_get() {{ v=$({exe} --option "$1") || exit 1; if [ "$(printf '%s' "$v" | wc -l)" -ne 0 ]; then echo "rdswitch: unexpected output for $1" >&2; exit 1; fi; printf '%s\n' "$v"; }}"#
+        r#"nl=$(printf '\nx'); nl=${{nl%x}}; rds_get() {{ v=$({exe} --option "$1" && printf x) || exit 1; case "$v" in *"${{nl}}x") v=${{v%"${{nl}}x"}};; *) v=$nl;; esac; case "$v" in *"$nl"*) echo "rdswitch: unexpected output for $1" >&2; exit 1;; esac; printf '%s\n' "$v"; }}"#
     ));
     let (mut snapshot, mut set, mut check) = (Vec::new(), Vec::new(), Vec::new());
     let (mut undo, mut undo_check) = (Vec::new(), Vec::new());
@@ -120,16 +122,16 @@ pub fn build_script(plan: &Plan) -> Result<String, String> {
         ));
         undo.push(format!(r#"{exe} --option {key} "$o{i}" || rb=fail"#));
         undo_check.push(format!(
-            r#"if [ "$(rds_get {key})" != "$o{i}" ]; then rb=fail; echo "rdswitch: could not restore" {key} >&2; fi"#
+            r#"if n=$(rds_get {key}) && [ "$n" = "$o{i}" ]; then :; else rb=fail; echo "rdswitch: could not restore" {key} >&2; fi"#
         ));
     }
     parts.extend(snapshot);
     parts.push(format!(
-        r#"rds_rollback() {{ rc=$?; trap - EXIT; set +e; rb=ok; {}; {}; echo "{ROLLBACK}$rb"; [ "$rc" -ne 0 ] || rc=1; exit "$rc"; }}"#,
+        r#"rds_rollback() {{ rc=$?; trap '' HUP INT TERM PIPE; trap - EXIT; set +e; rb=ok; {}; {}; echo "{ROLLBACK}$rb"; [ "$rc" -ne 0 ] || rc=1; exit "$rc"; }}"#,
         undo.join("; "),
         undo_check.join("; ")
     ));
-    parts.push("trap rds_rollback EXIT; trap 'exit 1' HUP INT TERM".into());
+    parts.push("trap rds_rollback EXIT; trap 'exit 1' HUP INT TERM PIPE".into());
     parts.extend(set);
     parts.extend(check);
     parts.push("trap - EXIT".into());
@@ -422,7 +424,8 @@ mod tests {
         /// 假的 rustdesk：每個選項存成 `state/<名稱>`；寫入時另外印出它看到的 HOME、
         /// XDG_CONFIG_HOME、PATH 與工作目錄。`plan/` 內的檔案控制失敗情境：
         /// `fail-<第幾次寫入>` 讓那次寫入失敗、`ignore` 列出寫了也不生效的「名稱=值」、
-        /// `noisy` 列出讀取時會多印一行的選項名稱。
+        /// `noisy` 列出讀取時會先多印一行的選項名稱、`mute` 列出讀取時完全沒有輸出的選項名稱
+        /// （寫入次數達到 `mute-after` 之後才生效）、`kill-<第幾次寫入>` 讓那次寫入時對腳本送出 TERM。
         fn new(tag: &str) -> Self {
             use std::os::unix::fs::PermissionsExt;
             let dir = std::env::temp_dir().join(format!("rds-elev-{tag}-{}", std::process::id()));
@@ -441,6 +444,11 @@ D=@DIR@
 : > "$D/RAN"
 if [ $# -eq 2 ]; then
   if grep -qxF "$2" "$D/plan/noisy" 2>/dev/null; then echo noise; fi
+  if grep -qxF "$2" "$D/plan/mute" 2>/dev/null; then
+    n=0; if [ -e "$D/plan/count" ]; then n=$(wc -l < "$D/plan/count"); fi
+    after=0; if [ -e "$D/plan/mute-after" ]; then after=$(cat "$D/plan/mute-after"); fi
+    if [ "$n" -ge "$after" ]; then exit 0; fi
+  fi
   cat "$D/state/$2" 2>/dev/null || echo
   exit 0
 fi
@@ -448,6 +456,7 @@ echo "ARGS:$*"
 echo "ENV:HOME=$HOME;XDG=${XDG_CONFIG_HOME-unset};PATH=$PATH;PWD=$(pwd)"
 echo x >> "$D/plan/count"
 n=$(wc -l < "$D/plan/count" | tr -d ' ')
+if [ -e "$D/plan/kill-$n" ]; then kill -TERM $PPID; fi
 if [ -e "$D/plan/fail-$n" ]; then echo "write $n refused" >&2; exit 3; fi
 if grep -qxF "$2=$3" "$D/plan/ignore" 2>/dev/null; then exit 0; fi
 printf '%s\n' "$3" > "$D/state/$2"
@@ -674,20 +683,57 @@ printf '%s\n' "$3" > "$D/state/$2"
         assert_eq!(sb.state()[1..], values(&OLD)[1..]);
     }
 
-    /// 原值讀不到（輸出混入其他訊息，或執行檔不存在）：在變更前中止，也不執行還原。
+    /// 還原後讀不到值：即使原值是空字串，也不可當成「讀到空值、已還原」。
+    #[cfg(unix)]
+    #[test]
+    fn real_shell_unreadable_value_after_rollback_is_not_reported_as_restored() {
+        let sb = ShellSandbox::new("rbmute");
+        assert_eq!(OLD[2], ("api-server", ""));
+        sb.plan("fail-4", "");
+        sb.plan("mute", "api-server\n");
+        sb.plan("mute-after", "4");
+        let msg = sb.run_failing();
+        assert!(msg.starts_with("切換失敗，而且無法完全還原"), "{msg}");
+        assert!(msg.contains("could not restore api-server"), "{msg}");
+    }
+
+    /// 切換途中收到 TERM：還原；還原途中再收到 TERM：忽略，仍要還原完。
+    #[cfg(unix)]
+    #[test]
+    fn real_shell_restores_when_interrupted_by_signals() {
+        for kills in [&[2][..], &[2, 5, 6]] {
+            let sb = ShellSandbox::new(&format!("term{}", kills.len()));
+            for n in kills {
+                sb.plan(&format!("kill-{n}"), "");
+            }
+            let msg = sb.run_failing();
+            assert_eq!(sb.state(), values(&OLD), "{kills:?}");
+            assert!(msg.starts_with("切換失敗，已還原"), "{msg}");
+        }
+    }
+
+    /// 原值讀不到（輸出混入其他訊息、沒有輸出，或執行檔不存在）：在變更前中止，也不執行還原。
     #[cfg(unix)]
     #[test]
     fn real_shell_aborts_before_any_change_when_the_snapshot_fails() {
-        let sb = ShellSandbox::new("noisy");
-        sb.plan("noisy", "key\n");
-        let out = sb.run(&NEW, &[]);
-        assert!(!out.status.success());
-        let text = String::from_utf8_lossy(&out.stdout).to_string();
-        assert!(
-            !text.contains("ARGS:") && !text.contains(ROLLBACK),
-            "{text}"
-        );
-        assert_eq!(sb.state(), values(&OLD));
+        // 雜訊加有值、雜訊加空值（不可把雜訊當成原值）、零輸出（不可當成空值）
+        for (mode, key) in [
+            ("noisy", "key"),
+            ("noisy", "api-server"),
+            ("mute", "key"),
+            ("mute", "api-server"),
+        ] {
+            let sb = ShellSandbox::new(&format!("{mode}-{key}"));
+            sb.plan(mode, &format!("{key}\n"));
+            let out = sb.run(&NEW, &[]);
+            assert!(!out.status.success(), "{mode} {key}");
+            let text = String::from_utf8_lossy(&out.stdout).to_string();
+            assert!(
+                !text.contains("ARGS:") && !text.contains(ROLLBACK),
+                "{text}"
+            );
+            assert_eq!(sb.state(), values(&OLD), "{mode} {key}");
+        }
 
         let s = script("/nonexistent/rustdesk", &[("relay-server", "x")]).unwrap();
         let out = std::process::Command::new("/bin/sh")

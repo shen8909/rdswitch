@@ -3,6 +3,7 @@
 
 use crate::elevate;
 use crate::i18n::{tr, trf};
+use crate::switch;
 #[cfg(all(unix, not(target_os = "macos")))]
 use crate::trust;
 use std::env;
@@ -680,8 +681,8 @@ pub fn rustdesk_get_option(key: &str) -> Option<String> {
     if !out.status.success() {
         return None;
     }
-    let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    (!text.to_lowercase().contains(NEED_ADMIN_MSG) && !text.contains('\n')).then_some(text)
+    let text = switch::single_line(&out.stdout)?;
+    (!text.to_lowercase().contains(NEED_ADMIN_MSG)).then(|| text.to_string())
 }
 
 // ---- 開機自動啟動 ----
