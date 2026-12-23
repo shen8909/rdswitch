@@ -550,8 +550,9 @@ fn set_favorite(app: AppHandle, name: String, favorite: bool) -> Result<(), Stri
     } else {
         "profile.unfavorite"
     };
-    OPERATIONS
-        .run(|| logging::audited(action, &name, || profiles::set_favorite(&name, favorite)))?;
+    OPERATIONS.run_local(|| {
+        logging::audited(action, &name, || profiles::set_favorite(&name, favorite))
+    })?;
     refresh_tray(&app);
     Ok(())
 }
@@ -588,7 +589,7 @@ fn set_language(app: AppHandle, lang: String) -> Result<(), String> {
     if lang != "auto" && i18n::Lang::from_code(&lang).is_none() {
         return Err(format!("unsupported language: {lang}"));
     }
-    OPERATIONS.run(|| {
+    OPERATIONS.run_local(|| {
         logging::audited("settings.language", &lang, || {
             settings::save(&settings::Settings {
                 language: lang.clone(),

@@ -70,11 +70,17 @@ impl<X: Exclusion> Gate<X> {
     /// 等前一個操作結束後執行 `f`；已關閉，或其他行程的操作一直沒做完時，不執行並回傳錯誤。操作可能持續數秒以上
     /// （例如等待使用者輸入密碼），不可在主執行緒呼叫。
     pub fn run<T>(&self, f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+        self.run_local(|| self.exclusively(f))
+    }
+
+    /// 同 `run`，但不與其他行程互斥：只用於自己的偏好設定（最愛、語言），
+    /// 不必因為別人正在切換而等待或被拒絕。
+    pub fn run_local<T>(&self, f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
         let closed = self.lock();
         if *closed {
             return Err(tr("err.closing"));
         }
-        self.counted(self.exclusively(f))
+        self.counted(f())
     }
 
     /// 執行最後一個操作：成功後就關閉。失敗時維持開放，程式可以繼續使用。
@@ -232,6 +238,7 @@ mod tests {
         let refused = Err::<(), _>("busy".to_string());
         assert_eq!(gate.run(|| panic!("不應該執行")), refused);
         assert_eq!(gate.finish(|| panic!("不應該執行")), refused);
+        assert_eq!(gate.run_local(|| Ok(held())), Ok(0), "偏好設定不受影響");
 
         others.busy.store(false, SeqCst);
         assert_eq!(gate.run(|| Ok(held())), Ok(1));
