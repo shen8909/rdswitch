@@ -916,7 +916,7 @@ fn autostart_status() -> TaskStatus {
         Ok(Some(xml)) => crate::autostart::task_status(&xml, &current),
         Ok(None) => TaskStatus::Inactive,
         Err(e) => {
-            eprintln!("無法讀取開機排程的內容：{e}");
+            crate::logging::warn("autostart", &format!("無法讀取開機排程的內容：{e}"));
             TaskStatus::OtherExe(None)
         }
     }
@@ -1180,7 +1180,10 @@ impl TaskXmlFile {
 impl Drop for TaskXmlFile {
     fn drop(&mut self) {
         if let Err(e) = std::fs::remove_file(&self.0) {
-            eprintln!("無法刪除排程工作的暫存檔 {}：{e}", self.0.display());
+            crate::logging::warn(
+                "autostart",
+                &format!("無法刪除排程工作的暫存檔 {}：{e}", self.0.display()),
+            );
         }
     }
 }

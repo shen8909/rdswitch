@@ -106,9 +106,19 @@ fn foreign_autostart_task() -> Option<String> {
     }
 }
 
-#[allow(unused_variables)]
+/// 操作紀錄的對象。同名排程原本指向別的程式時要分得出來：關閉是移除它，開啟是覆蓋它，
+/// 都不是單純切換本程式的設定。
+fn autostart_audit_target(enabled: bool, foreign_task: bool) -> &'static str {
+    match (enabled, foreign_task) {
+        (true, false) => "on",
+        (true, true) => "on (replace other_exe task)",
+        (false, false) => "off",
+        (false, true) => "off (remove other_exe task)",
+    }
+}
+
 fn set_autostart_inner(app: &AppHandle, enabled: bool) -> Result<(), String> {
-    let target = if enabled { "on" } else { "off" };
+    let target = autostart_audit_target(enabled, foreign_autostart_task().is_some());
     logging::audited("autostart.set", target, || apply_autostart(app, enabled))
 }
 
@@ -599,13 +609,25 @@ pub fn run() {
 
 #[cfg(test)]
 mod tests {
-    use super::{build_profile_views, ServiceWarning as W};
+    use super::{autostart_audit_target, build_profile_views, ServiceWarning as W};
     use crate::profiles::Profile;
 
     fn prof(name: &str) -> Profile {
         Profile {
             name: name.to_string(),
             ..Profile::default()
+        }
+    }
+
+    /// 移除或覆蓋指向別的程式的排程，要能和一般的開關分開辨認。
+    #[test]
+    fn audit_target_tells_a_foreign_task_apart() {
+        assert_eq!(autostart_audit_target(true, false), "on");
+        assert_eq!(autostart_audit_target(false, false), "off");
+        for enabled in [true, false] {
+            let target = autostart_audit_target(enabled, true);
+            assert_ne!(target, autostart_audit_target(enabled, false));
+            assert!(target.contains("other_exe"), "{target}");
         }
     }
 

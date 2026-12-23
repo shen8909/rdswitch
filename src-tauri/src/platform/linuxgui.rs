@@ -81,12 +81,15 @@ fn spawn_reaped(mut command: Command) -> std::io::Result<u32> {
         .name("rustdesk-reaper".into())
         .spawn(move || {
             if let Err(e) = child.wait() {
-                eprintln!("無法等待 RustDesk 行程結束：{e}");
+                crate::logging::warn("linuxgui", &format!("無法等待 RustDesk 行程結束：{e}"));
             }
         });
     if let Err(e) = reaper {
         // RustDesk 已經啟動成功，不當成啟動失敗回報
-        eprintln!("無法建立等待 RustDesk 結束的執行緒：{e}");
+        crate::logging::warn(
+            "linuxgui",
+            &format!("無法建立等待 RustDesk 結束的執行緒：{e}"),
+        );
     }
     Ok(pid)
 }
