@@ -215,7 +215,10 @@ impl Elevation {
             Ok(true) => Self::Elevated,
             Ok(false) => Self::Standard,
             Err(e) => {
-                eprintln!("無法查詢本程式的權限狀態，改採較嚴格的處理：{e}");
+                crate::logging::warn(
+                    "platform",
+                    &format!("無法查詢本程式的權限狀態，改採較嚴格的處理：{e}"),
+                );
                 Self::Unknown
             }
         }
