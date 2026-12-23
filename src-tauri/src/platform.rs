@@ -218,17 +218,37 @@ fn parse_gui_processes(pgrep_output: &str) -> Vec<(String, String)> {
         .collect()
 }
 
-/// 解析 macOS `ps -axo pid=,command=` 的輸出：只取執行檔名剛好是 `exe_name` 的行程，
-/// 並排除 --service / --server。macOS 的 `pgrep -a` 不會輸出命令列（意思是「含祖先行程」），
-/// 所以不能沿用 Linux 的 `pgrep -xa`。
+/// `pgrep` 的參數：名稱剛好是 rustdesk、且有效使用者是 `euid` 的行程。
+/// 不限制使用者的話，會把同一台機器上其他人的 RustDesk 當成要關閉的對象。
+#[cfg_attr(any(windows, target_os = "macos"), allow(dead_code))]
+fn pgrep_args(euid: u32) -> [String; 4] {
+    [
+        "-u".into(),
+        euid.to_string(),
+        "-xa".into(),
+        "rustdesk".into(),
+    ]
+}
+
+/// 取出一行的第一個欄位（以空白分隔）與其餘部分。
+fn split_field(line: &str) -> Option<(&str, &str)> {
+    let (field, rest) = line.trim().split_once(char::is_whitespace)?;
+    Some((field, rest.trim()))
+}
+
+/// 解析 macOS `ps` 的 uid、pid、command 欄位：只取有效使用者是 `euid`、
+/// 且執行檔名剛好是 `exe_name` 的行程，並排除 --service / --server。
+/// macOS 的 `pgrep -a` 不會輸出命令列（意思是「含祖先行程」），所以不能沿用 Linux 的 `pgrep -xa`。
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-fn parse_ps_gui_processes(ps_output: &str, exe_name: &str) -> Vec<(String, String)> {
+fn parse_ps_gui_processes(ps_output: &str, exe_name: &str, euid: u32) -> Vec<(String, String)> {
     ps_output
         .lines()
         .filter_map(|line| {
-            let line = line.trim();
-            let (pid, cmd) = line.split_once(char::is_whitespace)?;
-            let cmd = cmd.trim();
+            let (uid, rest) = split_field(line)?;
+            if uid.parse() != Ok(euid) {
+                return None;
+            }
+            let (pid, cmd) = split_field(rest)?;
             let exe = exe_from_command_line(cmd)?;
             let is_target = std::path::Path::new(&exe)
                 .file_name()
@@ -286,19 +306,37 @@ fn running_gui() -> Result<Vec<String>, String> {
     Ok(gui_processes()?.into_iter().map(|(_, cmd)| cmd).collect())
 }
 
-/// 執行中的 GUI 行程（pid、命令列）。
+/// 本程式的有效使用者；只有同一個使用者的 GUI 使用本程式要修改的設定檔。
+#[cfg(unix)]
+fn effective_uid() -> u32 {
+    // SAFETY: geteuid 不接受參數、不會失敗，也沒有副作用。
+    unsafe { libc::geteuid() }
+}
+
+/// 以 `ps` 列出所有行程的指定欄位（不含標題列、不截斷）。
+/// 每個欄位各用一個 `-o`：BSD 的 ps 會把 `=` 之後的整串文字（含逗號）當成標題。
 #[cfg(target_os = "macos")]
-fn gui_processes() -> Result<Vec<(String, String)>, String> {
-    let out = command("ps")
-        .args(["-axo", "pid=,command="])
-        .output()
-        .map_err(|e| e.to_string())?;
+fn ps_columns(columns: &[&str]) -> Result<String, String> {
+    let mut c = command("ps");
+    c.arg("-axww");
+    for column in columns {
+        c.args(["-o", &format!("{column}=")]);
+    }
+    let out = c.output().map_err(|e| e.to_string())?;
     if !out.status.success() {
         return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
     }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// 執行中的 GUI 行程（pid、命令列）。
+#[cfg(target_os = "macos")]
+fn gui_processes() -> Result<Vec<(String, String)>, String> {
+    let processes = ps_columns(&["uid", "pid", "command"])?;
     Ok(parse_ps_gui_processes(
-        &String::from_utf8_lossy(&out.stdout),
+        &processes,
         "RustDesk",
+        effective_uid(),
     ))
 }
 
@@ -306,7 +344,7 @@ fn gui_processes() -> Result<Vec<(String, String)>, String> {
 #[cfg(all(not(windows), not(target_os = "macos")))]
 fn gui_processes() -> Result<Vec<(String, String)>, String> {
     let out = command("pgrep")
-        .args(["-xa", "rustdesk"])
+        .args(pgrep_args(effective_uid()))
         .output()
         .map_err(|e| e.to_string())?;
     // pgrep 找不到行程時結束碼為 1（stdout 為空），屬於正常；其他結束碼才是查詢失敗
@@ -1193,6 +1231,31 @@ mod linux_gui_tests {
         }
     }
 
+    /// 需以 root 執行（才能以其他使用者的身分啟動行程）。
+    #[test]
+    #[ignore]
+    fn other_users_gui_is_left_running() {
+        use std::os::unix::process::CommandExt;
+        assert_eq!(effective_uid(), 0, "這個測試需要 root");
+        let dir = env::temp_dir().join(format!("rdswitch-other-{}", std::process::id()));
+        let pid = spawn_fake(&dir, |c| {
+            c.uid(65534);
+        });
+        let alive = || Path::new("/proc").join(pid.to_string()).exists();
+        wait_until("假的 GUI 啟動", || {
+            std::fs::read_to_string(format!("/proc/{pid}/comm")).is_ok_and(|c| c == "rustdesk\n")
+        });
+
+        assert!(running_gui().unwrap().is_empty());
+        assert!(stop_gui().unwrap().is_empty());
+        assert!(alive());
+
+        // SAFETY: pid 是上面啟動、尚未結束的假行程。
+        unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
+        wait_until("假的 GUI 結束", || !alive());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     #[ignore]
     fn appimage_is_restarted_from_the_image_and_can_be_switched_again() {
@@ -1234,13 +1297,13 @@ mod gui_tests {
 
     #[test]
     fn parse_ps_output_matches_exe_name_and_skips_background() {
-        let out = "  1 /sbin/launchd\n\
- 501 /Applications/RustDesk.app/Contents/MacOS/RustDesk --tray\n\
- 502 /Applications/RustDesk.app/Contents/MacOS/RustDesk --server\n\
- 503 /Applications/RustDesk.app/Contents/MacOS/service --service\n\
- 504 /usr/bin/vim RustDesk\n\
- 505 /Applications/RustDesk.app/Contents/MacOS/RustDesk\n";
-        let got = parse_ps_gui_processes(out, "RustDesk");
+        let out = "    0     1 /sbin/launchd\n\
+  501   501 /Applications/RustDesk.app/Contents/MacOS/RustDesk --tray\n\
+  501   502 /Applications/RustDesk.app/Contents/MacOS/RustDesk --server\n\
+  501   503 /Applications/RustDesk.app/Contents/MacOS/service --service\n\
+  501   504 /usr/bin/vim RustDesk\n\
+  501   505 /Applications/RustDesk.app/Contents/MacOS/RustDesk\n";
+        let got = parse_ps_gui_processes(out, "RustDesk", 501);
         assert_eq!(
             got,
             [
@@ -1254,7 +1317,45 @@ mod gui_tests {
                 ),
             ]
         );
-        assert!(parse_ps_gui_processes("", "RustDesk").is_empty());
+        assert!(parse_ps_gui_processes("", "RustDesk", 501).is_empty());
+    }
+
+    /// 快速切換使用者時，其他人的 RustDesk 也會出現在 ps 的輸出中。
+    #[test]
+    fn parse_ps_output_skips_other_users_and_malformed_lines() {
+        let out = "501 10 /Applications/RustDesk.app/Contents/MacOS/RustDesk\n\
+502 11 /Applications/RustDesk.app/Contents/MacOS/RustDesk\n\
+  0 12 /Applications/RustDesk.app/Contents/MacOS/RustDesk\n\
+ -2 13 /Applications/RustDesk.app/Contents/MacOS/RustDesk\n\
+  x 14 /Applications/RustDesk.app/Contents/MacOS/RustDesk\n\
+502\n502 15\n\n";
+        let pids: Vec<String> = parse_ps_gui_processes(out, "RustDesk", 502)
+            .into_iter()
+            .map(|(pid, _)| pid)
+            .collect();
+        assert_eq!(pids, ["11"]);
+    }
+
+    #[test]
+    fn pgrep_is_limited_to_the_given_user() {
+        assert_eq!(pgrep_args(1000), ["-u", "1000", "-xa", "rustdesk"]);
+    }
+
+    /// 以真的 ps 驗證欄位格式：必須找得到測試程式自己，且只屬於目前的使用者。
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn real_ps_output_contains_this_process() {
+        let exe = env::current_exe().unwrap();
+        let name = exe.file_name().unwrap().to_str().unwrap();
+        let processes = ps_columns(&["uid", "pid", "command"]).unwrap();
+        let pid = std::process::id().to_string();
+        let found = |euid| {
+            parse_ps_gui_processes(&processes, name, euid)
+                .iter()
+                .any(|(p, _)| *p == pid)
+        };
+        assert!(found(effective_uid()));
+        assert!(!found(effective_uid() + 1));
     }
 
     #[test]
