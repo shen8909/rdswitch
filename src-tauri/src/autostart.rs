@@ -66,6 +66,63 @@ pub fn decode_task_xml(bytes: &[u8]) -> Option<String> {
     String::from_utf16(&units).ok()
 }
 
+/// 編碼成工作排程器使用的格式（UTF-16LE，開頭有 BOM），與 `decode_task_xml` 相反。
+pub fn encode_task_xml(xml: &str) -> Vec<u8> {
+    [0xff, 0xfe]
+        .into_iter()
+        .chain(xml.encode_utf16().flat_map(u16::to_le_bytes))
+        .collect()
+}
+
+/// 把文字放進 XML 元素內容前的轉義。
+fn xml_escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+}
+
+/// 開機排程的工作定義：`user` 登入時，以他的最高權限在他的桌面執行 `exe`。
+///
+/// 使用 XML 而不是 `schtasks` 的參數，因為參數無法設定下列項目，而預設值不適合常駐程式：
+/// 使用電池時不啟動、拔掉電源就結束、執行滿 72 小時就結束。
+pub fn task_xml(exe: &str, user: &str) -> String {
+    let (exe, user) = (xml_escape(exe), xml_escape(user));
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <Triggers>
+    <LogonTrigger>
+      <Enabled>true</Enabled>
+      <UserId>{user}</UserId>
+    </LogonTrigger>
+  </Triggers>
+  <Principals>
+    <Principal id="Author">
+      <UserId>{user}</UserId>
+      <LogonType>InteractiveToken</LogonType>
+      <RunLevel>HighestAvailable</RunLevel>
+    </Principal>
+  </Principals>
+  <Settings>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
+    <Enabled>true</Enabled>
+  </Settings>
+  <Actions Context="Author">
+    <Exec>
+      <Command>{exe}</Command>
+      <Arguments>--minimized</Arguments>
+    </Exec>
+  </Actions>
+</Task>
+"#
+    )
+}
+
 /// 還原 XML 預先定義的五個實體（`&amp;` 必須最後處理，否則會重複還原）。
 fn xml_unescape(s: &str) -> String {
     s.replace("&lt;", "<")
@@ -178,7 +235,7 @@ mod tests {
 
     const INSTALLED: &str = r"C:\Program Files\rdswitch\rdswitch.exe";
 
-    fn task_xml(actions: &str) -> String {
+    fn xml_with(actions: &str) -> String {
         format!("<?xml version=\"1.0\" encoding=\"UTF-16\"?>\n<Task><Actions>{actions}</Actions></Task>")
     }
 
@@ -194,7 +251,7 @@ mod tests {
             r#""C:\Program Files\rdswitch\rdswitch.exe""#,
             r"&quot;C:\Program Files\rdswitch\rdswitch.exe&quot;",
         ] {
-            assert!(task_runs_exe(&task_xml(&exec(same)), INSTALLED), "{same}");
+            assert!(task_runs_exe(&xml_with(&exec(same)), INSTALLED), "{same}");
         }
         for other in [
             // 舊版（每位使用者各自安裝）留下的工作
@@ -205,7 +262,7 @@ mod tests {
             "",
         ] {
             assert!(
-                !task_runs_exe(&task_xml(&exec(other)), INSTALLED),
+                !task_runs_exe(&xml_with(&exec(other)), INSTALLED),
                 "{other}"
             );
         }
@@ -214,12 +271,12 @@ mod tests {
     #[test]
     fn task_command_unescapes_xml_entities_once() {
         let exe = r"C:\Program Files\R&D 'x'\rdswitch.exe";
-        let xml = task_xml(&exec(
+        let xml = xml_with(&exec(
             r"C:\Program Files\R&amp;D &apos;x&apos;\rdswitch.exe",
         ));
         assert!(task_runs_exe(&xml, exe));
         assert_eq!(
-            task_command(&task_xml(&exec("a&amp;lt;b"))).as_deref(),
+            task_command(&xml_with(&exec("a&amp;lt;b"))).as_deref(),
             Some("a&lt;b")
         );
     }
@@ -229,12 +286,44 @@ mod tests {
         let twice = format!("{}{}", exec(INSTALLED), exec(r"C:\Temp\other.exe"));
         for xml in [
             String::new(),
-            task_xml(""),
-            task_xml(&twice),
+            xml_with(""),
+            xml_with(&twice),
             format!("<Command>{INSTALLED}"), // 沒有結尾標籤
         ] {
             assert!(!task_runs_exe(&xml, INSTALLED), "{xml}");
         }
+    }
+
+    #[test]
+    fn task_xml_runs_on_battery_without_a_time_limit_and_keeps_privileges() {
+        let xml = task_xml(INSTALLED, r"PC\alice");
+        for line in [
+            "<DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>",
+            "<StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>",
+            "<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>",
+            "<RunLevel>HighestAvailable</RunLevel>",
+            "<LogonType>InteractiveToken</LogonType>",
+            "<Arguments>--minimized</Arguments>",
+        ] {
+            assert_eq!(xml.matches(line).count(), 1, "{line}");
+        }
+        // 觸發條件與執行身分都限定為同一個使用者
+        assert_eq!(xml.matches(r"<UserId>PC\alice</UserId>").count(), 2);
+        assert!(task_runs_exe(&xml, INSTALLED));
+    }
+
+    #[test]
+    fn task_xml_escapes_values_and_survives_encoding() {
+        let exe = r"C:\Program Files\R&D 'x' 工具\rdswitch.exe";
+        let xml = task_xml(exe, r"PC\a&b");
+        assert!(xml.contains(r"<UserId>PC\a&amp;b</UserId>"), "{xml}");
+        assert_eq!(xml.matches("<Command>").count(), 1);
+        let decoded = decode_task_xml(&encode_task_xml(&xml)).unwrap();
+        assert_eq!(decoded, xml);
+        assert!(task_runs_exe(&decoded, exe));
+        // 路徑中的標籤文字不可變成額外的元素
+        let injected = task_xml("a</Command><Command>b", "u");
+        assert_eq!(injected.matches("<Command>").count(), 1);
     }
 
     #[test]

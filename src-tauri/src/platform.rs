@@ -918,27 +918,57 @@ fn autostart_command_path() -> Result<String, String> {
     crate::autostart::task_command_path(&real).ok_or_else(|| unsafe_location("not a local path"))
 }
 
+/// 交給 `schtasks /Create /XML` 的暫存檔，離開作用範圍時刪除。
+#[cfg(windows)]
+struct TaskXmlFile(PathBuf);
+
+#[cfg(windows)]
+impl TaskXmlFile {
+    /// `dir` 必須是一般使用者無法寫入的資料夾：檔案在寫入後、schtasks 讀取前若能被替換
+    /// （例如放在 %TEMP%），就能讓任意程式以最高權限在登入時執行。
+    fn create(dir: &std::path::Path, xml: &str) -> Result<Self, String> {
+        use std::io::Write;
+        let nonce = crate::backup::os_random_u64()?;
+        let path = dir.join(format!("rdswitch-task-{nonce:016x}.xml"));
+        // create_new：絕不沿用或覆寫既有的檔案
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        let guard = Self(path);
+        file.write_all(&crate::autostart::encode_task_xml(xml))
+            .map_err(|e| format!("{}: {e}", guard.0.display()))?;
+        Ok(guard)
+    }
+}
+
+#[cfg(windows)]
+impl Drop for TaskXmlFile {
+    fn drop(&mut self) {
+        if let Err(e) = std::fs::remove_file(&self.0) {
+            eprintln!("無法刪除排程工作的暫存檔 {}：{e}", self.0.display());
+        }
+    }
+}
+
 #[cfg(windows)]
 pub fn set_autostart(on: bool) -> Result<(), String> {
     let out = if on {
         let exe = autostart_command_path()?;
         let user = current_account()?;
+        let task_failed = |e: &str| trf("err.task_failed", &[("err", e)]);
+        // 放在執行檔旁：autostart_command_path 已確認它位於 Program Files 內，
+        // 能替換這個檔案的人本來就能替換執行檔。
+        let dir = std::path::Path::new(&exe)
+            .parent()
+            .ok_or_else(|| task_failed("no parent directory"))?;
+        let xml = TaskXmlFile::create(dir, &crate::autostart::task_xml(&exe, &user))
+            .map_err(|e| task_failed(&e))?;
         system_command(SystemTool::Schtasks)?
-            .args([
-                "/Create",
-                "/TN",
-                TASK_NAME,
-                "/TR",
-                &format!("\"{exe}\" --minimized"),
-                "/SC",
-                "ONLOGON",
-                "/RL",
-                "HIGHEST",
-                "/RU",
-                &user,
-                "/IT",
-                "/F",
-            ])
+            .args(["/Create", "/TN", TASK_NAME, "/XML"])
+            .arg(&xml.0)
+            .arg("/F")
             .output()
     } else {
         system_command(SystemTool::Schtasks)?
@@ -1031,6 +1061,66 @@ mod autostart_tests {
             assert!(crate::autostart::is_within(p, &roots), "{}", p.display());
             assert_eq!(p, &r.join("RustDesk").join("RustDesk.exe"));
         }
+    }
+
+    #[test]
+    fn task_xml_file_is_written_as_utf16_and_removed() {
+        let file = TaskXmlFile::create(&env::temp_dir(), "<Task>工具</Task>").unwrap();
+        let path = file.0.clone();
+        assert_eq!(
+            crate::autostart::decode_task_xml(&std::fs::read(&path).unwrap()).as_deref(),
+            Some("<Task>工具</Task>")
+        );
+        drop(file);
+        assert!(!path.exists());
+        assert!(TaskXmlFile::create(&path, "").is_err()); // 資料夾不存在
+    }
+
+    /// 由工作排程器自己的解析器驗證工作定義。只在記憶體中建立定義（NewTask），
+    /// 不呼叫 RegisterTaskDefinition，不會登錄任何排程工作。
+    #[test]
+    fn task_scheduler_accepts_the_definition() {
+        let exe = r"C:\Program Files\R&D 工具\rdswitch.exe";
+        let user = current_account().unwrap();
+        let file =
+            TaskXmlFile::create(&env::temp_dir(), &crate::autostart::task_xml(exe, &user)).unwrap();
+        let script = "$ErrorActionPreference = 'Stop'; \
+            [Console]::OutputEncoding = [Text.Encoding]::UTF8; \
+            $s = New-Object -ComObject Schedule.Service; $s.Connect(); $t = $s.NewTask(0); \
+            $t.XmlText = [IO.File]::ReadAllText($env:RDSWITCH_TEST_XML); \
+            $a = $t.Actions.Item(1); \
+            $t.Settings.DisallowStartIfOnBatteries; $t.Settings.StopIfGoingOnBatteries; \
+            $t.Settings.ExecutionTimeLimit; $t.Principal.RunLevel; $t.Principal.LogonType; \
+            $t.Triggers.Count; $t.Triggers.Item(1).Type; $t.Actions.Count; $a.Path; $a.Arguments";
+        let out = system_command(SystemTool::PowerShell)
+            .unwrap()
+            .args(["-NoProfile", "-Command", script])
+            .env("RDSWITCH_TEST_XML", &file.0)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let text = String::from_utf8_lossy(&out.stdout);
+        let got: Vec<&str> = text.lines().map(str::trim).collect();
+        // RunLevel 1 = 最高權限、LogonType 3 = 互動式登入、觸發程序 9 = 登入時、PT0S = 不限時間
+        assert_eq!(
+            got,
+            [
+                "False",
+                "False",
+                "PT0S",
+                "1",
+                "3",
+                "1",
+                "9",
+                "1",
+                exe,
+                "--minimized"
+            ]
+        );
     }
 
     /// 測試執行檔從來不是排程的目標：不論這台機器有沒有同名工作（例如已安裝的正式版），
