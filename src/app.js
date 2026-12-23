@@ -57,6 +57,11 @@ function setText(el, text) {
   if (el.textContent !== text) el.textContent = text;
 }
 
+// 停用中的按鈕會被瀏覽器移走焦點；重新啟用後，若使用者沒有移到別處就接回來
+function restoreFocus(el) {
+  if (document.activeElement === document.body) el.focus();
+}
+
 // ---------- 伺服器連線狀態 ----------
 // 標籤只顯示一個速度（TCP 連線時間）；顏色反映 TCP 與 UDP 的綜合結果，詳細數據放在提示裡。
 //   都通 → 綠；TCP 通但 UDP 不通 → 黃；TCP 不通 → 紅
@@ -145,9 +150,9 @@ function renderGroups(html) {
     } else closeMenu(false);
   }
   if (!focused) return;
-  // 原本的按鈕不見了（例如「切換」變成「使用中」）時，退到同一列的星號
-  const target = find(focused.name, focused.act) || find(focused.name, "fav");
-  if (target) target.focus({ preventScroll: true });
+  // 原本的按鈕不見了（例如「切換」變成「使用中」）時，退到同一列的星號；整列不在（刪除、改名）就退到「新增」
+  const target = find(focused.name, focused.act) || find(focused.name, "fav") || $("add");
+  target.focus({ preventScroll: true });
 }
 
 // 螢幕閱讀器只在目前伺服器或連線狀態改變時播報；延遲毫秒數每次都不同，所以不放進來
@@ -220,6 +225,7 @@ $("upd-later").onclick = () => {
   if (state.update) dismissedVersion = state.update.version;
   updateError = null;
   renderUpdate();
+  $("add").focus(); // 橫幅連同按鈕一起消失，焦點要有去處
 };
 
 $("upd-install").onclick = async () => {
@@ -236,6 +242,7 @@ $("upd-install").onclick = async () => {
     updating = false;
     updateError = String(e);
     renderUpdate();
+    restoreFocus($("upd-install"));
   }
 };
 
@@ -259,6 +266,7 @@ $("check-update").onclick = async () => {
     settingsError(e);
   } finally {
     btn.disabled = false;
+    restoreFocus(btn);
   }
 };
 
@@ -309,7 +317,7 @@ $("menu").addEventListener("click", async (e) => {
   if (!b || !menuFor) return;
   const name = menuFor;
   if (b.dataset.m === "edit") {
-    closeMenu(false);
+    closeMenu(true); // 先把焦點還給開啟按鈕，對話框關閉時瀏覽器才回得到那裡
     openDialog(state.profiles.find((x) => x.name === name));
   } else if (b.dataset.m === "del") {
     if (!armedDelete) {
@@ -317,7 +325,7 @@ $("menu").addEventListener("click", async (e) => {
       renderDeleteItem();
       return;
     }
-    closeMenu(false);
+    closeMenu(true); // 焦點留在清單內，重新渲染時才知道要接到哪裡
     try {
       await invoke("delete_profile", { name });
       toast(t("toast.deleted", { name }));
@@ -428,7 +436,8 @@ $("form").addEventListener("submit", async (e) => {
   try {
     await invoke("save_profile", { profile, oldName: editingOld });
   } catch (er) {
-    return dlgError(String(er));
+    dlgError(String(er));
+    return $("dlg-err").scrollIntoView({ block: "nearest" }); // 矮視窗時錯誤會落在對話框可視範圍外
   }
   $("dlg").close();
   await load();
@@ -446,6 +455,7 @@ $("close-settings").onclick = () => $("settings").close();
 function settingsError(er) {
   $("set-err").textContent = String(er); // 對話框蓋住 toast，錯誤要顯示在對話框內
   $("set-err").hidden = false;
+  $("set-err").scrollIntoView({ block: "nearest" });
 }
 
 $("autostart").addEventListener("change", async (e) => {
