@@ -191,7 +191,11 @@ const TABLE: &[(&str, [&str; 4])] = &[
     ),
     (
         "err.invalid_key",
-        ["「{field}」格式不正確：公鑰只能包含英數字與 + / = - _，長度上限 256 字元", "“{field}” is invalid: a public key may only contain letters, digits and + / = - _, at most 256 characters", "“{field}”格式不正确：公钥只能包含字母、数字与 + / = - _，长度上限 256 字符", "「{field}」の形式が正しくありません：公開鍵には英数字と + / = - _ のみ使用でき、256 文字以内で指定してください"],
+        ["「{field}」格式不正確：公鑰只能包含英數字與 + / = - _，不可以 - 開頭，長度上限 256 字元", "“{field}” is invalid: a public key may only contain letters, digits and + / = - _, must not start with -, at most 256 characters", "“{field}”格式不正确：公钥只能包含字母、数字与 + / = - _，不能以 - 开头，长度上限 256 字符", "「{field}」の形式が正しくありません：公開鍵には英数字と + / = - _ のみ使用でき、先頭に - は使えません。256 文字以内で指定してください"],
+    ),
+    (
+        "err.too_many_servers",
+        ["一次最多檢查 {max} 個伺服器", "At most {max} servers can be checked at once", "一次最多检查 {max} 个服务器", "一度に確認できるサーバーは {max} 台までです"],
     ),
     (
         "err.stop_gui_failed",
@@ -204,6 +208,37 @@ const TABLE: &[(&str, [&str; 4])] = &[
     (
         "err.start_gui_failed",
         ["設定已套用，但無法重新啟動 RustDesk：{err}", "Settings applied, but RustDesk could not be restarted: {err}", "设置已应用，但无法重新启动 RustDesk：{err}", "設定は適用されましたが、RustDesk を再起動できませんでした：{err}"],
+    ),
+    (
+        "err.failed_and_not_restarted",
+        ["{err}；另外，RustDesk 視窗已關閉且無法重新啟動：{restart_err}", "{err}; in addition, the RustDesk window was closed and could not be restarted: {restart_err}", "{err}；另外，RustDesk 窗口已关闭且无法重新启动：{restart_err}", "{err}。また、RustDesk ウィンドウは閉じられましたが、再起動できませんでした：{restart_err}"],
+    ),
+    (
+        "err.unelevated_no_desktop",
+        [
+            "找不到 Windows 桌面（檔案總管），無法以一般權限啟動。為了安全，不會改以系統管理員身分啟動，請自行開啟 RustDesk",
+            "The Windows desktop (Explorer) was not found, so RustDesk could not be started with normal privileges. For safety it was not started as administrator; please open RustDesk yourself.",
+            "找不到 Windows 桌面（资源管理器），无法以普通权限启动。为了安全，不会改以管理员身份启动，请自行打开 RustDesk",
+            "Windows デスクトップ（エクスプローラー）が見つからないため、通常の権限で起動できませんでした。安全のため、管理者としては起動していません。RustDesk を手動で開いてください",
+        ],
+    ),
+    (
+        "err.unelevated_desktop_is_admin",
+        [
+            "Windows 桌面（檔案總管）目前以系統管理員權限執行，無法以一般權限啟動。為了安全，不會改以系統管理員身分啟動，請登出並重新登入 Windows，再開啟 RustDesk",
+            "The Windows desktop (Explorer) is currently running with administrator privileges, so RustDesk could not be started with normal privileges. For safety it was not started as administrator; please sign out of Windows, sign in again, and then open RustDesk.",
+            "Windows 桌面（资源管理器）目前以管理员权限运行，无法以普通权限启动。为了安全，不会改以管理员身份启动，请注销并重新登录 Windows，再打开 RustDesk",
+            "Windows デスクトップ（エクスプローラー）が現在、管理者権限で動作しているため、通常の権限で起動できませんでした。安全のため、管理者としては起動していません。Windows からサインアウトして再度サインインし、RustDesk を開いてください",
+        ],
+    ),
+    (
+        "err.unelevated_failed",
+        [
+            "無法以一般權限啟動（{err}）。為了安全，不會改以系統管理員身分啟動，請自行開啟 RustDesk",
+            "RustDesk could not be started with normal privileges ({err}). For safety it was not started as administrator; please open RustDesk yourself.",
+            "无法以普通权限启动（{err}）。为了安全，不会改以管理员身份启动，请自行打开 RustDesk",
+            "通常の権限で起動できませんでした（{err}）。安全のため、管理者としては起動していません。RustDesk を手動で開いてください",
+        ],
     ),
     (
         "err.favorites_format",
@@ -306,6 +341,19 @@ const TABLE: &[(&str, [&str; 4])] = &[
         "err.update_missing",
         ["沒有可安裝的更新，請先檢查更新", "There is no update to install. Check for updates first.", "没有可安装的更新，请先检查更新", "インストールできる更新がありません。先に更新を確認してください"],
     ),
+    (
+        "err.update_unsafe_staging",
+        [
+            "無法把安裝檔放到只有系統管理員可寫入的位置（{path}）：{err}。為避免安裝檔被其他程式替換，已中止更新",
+            "The installer could not be placed in a location that only administrators can write to ({path}): {err}. The update was stopped so that other programs cannot replace the installer.",
+            "无法把安装文件放到只有系统管理员可写入的位置（{path}）：{err}。为避免安装文件被其他程序替换，已中止更新",
+            "管理者だけが書き込める場所（{path}）にインストーラーを配置できませんでした：{err}。他のプログラムに置き換えられるのを防ぐため、更新を中止しました",
+        ],
+    ),
+    (
+        "err.update_launch",
+        ["無法啟動安裝程式：{err}", "Could not start the installer: {err}", "无法启动安装程序：{err}", "インストーラーを起動できませんでした：{err}"],
+    ),
     ("err.empty_input", ["內容是空的", "The input is empty", "内容为空", "入力が空です"]),
     (
         "err.unrecognized",
@@ -352,11 +400,17 @@ mod tests {
         }
     }
 
-    /// 只在特定平台用到的鍵（Windows 上的測試不會走到），確認確實存在於字典中。
+    /// 只在特定平台用到的鍵（其他平台上的測試不會走到），確認確實存在於字典中。
     #[test]
     fn platform_specific_keys_exist() {
-        let key = "err.service_unsupported_macos";
-        assert!(TABLE.iter().any(|(k, _)| *k == key), "缺少鍵：{key}");
+        for key in [
+            "err.service_unsupported_macos",
+            "err.unelevated_no_desktop",
+            "err.unelevated_desktop_is_admin",
+            "err.unelevated_failed",
+        ] {
+            assert!(TABLE.iter().any(|(k, _)| *k == key), "缺少鍵：{key}");
+        }
     }
 
     #[test]

@@ -89,9 +89,15 @@ pub fn api_url(s: &str) -> Result<(), Invalid> {
     ok.then_some(()).ok_or(Invalid::Url)
 }
 
-/// 公鑰：base64（標準或 URL-safe）字元集。空字串合法。
+/// 公鑰：base64（標準或 URL-safe）字元集，且不可以 `-` 開頭。空字串合法。
+///
+/// 這個值會成為 `rustdesk --option key <值>` 的參數，而 RustDesk 不論位置都會辨識
+/// `--elevate` 之類的旗標，所以必須擋下 `-` 開頭的值（參數注入）。
+/// RustDesk 產生的公鑰是標準 base64（32 位元組、44 字元），不含 `-`，不會被誤擋；
+/// 伺服器也能以 `-k` 指定自訂字串，所以不進一步限制長度與內容。
 pub fn key(s: &str) -> Result<(), Invalid> {
     let ok = within(s, MAX_LEN)
+        && !s.starts_with('-')
         && s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=' | b'-' | b'_'));
     ok.then_some(()).ok_or(Invalid::Key)
@@ -188,5 +194,21 @@ mod tests {
             assert_eq!(key(bad), Err(Invalid::Key), "{bad}");
         }
         assert_eq!(key(&"a".repeat(257)), Err(Invalid::Key));
+    }
+
+    #[test]
+    fn key_rejects_values_that_look_like_options() {
+        for bad in ["-", "-k", "--elevate", "--run-as-system", "--no-server"] {
+            assert_eq!(key(bad), Err(Invalid::Key), "{bad}");
+        }
+        // 合法值不受影響：標準 base64 公鑰（可能以 + 或 / 開頭）、自訂字串中間的 -
+        for ok in [
+            "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=",
+            "+/EyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=",
+            "my-custom-key",
+            "_",
+        ] {
+            assert!(key(ok).is_ok(), "{ok}");
+        }
     }
 }

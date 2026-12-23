@@ -11,13 +11,22 @@ use std::collections::HashMap;
 use std::env;
 use std::path::PathBuf;
 use std::process::Command;
-use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 // 除了讀取 /proc 的部分，所有平台都編譯以便測試；實際只在 Linux 使用
 #[cfg_attr(any(windows, target_os = "macos"), allow(dead_code))]
 mod linuxgui;
 pub mod securefs;
+#[cfg(windows)]
+mod winacl;
+#[cfg(windows)]
+mod winlaunch;
+#[cfg(windows)]
+mod winproc;
+#[cfg(windows)]
+mod winreg;
+#[cfg(windows)]
+mod winupdate;
 
 pub const CONFIG_NAME: &str = "RustDesk2.toml";
 
@@ -147,59 +156,105 @@ pub fn system_locale() -> String {
     }
 }
 
-pub fn is_elevated() -> bool {
-    static CACHE: OnceLock<bool> = OnceLock::new();
-    *CACHE.get_or_init(|| {
-        #[cfg(windows)]
-        {
-            // 找不到 net.exe 時視為未提升（fail closed）
-            system_command(SystemTool::Net)
-                .and_then(|mut c| c.arg("session").output().map_err(|e| e.to_string()))
-                .map(|o| o.status.success())
-                .unwrap_or(false)
+/// 本行程是否具有系統管理員/root 權限。查不到時是 `Unknown`，刻意不折成 true 或 false：
+/// 「能不能執行需要管理員的操作」與「要不要做嚴格檢查」的安全方向相反，
+/// 呼叫端必須選用下面其中一個方法，各自往較嚴格的方向走。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Elevation {
+    Elevated,
+    Standard,
+    Unknown,
+}
+
+impl Elevation {
+    fn from_query(query: std::io::Result<bool>) -> Self {
+        match query {
+            Ok(true) => Self::Elevated,
+            Ok(false) => Self::Standard,
+            Err(e) => {
+                eprintln!("無法查詢本程式的權限狀態，改採較嚴格的處理：{e}");
+                Self::Unknown
+            }
         }
-        #[cfg(unix)]
-        {
-            // 直接問核心，不呼叫外部的 `id`（避免 PATH 被換成假的 id 而誤判權限）
-            // SAFETY: geteuid 不接受參數、不會失敗，也沒有副作用。
-            unsafe { libc::geteuid() == 0 }
-        }
-    })
+    }
+
+    /// 可否執行需要系統管理員/root 的操作：確定已提升才可以。
+    pub fn allows_admin_operations(self) -> bool {
+        self == Self::Elevated
+    }
+
+    /// 是否要以「可能握有高權限」的標準做嚴格檢查：除非確定未提升，否則一律要。
+    pub fn requires_strict_checks(self) -> bool {
+        self != Self::Standard
+    }
+}
+
+pub fn elevation() -> Elevation {
+    #[cfg(windows)]
+    {
+        Elevation::from_query(winproc::current_process_is_elevated())
+    }
+    #[cfg(unix)]
+    {
+        // 直接問核心，不呼叫外部的 `id`（避免 PATH 被換成假的 id 而誤判權限）
+        // SAFETY: geteuid 不接受參數、不會失敗，也沒有副作用。
+        Elevation::from_query(Ok(unsafe { libc::geteuid() } == 0))
+    }
 }
 
 /// RustDesk 在 Windows 的實際安裝路徑：優先讀服務登錄的 ImagePath（使用者可能裝在 D: 等非預設位置）。
 #[cfg(windows)]
 fn windows_rustdesk_exe() -> Option<PathBuf> {
-    let out = system_command(SystemTool::Reg)
-        .ok()?
-        .args([
-            "query",
-            r"HKLM\SYSTEM\CurrentControlSet\Services\RustDesk",
-            "/v",
-            "ImagePath",
-        ])
-        .output()
-        .ok()?;
-    let text = String::from_utf8_lossy(&out.stdout);
-    let line = text.lines().find(|l| l.contains("ImagePath"))?;
-    let value = line
-        .split("REG_EXPAND_SZ")
-        .nth(1)
-        .or_else(|| line.split("REG_SZ").nth(1))?
-        .trim();
-    let path = match value.strip_prefix('"') {
-        Some(rest) => rest.split('"').next()?.to_string(),
-        None => value.split(" --").next()?.trim().to_string(),
-    };
-    let p = PathBuf::from(path);
+    let value =
+        winreg::hklm_string(r"SYSTEM\CurrentControlSet\Services\RustDesk", "ImagePath").ok()?;
+    let p = PathBuf::from(exe_from_service_image_path(&value)?);
     p.exists().then_some(p)
 }
 
-/// 關閉 GUI 時的失敗。即使失敗，`stopped` 仍列出「已經被關掉」的命令列，
+/// 由服務的 ImagePath（如 `"C:\Program Files\RustDesk\RustDesk.exe" --service`）取出執行檔路徑。
+#[cfg(windows)]
+fn exe_from_service_image_path(value: &str) -> Option<&str> {
+    let value = value.trim();
+    let path = match value.strip_prefix('"') {
+        Some(rest) => rest.split('"').next()?,
+        None => value.split(" --").next()?.trim(),
+    };
+    (!path.is_empty()).then_some(path)
+}
+
+/// 一個 RustDesk GUI 行程（不含 --service / --server 背景行程）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GuiProcess {
+    pid: String,
+    /// 用來重新啟動同一個程式的執行檔。Windows 是作業系統回報的路徑；Linux 由 /proc 查出
+    /// （AppImage 為映像檔本身），以 root 執行時不採信而為 `None`；macOS 的啟動方式固定，不需要。
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    exe: Option<PathBuf>,
+    /// 是否以 `--tray` 啟動
+    tray: bool,
+}
+
+impl GuiProcess {
+    /// 由命令列判斷是不是 GUI；背景行程回傳 `None`。命令列可由啟動者任意填寫，
+    /// 因此只用來辨識旗標，執行檔路徑要由呼叫端以作業系統的紀錄提供。
+    fn from_command_line(pid: String, exe: Option<PathBuf>, cmd: &str) -> Option<Self> {
+        (!is_background_command(cmd)).then(|| Self {
+            pid,
+            exe,
+            tray: cmd.contains("--tray"),
+        })
+    }
+}
+
+fn is_background_command(cmd: &str) -> bool {
+    cmd.contains("--service") || cmd.contains("--server")
+}
+
+/// 關閉 GUI 時的失敗。即使失敗，`stopped` 仍列出「已經被關掉」的行程，
 /// 讓呼叫端能把它們重新啟動（失敗時還原資源）。
 #[derive(Debug)]
 pub struct StopFailed {
-    pub stopped: Vec<String>,
+    pub stopped: Vec<GuiProcess>,
     pub message: String,
 }
 
@@ -215,8 +270,8 @@ fn parse_gui_processes(pgrep_output: &str) -> Vec<(String, String)> {
         .filter_map(|line| {
             let line = line.trim();
             let (pid, cmd) = line.split_once(' ').unwrap_or((line, ""));
-            let is_background = cmd.contains("--service") || cmd.contains("--server");
-            (!pid.is_empty() && !is_background).then(|| (pid.to_string(), cmd.to_string()))
+            (!pid.is_empty() && !is_background_command(cmd))
+                .then(|| (pid.to_string(), cmd.to_string()))
         })
         .collect()
 }
@@ -240,15 +295,9 @@ impl UserIds {
 }
 
 /// 本程式是否以 root 執行；此時不可執行一般使用者能左右的檔案。
+#[cfg(unix)]
 fn runs_as_root() -> bool {
-    #[cfg(unix)]
-    {
-        UserIds::current().effective == 0
-    }
-    #[cfg(not(unix))]
-    {
-        false
-    }
+    UserIds::current().effective == 0
 }
 
 /// `pgrep` 的參數：名稱剛好是 rustdesk、且使用者身分是 `ids` 的行程（條件之間是「且」）。
@@ -296,13 +345,14 @@ fn parse_ps_gui_processes(
             let is_target = std::path::Path::new(exe_by_pid.get(pid)?)
                 .file_name()
                 .is_some_and(|n| n == exe_name);
-            let is_background = cmd.contains("--service") || cmd.contains("--server");
-            (is_target && !is_background).then(|| (pid.to_string(), cmd.to_string()))
+            (is_target && !is_background_command(cmd)).then(|| (pid.to_string(), cmd.to_string()))
         })
         .collect()
 }
 
-/// 取出命令列的第一個詞（執行檔路徑）；支援以雙引號包住含空白的路徑。
+/// 取出命令列的第一個詞；支援以雙引號包住含空白的路徑。命令列可由啟動者偽造：只在 Linux 上、
+/// 不以 root 執行時，用來取出同一個使用者的 RustDesk 執行檔（見 `gui_processes`）。
+#[cfg_attr(any(windows, target_os = "macos"), allow(dead_code))]
 fn exe_from_command_line(cmd: &str) -> Option<String> {
     let cmd = cmd.trim();
     let exe = if let Some(rest) = cmd.strip_prefix('"') {
@@ -313,40 +363,52 @@ fn exe_from_command_line(cmd: &str) -> Option<String> {
     (!exe.is_empty()).then(|| exe.to_string())
 }
 
-/// 逾時時只把「確定已經結束」的命令列留在清單中：仍在執行的不能再重啟，否則會同時有兩個實例。
-fn exited_only(stopped: Vec<String>, still_running: &[String]) -> Vec<String> {
+/// 逾時時只把「確定已經結束」的行程留在清單中：仍在執行的不能再重啟，否則會同時有兩個實例。
+fn exited_only(stopped: Vec<GuiProcess>, still_running: &[GuiProcess]) -> Vec<GuiProcess> {
     stopped
         .into_iter()
-        .filter(|c| !still_running.contains(c))
+        .filter(|s| !still_running.iter().any(|r| r.pid == s.pid))
         .collect()
 }
 
 #[cfg(windows)]
-const PS_GUI_FILTER: &str = "$sid = (Get-Process -Id $PID).SessionId; \
-    Get-CimInstance Win32_Process -Filter \"Name='rustdesk.exe'\" | \
-    Where-Object { $_.SessionId -eq $sid -and $_.CommandLine -and $_.CommandLine -notmatch '--(service|server)' }";
+const GUI_IMAGE_NAME: &str = "rustdesk.exe";
 
-/// 目前執行中的 GUI 命令列（不含 --service / --server）。查詢本身失敗回傳 Err，不可當成「沒有在執行」。
+/// 目前登入工作階段中，執行檔名為 `image_name` 的 GUI。背景服務跑在 session 0，不在範圍內；
+/// 使用者工作階段裡的 `--server` 由命令列排除，否則以管理員身分執行時會誤殺它。
 #[cfg(windows)]
-fn running_gui() -> Result<Vec<String>, String> {
-    let script = format!("{PS_GUI_FILTER} | ForEach-Object {{ $_.CommandLine }}");
-    let out = system_command(SystemTool::PowerShell)?
-        .args(["-NoProfile", "-Command", &script])
-        .output()
-        .map_err(|e| e.to_string())?;
-    if !out.status.success() {
-        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+fn windows_gui(image_name: &str) -> std::io::Result<Vec<(winproc::Process, GuiProcess)>> {
+    let mut found = vec![];
+    for p in winproc::in_current_session(image_name)? {
+        let described = p.command_line().and_then(|cmd| {
+            let exe = p.image_path()?;
+            Ok(GuiProcess::from_command_line(
+                p.pid().to_string(),
+                Some(exe),
+                &cmd,
+            ))
+        });
+        match described {
+            Ok(Some(gui)) => found.push((p, gui)),
+            Ok(None) => {}
+            // 正在結束的行程會查詢失敗，但還沒完全退出；等它退出，不可誤報成無法查詢
+            Err(_) if p.exited_within(STOP_TIMEOUT)? => {}
+            Err(e) => return Err(e),
+        }
     }
-    Ok(String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .map(|l| l.trim().to_string())
-        .filter(|l| !l.is_empty())
-        .collect())
+    Ok(found)
+}
+
+/// 目前執行中的 GUI（不含 --service / --server）。查詢本身失敗回傳 Err，不可當成「沒有在執行」。
+#[cfg(windows)]
+fn running_gui() -> Result<Vec<GuiProcess>, String> {
+    let running = windows_gui(GUI_IMAGE_NAME).map_err(|e| e.to_string())?;
+    Ok(running.into_iter().map(|(_, gui)| gui).collect())
 }
 
 #[cfg(not(windows))]
-fn running_gui() -> Result<Vec<String>, String> {
-    Ok(gui_processes()?.into_iter().map(|(_, cmd)| cmd).collect())
+fn running_gui() -> Result<Vec<GuiProcess>, String> {
+    gui_processes()
 }
 
 /// 以 `ps` 列出所有行程的指定欄位（不含標題列、不截斷）。
@@ -365,22 +427,22 @@ fn ps_columns(columns: &[&str]) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
-/// 執行中的 GUI 行程（pid、命令列）。
+/// 執行中、屬於目前使用者的 GUI 行程。重新啟動時固定用 `open -a`，不需要執行檔路徑。
 #[cfg(target_os = "macos")]
-fn gui_processes() -> Result<Vec<(String, String)>, String> {
+fn gui_processes() -> Result<Vec<GuiProcess>, String> {
     let commands = ps_columns(&["uid", "ruid", "pid", "command"])?;
     let executables = ps_columns(&["pid", "comm"])?;
-    Ok(parse_ps_gui_processes(
-        &commands,
-        &executables,
-        "RustDesk",
-        UserIds::current(),
-    ))
+    Ok(
+        parse_ps_gui_processes(&commands, &executables, "RustDesk", UserIds::current())
+            .into_iter()
+            .filter_map(|(pid, cmd)| GuiProcess::from_command_line(pid, None, &cmd))
+            .collect(),
+    )
 }
 
-/// 執行中的 GUI 行程（pid、可用來重新啟動的命令列）。
+/// 執行中、屬於目前使用者的 GUI 行程，含可用來重新啟動的執行檔。
 #[cfg(all(not(windows), not(target_os = "macos")))]
-fn gui_processes() -> Result<Vec<(String, String)>, String> {
+fn gui_processes() -> Result<Vec<GuiProcess>, String> {
     let out = command("pgrep")
         .args(pgrep_args(UserIds::current()))
         .output()
@@ -391,24 +453,25 @@ fn gui_processes() -> Result<Vec<(String, String)>, String> {
     }
     Ok(parse_gui_processes(&String::from_utf8_lossy(&out.stdout))
         .into_iter()
-        .map(|(pid, cmd)| {
+        .filter_map(|(pid, cmd)| {
             // 以 root 執行時不採信行程自己的資料，重新啟動時也不會用到（見 linuxgui）
-            let cmd = if runs_as_root() {
-                cmd
+            let exe = if runs_as_root() {
+                None
             } else {
-                linuxgui::resolve_command_line(&pid, cmd)
+                exe_from_command_line(&linuxgui::resolve_command_line(&pid, cmd.clone()))
+                    .map(PathBuf::from)
             };
-            (pid, cmd)
+            GuiProcess::from_command_line(pid, exe, &cmd)
         })
         .collect())
 }
 
 /// 關閉 RustDesk GUI（不得動到 --service / --server 背景行程），並確認它真的結束了。
-/// 回傳被關閉的 GUI 的命令列；空陣列代表原本就沒有開著（之後不需要重啟）。
+/// 回傳被關閉的 GUI；空陣列代表原本就沒有開著（之後不需要重啟）。
 /// 無法關閉、或逾時仍在執行時回傳 `StopFailed`：此時不可繼續改設定檔，
 /// 否則 RustDesk 結束時會把舊設定寫回去，造成「顯示已切換、實際沒生效」。
-pub fn stop_gui() -> Result<Vec<String>, StopFailed> {
-    let fail = |stopped: Vec<String>, err: String| StopFailed {
+pub fn stop_gui() -> Result<Vec<GuiProcess>, StopFailed> {
+    let fail = |stopped: Vec<GuiProcess>, err: String| StopFailed {
         message: trf("err.stop_gui_failed", &[("err", &err)]),
         stopped,
     };
@@ -432,39 +495,28 @@ pub fn stop_gui() -> Result<Vec<String>, StopFailed> {
     }
 }
 
-/// 送出關閉要求；回傳實際被要求關閉的命令列。失敗時 Err 內仍帶有已關閉的部分。
+/// 送出關閉要求；回傳實際被要求關閉的行程。失敗時 Err 內仍帶有已關閉的部分。
 #[cfg(windows)]
-fn request_gui_stop() -> Result<Vec<String>, (Vec<String>, String)> {
-    // 只關閉「本人 session 內、命令列可讀、且不是 --service/--server」的行程。
-    // 背景服務跑在 session 0 且命令列對非管理員不可讀，必須明確排除，
-    // 否則以管理員身分執行時會誤殺 RustDesk 服務。
-    // 查詢與關閉之間行程可能已自行結束（NoProcessFoundForGivenId）：那正是我們要的結果，不算失敗；
-    // 其他錯誤（例如存取被拒）照樣中止。是否真的結束由 stop_gui 的輪詢確認。
-    let script = format!(
-        "{PS_GUI_FILTER} | ForEach-Object {{ \
-         try {{ Stop-Process -Id $_.ProcessId -Force -ErrorAction Stop }} \
-         catch {{ if ($_.FullyQualifiedErrorId -notlike 'NoProcessFoundForGivenId*') {{ throw }} }}; \
-         $_.CommandLine }}"
-    );
-    let out = system_command(SystemTool::PowerShell)
-        .map_err(|e| (vec![], e))?
-        .args(["-NoProfile", "-Command", &script])
-        .output()
-        .map_err(|e| (vec![], e.to_string()))?;
-    let stopped: Vec<String> = String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .map(|l| l.trim().to_string())
-        .filter(|l| !l.is_empty())
-        .collect();
-    if !out.status.success() {
-        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        return Err((stopped, err));
+fn request_gui_stop() -> Result<Vec<GuiProcess>, (Vec<GuiProcess>, String)> {
+    stop_windows_gui(GUI_IMAGE_NAME)
+}
+
+/// 查詢與關閉之間行程可能已自行結束：那正是我們要的結果，不算失敗；
+/// 其他錯誤（例如存取被拒）照樣中止。是否真的結束由 stop_gui 的輪詢確認。
+#[cfg(windows)]
+fn stop_windows_gui(image_name: &str) -> Result<Vec<GuiProcess>, (Vec<GuiProcess>, String)> {
+    let mut stopped = vec![];
+    for (process, gui) in windows_gui(image_name).map_err(|e| (vec![], e.to_string()))? {
+        if let Err(e) = process.terminate() {
+            return Err((stopped, e.to_string()));
+        }
+        stopped.push(gui);
     }
     Ok(stopped)
 }
 
 #[cfg(target_os = "macos")]
-fn request_gui_stop() -> Result<Vec<String>, (Vec<String>, String)> {
+fn request_gui_stop() -> Result<Vec<GuiProcess>, (Vec<GuiProcess>, String)> {
     let running = running_gui().map_err(|e| (vec![], e))?;
     if running.is_empty() {
         return Ok(vec![]);
@@ -480,57 +532,86 @@ fn request_gui_stop() -> Result<Vec<String>, (Vec<String>, String)> {
 }
 
 #[cfg(all(not(windows), not(target_os = "macos")))]
-fn request_gui_stop() -> Result<Vec<String>, (Vec<String>, String)> {
+fn request_gui_stop() -> Result<Vec<GuiProcess>, (Vec<GuiProcess>, String)> {
     // 啟動位置必須在關閉前查好：行程結束後 /proc 的資料與 AppImage 的掛載目錄都會消失
     let running = gui_processes().map_err(|e| (vec![], e))?;
     let mut stopped = vec![];
-    for (pid, cmd) in running {
+    for gui in running {
+        let pid = &gui.pid;
         let status = command("kill")
-            .arg(&pid)
+            .arg(pid)
             .status()
             .map_err(|e| (stopped.clone(), e.to_string()))?;
         // kill 失敗時，若該行程其實已經不在了（查詢與關閉之間自行結束），視為成功
         let still_alive = || {
             command("kill")
-                .args(["-0", &pid])
+                .args(["-0", pid])
                 .status()
                 .is_ok_and(|s| s.success())
         };
         if !status.success() && still_alive() {
             return Err((stopped, format!("kill {pid}: {status}")));
         }
-        stopped.push(cmd);
+        stopped.push(gui);
     }
     Ok(stopped)
 }
 
+/// 要重新啟動的執行檔：優先用原本執行的那一個（免安裝版不在登錄或 Program Files），
+/// 已經不存在才退回安裝路徑。
+#[cfg(windows)]
+fn gui_exe_to_restart(stopped: &[GuiProcess]) -> Result<PathBuf, String> {
+    let original = stopped
+        .iter()
+        .filter_map(|g| g.exe.as_deref())
+        .find(|p| p.is_file());
+    match original {
+        Some(p) => Ok(p.to_path_buf()),
+        None => rustdesk_exe(),
+    }
+}
+
+/// 啟動程式的方式（執行檔、參數）；由呼叫端注入，讓重新啟動的規則可以不真的啟動程式就測試。
+#[cfg(windows)]
+type Launcher<'a> = &'a dyn Fn(&std::path::Path, &[&str]) -> Result<(), winlaunch::LaunchError>;
+
+/// 執行檔可能位於一般使用者可寫入的位置（免安裝版），因此以桌面使用者的權限啟動，
+/// 失敗就回報，不改以本程式的權杖啟動。桌面沒有權限分離（例如停用 UAC）時，
+/// 桌面使用者的權限本來就是管理員，見 `winlaunch`。
+#[cfg(windows)]
+fn restart_windows_gui(stopped: &[GuiProcess], launch: Launcher) -> Result<(), String> {
+    use winlaunch::LaunchError;
+    let exe = gui_exe_to_restart(stopped)?;
+    let args: &[&str] = if stopped.iter().any(|g| g.tray) {
+        &["--tray"]
+    } else {
+        &[]
+    };
+    launch(&exe, args).map_err(|e| match e {
+        LaunchError::NoDesktop => tr("err.unelevated_no_desktop"),
+        LaunchError::DesktopElevated => tr("err.unelevated_desktop_is_admin"),
+        LaunchError::Os(e) => trf("err.unelevated_failed", &[("err", &e.to_string())]),
+    })
+}
+
 /// 重新啟動先前被 stop_gui 關閉的 GUI（沿用 --tray 等啟動方式）。啟動失敗要回報，不可吞掉。
-pub fn start_gui(stopped: &[String]) -> Result<(), String> {
+pub fn start_gui(stopped: &[GuiProcess]) -> Result<(), String> {
     if stopped.is_empty() {
         return Ok(());
     }
-    let tray = stopped.iter().any(|c| c.contains("--tray"));
-    if cfg!(windows) {
-        #[cfg(windows)]
-        {
-            // 優先用原本執行的路徑（免安裝版不在登錄或 Program Files），找不到才退回安裝路徑
-            let original = stopped
-                .iter()
-                .find_map(|c| exe_from_command_line(c))
-                .map(PathBuf::from)
-                .filter(|p| p.is_file());
-            let exe = match original {
-                Some(p) => p,
-                None => rustdesk_exe()?,
-            };
-            let mut c = command(&exe.to_string_lossy());
-            if tray {
-                c.arg("--tray");
-            }
-            c.spawn().map_err(|e| e.to_string())?;
-        }
-        Ok(())
-    } else if cfg!(target_os = "macos") {
+    #[cfg(windows)]
+    {
+        restart_windows_gui(stopped, &winlaunch::launch_as_desktop_user)
+    }
+    #[cfg(not(windows))]
+    {
+        start_unix_gui(stopped)
+    }
+}
+
+#[cfg(not(windows))]
+fn start_unix_gui(stopped: &[GuiProcess]) -> Result<(), String> {
+    if cfg!(target_os = "macos") {
         let status = command("open")
             .args(["-a", "RustDesk"])
             .status()
@@ -541,8 +622,10 @@ pub fn start_gui(stopped: &[String]) -> Result<(), String> {
             .ok_or_else(|| format!("open {status}"))
     } else {
         linuxgui::start(
-            stopped.iter().filter_map(|c| exe_from_command_line(c)),
-            tray,
+            stopped
+                .iter()
+                .filter_map(|g| g.exe.as_deref()?.to_str().map(str::to_string)),
+            stopped.iter().any(|g| g.tray),
             runs_as_root().then_some(&rustdesk_exe as &dyn Fn() -> _),
         )
     }
@@ -932,8 +1015,6 @@ const FOLDERID_SYSTEM: Guid = Guid(
 enum SystemTool {
     Reg,
     Schtasks,
-    PowerShell,
-    Net,
 }
 
 /// 系統工具相對於 System32 的路徑。純函式。
@@ -942,8 +1023,6 @@ fn system_tool_relative(tool: SystemTool) -> &'static str {
     match tool {
         SystemTool::Reg => "reg.exe",
         SystemTool::Schtasks => "schtasks.exe",
-        SystemTool::PowerShell => r"WindowsPowerShell\v1.0\powershell.exe",
-        SystemTool::Net => "net.exe",
     }
 }
 
@@ -1102,6 +1181,44 @@ pub fn set_autostart(on: bool) -> Result<(), String> {
     }
 }
 
+/// 更新安裝檔的暫存資料夾。放在 Program Files 底下，一般使用者無法事先建立或寫入；
+/// 不放在本程式的安裝資料夾內，避免解除安裝時因資料夾不是空的而留下。
+#[cfg(windows)]
+fn update_staging_dir() -> Result<PathBuf, String> {
+    Ok(known_folder(&FOLDERID_PROGRAM_FILES)?.join("rdswitch-update"))
+}
+
+/// 安裝與清除不可同時進行（清除會刪掉剛寫好、還沒啟動的安裝檔）。
+#[cfg(windows)]
+static UPDATE_STAGING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// 啟動已驗證簽章的更新安裝檔。成功後呼叫端必須立刻結束本程式，安裝程式才能替換檔案。
+#[cfg(windows)]
+pub fn launch_update_installer(installer: &[u8], start_minimized: bool) -> Result<(), String> {
+    use winupdate::{installer_command, Stage, StageError};
+    let _guard = UPDATE_STAGING.lock().unwrap_or_else(|e| e.into_inner());
+    let unsafe_staging =
+        |path: &str, e: &str| trf("err.update_unsafe_staging", &[("path", path), ("err", e)]);
+    let dir = update_staging_dir().map_err(|e| unsafe_staging("Program Files", &e))?;
+    Stage::new(&dir)
+        .run(installer, &mut |path| {
+            installer_command(path, start_minimized).spawn().map(|_| ())
+        })
+        .map_err(|e| match e {
+            StageError::Prepare(e) => unsafe_staging(&dir.display().to_string(), &e.to_string()),
+            StageError::Launch(e) => trf("err.update_launch", &[("err", &e.to_string())]),
+        })
+}
+
+/// 移除上次更新留下的安裝檔。安裝程式重新啟動本程式時可能還沒結束，刪不掉就留待下次。
+#[cfg(windows)]
+pub fn clean_update_staging() -> Result<(), String> {
+    let _guard = UPDATE_STAGING.lock().unwrap_or_else(|e| e.into_inner());
+    winupdate::Stage::new(&update_staging_dir()?)
+        .clean()
+        .map_err(|e| e.to_string())
+}
+
 /// 只讀取系統資訊、不建立排程工作，一般權限即可執行。
 #[cfg(all(test, windows))]
 mod autostart_tests {
@@ -1141,11 +1258,11 @@ mod autostart_tests {
             dir.join("reg.exe")
         );
         assert_eq!(
-            system_tool_in(dir, SystemTool::PowerShell).unwrap(),
-            dir.join(r"WindowsPowerShell\v1.0\powershell.exe")
+            system_tool_in(dir, SystemTool::Schtasks).unwrap(),
+            dir.join("schtasks.exe")
         );
-        assert!(system_tool_in(std::path::Path::new("System32"), SystemTool::Net).is_err());
-        assert!(system_tool_in(std::path::Path::new(""), SystemTool::Net).is_err());
+        assert!(system_tool_in(std::path::Path::new("System32"), SystemTool::Reg).is_err());
+        assert!(system_tool_in(std::path::Path::new(""), SystemTool::Reg).is_err());
     }
 
     /// 實際解析出的工具存在，且位於 Known Folder 的 System32 之下。
@@ -1153,12 +1270,7 @@ mod autostart_tests {
     fn system_tools_resolve_to_existing_files_under_system32() {
         let sys = known_folder(&FOLDERID_SYSTEM).unwrap();
         assert!(sys.starts_with(known_folder(&FOLDERID_WINDOWS).unwrap()));
-        for t in [
-            SystemTool::Reg,
-            SystemTool::Schtasks,
-            SystemTool::PowerShell,
-            SystemTool::Net,
-        ] {
+        for t in [SystemTool::Reg, SystemTool::Schtasks] {
             let p = system_tool(t).unwrap();
             assert!(p.is_absolute() && p.is_file(), "{t:?}: {}", p.display());
             assert!(p.starts_with(&sys), "{t:?}: {}", p.display());
@@ -1206,8 +1318,10 @@ mod autostart_tests {
             $t.Settings.DisallowStartIfOnBatteries; $t.Settings.StopIfGoingOnBatteries; \
             $t.Settings.ExecutionTimeLimit; $t.Principal.RunLevel; $t.Principal.LogonType; \
             $t.Triggers.Count; $t.Triggers.Item(1).Type; $t.Actions.Count; $a.Path; $a.Arguments";
-        let out = system_command(SystemTool::PowerShell)
+        let powershell = known_folder(&FOLDERID_SYSTEM)
             .unwrap()
+            .join("WindowsPowerShell/v1.0/powershell.exe");
+        let out = command(&powershell.to_string_lossy())
             .args(["-NoProfile", "-Command", script])
             .env("RDSWITCH_TEST_XML", &file.0)
             .output()
@@ -1255,6 +1369,23 @@ mod autostart_tests {
 #[cfg(test)]
 mod elevate_tests {
     use super::*;
+
+    /// 兩個問題的安全方向相反：查不到時，不可執行管理員操作，但要做嚴格檢查。
+    #[test]
+    fn unknown_elevation_is_strict_in_both_directions() {
+        let unknown = Elevation::from_query(Err(std::io::Error::other("模擬查詢失敗")));
+        assert_eq!(unknown, Elevation::Unknown);
+        assert!(!unknown.allows_admin_operations());
+        assert!(unknown.requires_strict_checks());
+
+        let elevated = Elevation::from_query(Ok(true));
+        assert!(elevated.allows_admin_operations());
+        assert!(elevated.requires_strict_checks());
+
+        let standard = Elevation::from_query(Ok(false));
+        assert!(!standard.allows_admin_operations());
+        assert!(!standard.requires_strict_checks());
+    }
 
     /// 提權腳本固定的 HOME 必須通過 elevate 的驗證，且就是服務設定所在的家目錄。
     #[test]
@@ -1396,11 +1527,15 @@ mod linux_gui_tests {
         let fake = FakeAppImage::launch("root");
         let stopped = stop_gui().unwrap();
         assert_eq!(stopped.len(), 1);
-        assert!(!stopped[0].contains("AppImage"), "{stopped:?}");
+        assert_eq!(stopped[0].exe, None);
         assert_eq!(start_gui(&stopped), Err(tr("err.no_exe")));
         // 就算清單中混入偽造的路徑也一樣
         let image = fake.root.join("My Apps").join("rustdesk.AppImage");
-        assert!(start_gui(&[format!("\"{}\"", image.display())]).is_err());
+        let forged = GuiProcess {
+            exe: Some(image),
+            ..stopped[0].clone()
+        };
+        assert!(start_gui(&[forged]).is_err());
         std::thread::sleep(Duration::from_millis(300));
         assert!(!fake.marker.exists());
     }
@@ -1579,14 +1714,131 @@ mod gui_tests {
         assert_eq!(exe_from_command_line("\"\" x"), None);
     }
 
+    fn gui(pid: &str, cmd: &str) -> GuiProcess {
+        GuiProcess::from_command_line(pid.to_string(), None, cmd).unwrap()
+    }
+
     #[test]
     fn exited_only_keeps_just_confirmed_exits() {
-        let stopped = vec!["a".to_string(), "b --tray".to_string()];
+        // 命令列相同也要能分辨是不是同一個行程
+        let stopped = vec![gui("1", "rustdesk --tray"), gui("2", "rustdesk --tray")];
         assert_eq!(
-            exited_only(stopped.clone(), &["b --tray".to_string()]),
-            ["a"]
+            exited_only(stopped.clone(), &[gui("2", "rustdesk --tray")]),
+            [gui("1", "rustdesk --tray")]
         );
         assert_eq!(exited_only(stopped.clone(), &[]), stopped);
+    }
+
+    #[test]
+    fn gui_process_keeps_the_tray_flag_and_skips_background() {
+        assert!(gui("1", "rustdesk --tray").tray);
+        assert!(!gui("1", "rustdesk").tray);
+        for cmd in ["rustdesk --service", "rustdesk --server"] {
+            assert_eq!(
+                GuiProcess::from_command_line("1".to_string(), None, cmd),
+                None
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn service_image_path_is_parsed_with_and_without_quotes() {
+        for (value, want) in [
+            (
+                r#""D:\遠端 工具\RustDesk\RustDesk.exe" --service"#,
+                Some(r"D:\遠端 工具\RustDesk\RustDesk.exe"),
+            ),
+            (
+                r"D:\遠端 工具\RustDesk.exe --service",
+                Some(r"D:\遠端 工具\RustDesk.exe"),
+            ),
+            (r"C:\RustDesk.exe", Some(r"C:\RustDesk.exe")),
+            ("", None),
+            (r#""" --service"#, None),
+        ] {
+            assert_eq!(exe_from_service_image_path(value), want, "{value}");
+        }
+    }
+
+    /// 重新啟動用的是作業系統回報的路徑，並沿用 --tray。
+    #[cfg(windows)]
+    #[test]
+    fn restart_uses_the_reported_path_and_keeps_tray() {
+        let exe = std::env::current_exe().unwrap(); // 任何存在的檔案都可以，這裡不會真的啟動
+        for (cmd, want) in [
+            (r"C:\forged.exe --tray", &["--tray"][..]),
+            (r"C:\forged.exe", &[]),
+        ] {
+            let g = GuiProcess::from_command_line("1".to_string(), Some(exe.clone()), cmd).unwrap();
+            let launched = std::cell::RefCell::new(vec![]);
+            restart_windows_gui(&[g], &|exe, args| {
+                assert_eq!(args, want);
+                launched.borrow_mut().push(exe.to_path_buf());
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(launched.into_inner(), std::slice::from_ref(&exe));
+        }
+    }
+
+    /// 降權失敗必須回報，而且只嘗試那一次（沒有改用其他方式啟動的退路）。
+    #[cfg(windows)]
+    #[test]
+    fn restart_failure_is_reported_without_a_fallback() {
+        use winlaunch::LaunchError;
+        let g = GuiProcess {
+            pid: "1".to_string(),
+            exe: Some(std::env::current_exe().unwrap()),
+            tray: true,
+        };
+        let failures: [fn() -> LaunchError; 3] = [
+            || LaunchError::NoDesktop,
+            || LaunchError::DesktopElevated,
+            || LaunchError::Os(std::io::Error::other("模擬降權失敗")),
+        ];
+        for failure in failures {
+            let calls = std::cell::Cell::new(0);
+            let message = restart_windows_gui(std::slice::from_ref(&g), &|_, _| {
+                calls.set(calls.get() + 1);
+                Err(failure())
+            })
+            .unwrap_err();
+            assert_eq!(calls.get(), 1);
+            assert!(message.contains("RustDesk"), "{message}"); // 四種語言都含產品名稱
+            if let LaunchError::Os(e) = failure() {
+                assert!(message.contains(&e.to_string()), "{message}");
+            }
+        }
+    }
+
+    /// 完整流程（以無害的替身代替 RustDesk）：中文路徑的 GUI 關閉後，要找得回同一個執行檔；
+    /// 背景行程不可被關閉。
+    #[cfg(windows)]
+    #[test]
+    fn stopping_a_gui_in_a_non_ascii_path_keeps_its_real_path_and_spares_background() {
+        let mut s = winproc::test_support::StandIn::new("stop");
+        let tray = s.spawn("--tray");
+        let background = s.spawn("--server");
+        let stopped = stop_windows_gui(&s.image_name).unwrap();
+        assert_eq!(stopped.len(), 1);
+        assert_eq!(stopped[0].pid, tray.to_string());
+        assert!(stopped[0].tray);
+        let exe = gui_exe_to_restart(&stopped).unwrap();
+        assert_eq!(
+            std::fs::canonicalize(exe).unwrap(),
+            std::fs::canonicalize(s.exe()).unwrap()
+        );
+        // 剛被結束的行程可能還沒完全退出，這時查詢也不可以失敗（stop_gui 會馬上開始輪詢）
+        windows_gui(&s.image_name).unwrap();
+        for p in winproc::in_current_session(&s.image_name).unwrap() {
+            assert!(p.pid() == background || p.exited_within(STOP_TIMEOUT).unwrap());
+        }
+        let left = winproc::in_current_session(&s.image_name).unwrap();
+        assert_eq!(
+            left.iter().map(|p| p.pid()).collect::<Vec<_>>(),
+            [background]
+        );
     }
 
     #[test]
