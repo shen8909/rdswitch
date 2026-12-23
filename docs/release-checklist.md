@@ -54,8 +54,12 @@
 
 預期：
 
-- 步驟 1：顯示程式與有問題的位置、原因與改裝方法，語言與設定相同；按確定後程式結束，主視窗與系統匣圖示都沒有出現。`C:\Windows\Logs\rdswitch` 的 `app_*.log` 有一筆 `startup` 錯誤。
+- 步驟 1：顯示程式與有問題的位置、原因、改裝方法與下載網址，語言與設定相同；按確定後程式結束，主視窗與系統匣圖示都沒有出現。`C:\Windows\Logs\rdswitch` 的 `app_*.log` 有一筆 `startup` 錯誤。
 - 步驟 2：安裝程式先帶出 `C:\rdswitch-test`；改裝後正常啟動，profile 與設定仍在，開始功能表的捷徑指向新位置。
+
+另測檔案使用中：裝在 `C:\Program Files\rdswitch`，在系統管理員的 PowerShell 執行 `$f = [IO.File]::Open("$env:ProgramFiles\rdswitch\x.dll", 'Create', 'Write', 'ReadWrite')` 後啟動程式。預期約 1.5 秒後說明 `x.dll` 正由其他程式使用，不提重新安裝。執行 `$f.Close()` 後可以正常啟動；測完刪除 `x.dll`。
+
+另測 Program Files 是連結（只在可還原的虛擬機做）：預期說明路徑經過連結、請改裝到實際位置，且不要刪除檔案；改裝後正常啟動。
 
 ## 2. RustDesk 關閉與重啟（Windows，免安裝／無服務）
 

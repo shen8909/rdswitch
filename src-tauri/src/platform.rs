@@ -265,10 +265,11 @@ pub fn elevation() -> Elevation {
 }
 
 /// Windows：本程式的安裝位置可能被非系統管理員更改時，說明原因並結束程式（見 `wininstall`）。
-/// 其他平台平常不以 root 執行，不檢查。
-pub fn refuse_unsafe_install() {
+/// 其他平台平常不以 root 執行，不檢查。`download_page`：說明中附上的下載網址，沒有時是空字串。
+#[cfg_attr(not(windows), allow(unused_variables))]
+pub fn refuse_unsafe_install(download_page: &str) {
     #[cfg(windows)]
-    wininstall::enforce();
+    wininstall::enforce(download_page);
 }
 
 /// RustDesk 在 Windows 的實際安裝路徑：優先讀服務登錄的 ImagePath（使用者可能裝在 D: 等非預設位置）。

@@ -366,10 +366,37 @@ const TABLE: &[(&str, [&str; 4])] = &[
     (
         "err.unsafe_install",
         [
-            "無法確認 rdswitch 的安裝位置只有系統管理員能更改，因此沒有啟動。\n\n程式：{exe}\n有問題的位置：{path}\n原因：{reason}\n\nrdswitch 以系統管理員權限執行，其他程式若能更改這裡的檔案，就能藉此取得系統管理員權限。\n\n處理方式：重新執行 rdswitch 的安裝程式，在選擇資料夾時改成\n{folder}\n安裝程式會先帶出原本的位置，請記得更改。安裝完成後，請刪除原本位置的 rdswitch.exe 與 uninstall.exe。伺服器清單與設定會保留。\n\n如果已經安裝在這個資料夾，請修正上述位置的權限後再試。",
-            "rdswitch did not start because it could not confirm that only administrators can change the location it is installed in.\n\nProgram: {exe}\nUnsafe location: {path}\nReason: {reason}\n\nrdswitch runs with administrator privileges, so any program that can change the files here could gain them too.\n\nWhat to do: run the rdswitch installer again and change the destination folder to\n{folder}\nThe installer fills in the previous location, so make sure to change it. After installing, delete rdswitch.exe and uninstall.exe from the previous location. Your servers and settings are kept.\n\nIf rdswitch is already installed in this folder, correct the permissions of the location above and try again.",
-            "无法确认 rdswitch 的安装位置只有系统管理员能更改，因此没有启动。\n\n程序：{exe}\n有问题的位置：{path}\n原因：{reason}\n\nrdswitch 以管理员权限运行，其他程序如果能更改这里的文件，就能借此获得管理员权限。\n\n处理方法：重新运行 rdswitch 的安装程序，在选择文件夹时改为\n{folder}\n安装程序会先填入原来的位置，请记得更改。安装完成后，请删除原来位置的 rdswitch.exe 和 uninstall.exe。服务器列表和设置会保留。\n\n如果已经安装在这个文件夹，请修正上述位置的权限后再试。",
-            "rdswitch のインストール先を変更できるのが管理者だけであることを確認できないため、起動しませんでした。\n\nプログラム：{exe}\n問題のある場所：{path}\n理由：{reason}\n\nrdswitch は管理者権限で実行されるため、ここにあるファイルを変更できるプログラムは管理者権限を取得できてしまいます。\n\n対処方法：rdswitch のインストーラーをもう一度実行し、インストール先フォルダーを次の場所に変更してください\n{folder}\nインストーラーには以前の場所が入力されているので、必ず変更してください。インストール後、以前の場所にある rdswitch.exe と uninstall.exe を削除してください。サーバーの一覧と設定は保持されます。\n\nすでにこのフォルダーにインストールしている場合は、上記の場所のアクセス許可を修正してから再度お試しください。",
+            "無法確認 rdswitch 的安裝位置只有系統管理員能更改，因此沒有啟動。\n\n程式：{exe}\n有問題的位置：{path}\n原因：{reason}\n\nrdswitch 以系統管理員權限執行，其他程式若能更改這裡的檔案，就能藉此取得系統管理員權限。\n\n處理方式：重新執行 rdswitch 的安裝程式，在選擇資料夾時改成\n{folder}\n安裝程式會先帶出原本的位置，請記得更改。安裝完成後，請刪除原本位置的 rdswitch.exe 與 uninstall.exe。伺服器清單與設定會保留。\n\n如果已經安裝在這個資料夾，不需要重新安裝或刪除檔案，請依上述原因修正那個位置後再試。",
+            "rdswitch did not start because it could not confirm that only administrators can change the location it is installed in.\n\nProgram: {exe}\nUnsafe location: {path}\nReason: {reason}\n\nrdswitch runs with administrator privileges, so any program that can change the files here could gain them too.\n\nWhat to do: run the rdswitch installer again and change the destination folder to\n{folder}\nThe installer fills in the previous location, so make sure to change it. After installing, delete rdswitch.exe and uninstall.exe from the previous location. Your servers and settings are kept.\n\nIf rdswitch is already installed in this folder, do not reinstall it or delete any files. Correct the location above according to the reason and try again.",
+            "无法确认 rdswitch 的安装位置只有系统管理员能更改，因此没有启动。\n\n程序：{exe}\n有问题的位置：{path}\n原因：{reason}\n\nrdswitch 以管理员权限运行，其他程序如果能更改这里的文件，就能借此获得管理员权限。\n\n处理方法：重新运行 rdswitch 的安装程序，在选择文件夹时改为\n{folder}\n安装程序会先填入原来的位置，请记得更改。安装完成后，请删除原来位置的 rdswitch.exe 和 uninstall.exe。服务器列表和设置会保留。\n\n如果已经安装在这个文件夹，不需要重新安装或删除文件，请根据上述原因修正那个位置后再试。",
+            "rdswitch のインストール先を変更できるのが管理者だけであることを確認できないため、起動しませんでした。\n\nプログラム：{exe}\n問題のある場所：{path}\n理由：{reason}\n\nrdswitch は管理者権限で実行されるため、ここにあるファイルを変更できるプログラムは管理者権限を取得できてしまいます。\n\n対処方法：rdswitch のインストーラーをもう一度実行し、インストール先フォルダーを次の場所に変更してください\n{folder}\nインストーラーには以前の場所が入力されているので、必ず変更してください。インストール後、以前の場所にある rdswitch.exe と uninstall.exe を削除してください。サーバーの一覧と設定は保持されます。\n\nすでにこのフォルダーにインストールしている場合は、再インストールもファイルの削除も不要です。上記の理由に従ってその場所を修正してから再度お試しください。",
+        ],
+    ),
+    (
+        "err.install_linked",
+        [
+            "rdswitch 的安裝路徑經過連結，無法確認只有系統管理員能更改它，因此沒有啟動。\n\n程式：{exe}\n有問題的位置：{path}\n原因：{reason}\n\n連結（例如把 Program Files 移到其他磁碟時留下的連結）可以改指到別的地方，所以 rdswitch 只能從實際位置執行。\n\n處理方式：重新執行 rdswitch 的安裝程式，在選擇資料夾時改成實際位置\n{folder}\n安裝程式會先帶出原本的位置，請記得更改。這兩個位置是同一個資料夾，安裝後請不要刪除裡面的檔案。伺服器清單與設定會保留。",
+            "rdswitch did not start because its install path goes through a link, so it could not confirm that only administrators can change it.\n\nProgram: {exe}\nUnsafe location: {path}\nReason: {reason}\n\nA link (for example the one left behind when Program Files is moved to another drive) can be pointed somewhere else, so rdswitch only runs from the actual location.\n\nWhat to do: run the rdswitch installer again and change the destination folder to the actual location\n{folder}\nThe installer fills in the previous location, so make sure to change it. Both locations are the same folder, so do not delete the files in it after installing. Your servers and settings are kept.",
+            "rdswitch 的安装路径经过链接，无法确认只有系统管理员能更改它，因此没有启动。\n\n程序：{exe}\n有问题的位置：{path}\n原因：{reason}\n\n链接（例如把 Program Files 移到其他磁盘时留下的链接）可以改为指向别的地方，所以 rdswitch 只能从实际位置运行。\n\n处理方法：重新运行 rdswitch 的安装程序，在选择文件夹时改为实际位置\n{folder}\n安装程序会先填入原来的位置，请记得更改。这两个位置是同一个文件夹，安装后请不要删除里面的文件。服务器列表和设置会保留。",
+            "rdswitch のインストール先のパスがリンクを経由しており、変更できるのが管理者だけであることを確認できないため、起動しませんでした。\n\nプログラム：{exe}\n問題のある場所：{path}\n理由：{reason}\n\nリンク（Program Files を別のドライブに移動したときに残したリンクなど）は別の場所を指すように変更できるため、rdswitch は実際の場所からのみ実行できます。\n\n対処方法：rdswitch のインストーラーをもう一度実行し、インストール先フォルダーを実際の場所に変更してください\n{folder}\nインストーラーには以前の場所が入力されているので、必ず変更してください。どちらの場所も同じフォルダーなので、インストール後に中のファイルを削除しないでください。サーバーの一覧と設定は保持されます。",
+        ],
+    ),
+    (
+        "err.install_in_use",
+        [
+            "rdswitch 的檔案正由其他程式使用，無法完成啟動前的安全檢查，因此沒有啟動。\n\n程式：{exe}\n使用中的檔案：{path}\n\n可能是防毒軟體或備份程式正在處理這個檔案。請稍候再啟動 rdswitch。如果一直發生，請關閉正在使用這個檔案的程式，或重新啟動電腦。",
+            "rdswitch did not start because one of its files is in use by another program, so the safety check before starting could not be completed.\n\nProgram: {exe}\nFile in use: {path}\n\nAntivirus or backup software may be working on this file. Wait a moment and start rdswitch again. If this keeps happening, close the program that is using the file, or restart the computer.",
+            "rdswitch 的文件正被其他程序使用，无法完成启动前的安全检查，因此没有启动。\n\n程序：{exe}\n使用中的文件：{path}\n\n可能是杀毒软件或备份程序正在处理这个文件。请稍候再启动 rdswitch。如果一直发生，请关闭正在使用这个文件的程序，或重新启动电脑。",
+            "rdswitch のファイルが別のプログラムで使用されており、起動前の安全確認を完了できないため、起動しませんでした。\n\nプログラム：{exe}\n使用中のファイル：{path}\n\nウイルス対策ソフトやバックアップソフトがこのファイルを処理している可能性があります。しばらくしてから rdswitch をもう一度起動してください。繰り返し発生する場合は、このファイルを使用しているプログラムを終了するか、コンピューターを再起動してください。",
+        ],
+    ),
+    (
+        "err.install_download",
+        [
+            "安裝程式的下載網址（按 Ctrl+C 可複製這則訊息）：\n{url}",
+            "Download the installer here (press Ctrl+C to copy this message):\n{url}",
+            "安装程序的下载网址（按 Ctrl+C 可复制这条消息）：\n{url}",
+            "インストーラーのダウンロード先（Ctrl+C でこのメッセージをコピーできます）：\n{url}",
         ],
     ),
     (
@@ -602,6 +629,9 @@ mod tests {
             "trust.unknown_entry",
             "trust.unreadable",
             "err.unsafe_install",
+            "err.install_linked",
+            "err.install_in_use",
+            "err.install_download",
         ] {
             assert!(TABLE.iter().any(|(k, _)| *k == key), "缺少鍵：{key}");
         }
