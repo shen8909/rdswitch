@@ -62,6 +62,8 @@ fn observe(app: &AppHandle) -> Observed {
 struct Toast {
     ok: bool,
     msg: String,
+    /// 這則訊息是哪一個操作的結果（前端呼叫時給的編號）；不是由前端發起的操作為 `None`。
+    op: Option<u32>,
 }
 
 fn show_window(app: &AppHandle) {
@@ -73,11 +75,17 @@ fn show_window(app: &AppHandle) {
 }
 
 fn toast(app: &AppHandle, ok: bool, msg: impl Into<String>) {
+    toast_for(app, None, ok, msg);
+}
+
+/// 通知前端編號為 `op` 的操作結果。
+fn toast_for(app: &AppHandle, op: Option<u32>, ok: bool, msg: impl Into<String>) {
     let _ = app.emit(
         "toast",
         Toast {
             ok,
             msg: msg.into(),
+            op,
         },
     );
     if !ok {
@@ -292,12 +300,12 @@ fn do_switch(name: &str) -> Result<(), String> {
     })
 }
 
-/// 在背景執行緒切換，完成後以 toast 事件通知。
-fn switch_async(app: AppHandle, name: String) {
+/// 在背景執行緒切換，完成後以 toast 事件通知；`op` 原樣帶回，讓前端認得是哪一次切換。
+fn switch_async(app: AppHandle, name: String, op: Option<u32>) {
     std::thread::spawn(move || {
         match do_switch(&name) {
-            Ok(()) => toast(&app, true, trf("toast.switched", &[("name", &name)])),
-            Err(e) => toast(&app, false, e),
+            Ok(()) => toast_for(&app, op, true, trf("toast.switched", &[("name", &name)])),
+            Err(e) => toast_for(&app, op, false, e),
         }
         refresh_tray(&app);
     });
@@ -337,7 +345,7 @@ fn handle_menu(app: &AppHandle, id: &str) {
         }
         other => {
             if let Some(name) = other.strip_prefix("use:") {
-                switch_async(app.clone(), name.to_string());
+                switch_async(app.clone(), name.to_string(), None);
             }
         }
     }
@@ -501,8 +509,8 @@ fn set_favorite(app: AppHandle, name: String, favorite: bool) -> Result<(), Stri
 }
 
 #[tauri::command]
-fn use_profile(app: AppHandle, name: String) {
-    switch_async(app, name);
+fn use_profile(app: AppHandle, name: String, op: u32) {
+    switch_async(app, name, Some(op));
 }
 
 #[tauri::command]
