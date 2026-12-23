@@ -819,6 +819,54 @@ mod imp {
         verify_opened_path(path, &f, &Win32Paths)?;
         Ok(f)
     }
+
+    pub fn long_path(path: &Path) -> io::Result<PathBuf> {
+        let long = Win32Paths.long_path(path)?;
+        Ok(PathBuf::from(OsString::from_wide(&long)))
+    }
+
+    pub fn open_in_place(path: &Path, sharing: Sharing) -> io::Result<Option<File>> {
+        let share = match sharing {
+            Sharing::ReadOnly => FILE_SHARE_READ,
+            Sharing::ReadWrite => FILE_SHARE_READ | FILE_SHARE_WRITE,
+        };
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(share)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)?;
+        if is_link_or_reparse(&file.metadata()?) {
+            return Ok(None);
+        }
+        // 根目錄不另外解析（與 `expected_path` 不同）：subst 的磁碟代號也算是被導向別處
+        let expected: Vec<u16> = path.as_os_str().encode_wide().collect();
+        let actual = Win32Paths.final_path(&file)?;
+        Ok(same_win_path(&expected, &actual, &eq_ignore_case).then_some(file))
+    }
+}
+
+/// 持有 handle 期間，其他程式還可以怎麼開啟同一個項目。一律不允許刪除與改名。
+#[cfg(windows)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Sharing {
+    /// 不允許寫入（用於檔案）。
+    ReadOnly,
+    /// 允許寫入（用於資料夾：不妨礙其他程式在裡面新增項目）。
+    ReadWrite,
+}
+
+/// 路徑的長檔名形式（展開 8.3 短檔名），不解析連結。路徑必須存在。
+#[cfg(windows)]
+pub fn long_path(path: &Path) -> io::Result<std::path::PathBuf> {
+    imp::long_path(path)
+}
+
+/// 開啟檔案或資料夾，並確認開到的就是 `path` 這個位置。經過 symlink、junction、掛載點或
+/// subst 磁碟代號而落在別處時回傳 `None`。`path` 必須是長檔名形式（見 `long_path`）。
+/// 持有期間這個項目與它的上層都無法改名或刪除。
+#[cfg(windows)]
+pub fn open_in_place(path: &Path, sharing: Sharing) -> io::Result<Option<File>> {
+    imp::open_in_place(path, sharing)
 }
 
 /// 確保私有資料夾存在且安全；見模組說明。回傳值必須持有到檔案寫完為止。
@@ -1521,6 +1569,11 @@ mod tests {
         eprintln!("subst {letter} -> final path {real}");
         assert!(!real.to_uppercase().contains(&letter), "{real}");
         drop(f);
+        // open_in_place 不接受被導向別處的位置：連 subst 的根目錄也要拒絕
+        for p in [Path::new(&format!(r"{letter}\")), &dir] {
+            let opened = open_in_place(p, Sharing::ReadWrite).unwrap();
+            assert!(opened.is_none(), "{}", p.display());
+        }
         drop(_guard);
         let _ = fs::remove_dir_all(&base);
     }

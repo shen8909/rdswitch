@@ -20,5 +20,13 @@ fn main() {
         println!("cargo:rerun-if-changed=windows-test.manifest");
     }
 
+    // 需要系統管理員權限的測試以 `cfg(ci)` 決定要不要執行：CI 以管理員執行，一定要真的跑；
+    // 本機通常沒有提權，標成 ignored，不會沒有驗證卻顯示通過。只影響測試，不影響主程式。
+    println!("cargo:rustc-check-cfg=cfg(ci)");
+    println!("cargo:rerun-if-env-changed=CI");
+    if std::env::var_os("CI").is_some() {
+        println!("cargo:rustc-cfg=ci");
+    }
+
     tauri_build::try_build(attrs).expect("failed to run tauri-build");
 }

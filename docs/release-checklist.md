@@ -1,0 +1,122 @@
+# 發版前實機驗證清單
+
+自動化測試不涵蓋真實的 RustDesk、安裝與重新啟動，以下項目要在實機上做。沒做的項目請記為「未驗證」，不可視為通過。
+
+## 準備
+
+- 五個檔案的版本號已更新，`node scripts/check-version.mjs` 通過。
+- 建立兩個測試用 profile，例如：
+  - A：ID 伺服器 `192.0.2.10`、中繼 `192.0.2.11`、API `https://example.com`、公鑰填測試用字串（不可用 `-` 開頭）。
+  - B：ID 伺服器 `192.0.2.20`，其餘欄位不同。
+- `192.0.2.x` 是文件用位址，狀態圓點顯示紅色屬正常；要驗證綠色請改用自己的測試伺服器。
+- 先記下測試機 RustDesk 原本的伺服器設定，測完改回。
+- 日誌位置：Windows `C:\Windows\Logs\rdswitch`；macOS／Linux 為資料資料夾下的 `logs/`，以 root 執行時見 README。
+
+## 1. Windows 更新（含 TEMP 掛鉤）
+
+預發行版的建立與發佈照 README 的「預發行版與實機更新測試」。
+
+### 1a. 由 0.2.0 升級（舊流程）
+
+1. 照 README 用 `v0.2.0` 打包指向 `v0.3.0-rc.1` 清單的舊版並安裝。
+2. 啟動後等橫幅出現，按「立即更新」。
+
+預期：橫幅顯示 `0.3.0-rc.1`；程式更新後重新啟動，版本號正確，profile 與設定仍在。此路徑由舊版啟動安裝程式，**不會**用到受保護資料夾與 TEMP 掛鉤。
+
+### 1b. 由新版更新（受保護資料夾與 TEMP 掛鉤）
+
+1. 在目前要發版的原始碼上，另存一份放在專案之外的設定檔，內容同 README 的 `rds-test-endpoint.json`，再加上較低的版本號 `"version": "0.2.9"`。
+2. 執行 `npx tauri build --bundles nsis --config <該設定檔>`，安裝產出的安裝檔。
+3. 另開 PowerShell 觀察：`while ($true) { Get-ChildItem -Recurse "$env:ProgramFiles\rdswitch-update" -ErrorAction SilentlyContinue | Select-Object FullName; Start-Sleep -Milliseconds 200 }`
+4. 啟動程式，按「立即更新」。
+
+預期：
+
+- 更新期間出現 `rdswitch-update\rdswitch-setup.exe` 與 `rdswitch-update\temp\`。
+- 以 `icacls "C:\Program Files\rdswitch-update"` 查看，一般使用者沒有寫入權限。
+- 程式自動重新啟動；用 Process Explorer 等工具查看新行程的環境變數，`TEMP`、`TMP` 與更新前相同（不是 `rdswitch-update\temp`），且沒有 `RDSWITCH_RESTORE_TEMP`、`RDSWITCH_RESTORE_TMP`。
+- 下次啟動後幾秒，`rdswitch-update` 資料夾消失。若安裝程式當時還在執行，會留到再下一次啟動。
+
+### 1c. 受保護資料夾無法使用時中止
+
+1. 以系統管理員建立 `C:\Program Files\rdswitch-update\x.txt`。
+2. 用 1b 的舊版按「立即更新」。
+3. 測完刪除該資料夾。
+
+預期：顯示「無法把安裝檔放到只有系統管理員可寫入的位置」，安裝程式沒有啟動，版本不變，`x.txt` 沒有被刪除。
+
+## 2. RustDesk 關閉與重啟（Windows，免安裝／無服務）
+
+1. 未安裝 RustDesk 服務，啟動 RustDesk。
+2. 在 rdswitch 切換到 profile A。
+3. 在工作管理員「詳細資料」開啟「已提升權限」欄位，查看新的 `rustdesk.exe`。
+4. 以系統匣方式啟動的 RustDesk（`--tray`）再切換一次。
+5. 把 RustDesk 放在含中文的資料夾，重做步驟 1 至 3。
+
+預期：
+
+- RustDesk 關閉後自動重新開啟，四個欄位是 profile 的值。
+- 「已提升權限」為「否」（停用 UAC 或內建 Administrator 的電腦為「是」）。
+- 原本帶 `--tray` 的，重開後仍帶 `--tray`。
+- 中文路徑一樣能重新開啟。
+- `%APPDATA%\rdswitch\backups` 新增備份，總數不超過 20。
+- 操作紀錄有 `profile.switch`。
+
+另測：結束 `explorer.exe` 後切換。預期顯示「找不到 Windows 桌面」之類的訊息，RustDesk 不會以管理員身分啟動。
+
+## 3. 管理員切換（Windows，已安裝服務）
+
+1. 安裝 RustDesk 服務。
+2. 啟動 rdswitch（應跳出 UAC），切換到 profile A，再切到 B，最後切到 Default。
+3. 用 `rustdesk --option custom-rendezvous-server` 等指令（系統管理員終端機）核對四個欄位。
+
+預期：
+
+- 不需重開 RustDesk 就生效，四個欄位與 profile 一致；Default 清空四個欄位。
+- 清單與系統匣只有一個 profile 標示「使用中」。
+- 操作紀錄有 `profile.switch` 的開始與結果，不含伺服器欄位值或金鑰。
+
+失敗還原（寫入中途失敗、設定被停用）由單元測試涵蓋；若手邊有停用設定的客製版 RustDesk，切換時預期顯示「設定已被停用」且不變更任何值。
+
+## 4. 開機排程（Windows）
+
+1. 安裝在 `Program Files` 的版本，在設定開啟「開機自動啟動」。
+2. 執行 `schtasks /Query /TN rdswitch /V /FO LIST`。
+3. 登出再登入。
+4. 關閉「開機自動啟動」，再查詢一次。
+
+預期：
+
+- 排程以目前帳號、最高權限、登入時執行，命令為 `Program Files` 內的執行檔加 `--minimized`。
+- 登入後程式在系統匣啟動、不開視窗。
+- 關閉後查不到排程。
+
+另測：直接執行 `target\release` 內的執行檔（不在 `Program Files`）並開啟此功能。預期拒絕建立並說明原因。請在沒有既有排程的狀態下測。
+
+## 5. Linux
+
+README 註明尚未在實體機器上測試。
+
+1. 分別安裝 `.deb`、`.rpm`、`.AppImage` 並啟動，確認系統匣與主視窗。
+2. 無服務的 RustDesk：啟動 RustDesk 後切換。預期 RustDesk 被結束後重新開啟，設定已更新，原本帶 `--tray` 的仍帶 `--tray`。
+3. 已安裝服務：以一般使用者切換。預期只跳出一次系統密碼視窗，四個欄位生效。
+4. 重做步驟 3，在密碼視窗按取消。預期顯示「已取消授權，未做任何變更」。
+5. 開啟「開機自動啟動」後登出再登入。預期程式自動啟動。
+6. 照 README 的預發行版方式（打包目標改為該平台格式，清單需含該平台）驗證「立即更新」。預期版本更新、程式重新啟動、profile 仍在。
+
+## 6. macOS
+
+README 註明尚未在實體 Mac 上測試。
+
+1. 由 `.dmg` 安裝並啟動。預期出現 Gatekeeper 警告（未公證），允許後可開啟。
+2. 無服務的 RustDesk：啟動 RustDesk 後切換。預期第一次出現 Apple 事件的授權視窗（含用途說明），同意後 RustDesk 結束並重新開啟，設定已更新。
+3. 重設授權（`tccutil reset AppleEvents dev.rdswitch.app`）後再切換並拒絕授權。預期顯示錯誤，設定檔沒有被改寫。
+4. 已安裝服務的 RustDesk：切換。預期顯示暫不支援的說明，不要求管理員密碼。
+5. 開啟「開機自動啟動」後登出再登入。預期程式自動啟動。
+6. 照第 5 節步驟 6 驗證「立即更新」。
+
+## 收尾
+
+- 移除測試資料夾、測試用排程與 `C:\Program Files\rdswitch-update`，RustDesk 設定改回原值。
+- 檢查日誌：沒有金鑰、密碼或伺服器欄位值。
+- `CHANGELOG.md` 與實際合併內容一致，發版時把「未發布」改為日期。
