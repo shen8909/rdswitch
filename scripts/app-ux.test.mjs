@@ -184,3 +184,17 @@ test("只有延遲數字改變時，不更新螢幕閱讀器播報", async () =>
   assert.ok(app.$("cur-info").innerHTML.includes("99 ms"));
   assert.equal(app.$("cur-live").textContent, spoken);
 });
+
+test("檢查進行中新增的伺服器，結束後會補查", async () => {
+  let release;
+  const app = await boot({
+    check_servers: ({ servers }) =>
+      release ? servers.map((s) => online(s)) : new Promise((resolve) => (release = () => resolve(servers.map((s) => online(s))))),
+  });
+  await app.setState({ profiles: [profile("a", "a.example:21116"), profile("c", "c.example:21116")] });
+  release();
+  await flush();
+  const checked = app.calls.filter(([c]) => c === "check_servers").map(([, a]) => [...a.servers]);
+  assert.deepEqual(checked.at(-1), ["c.example:21116"]);
+  assert.ok(!app.$("groups").innerHTML.includes("st-wait"));
+});

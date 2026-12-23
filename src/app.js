@@ -14,6 +14,7 @@ const ICON = {
 let state = { profiles: [], current: "", lang: "en", lang_setting: "auto", favorites_error: null };
 const reach = new Map(); // 伺服器位址 -> 最近一次的連線檢查結果
 let checking = false;
+let recheckPending = false; // 檢查進行中又有人要求檢查（例如剛新增伺服器），結束後補查
 let lastCheck = 0;
 let busy = false;
 let menuFor = null; // 目前開啟「更多」選單的 profile 名稱
@@ -83,7 +84,10 @@ function stHtml(server) {
 }
 
 async function checkAll(force) {
-  if (checking) return;
+  if (checking) {
+    recheckPending = true;
+    return;
+  }
   const servers = new Set(state.profiles.map((p) => p.server).filter(Boolean));
   if (state.current) servers.add(state.current); // 目前使用的可能不是已儲存的 profile
   const todo = [...servers].filter((s) => force || !reach.has(s));
@@ -99,6 +103,10 @@ async function checkAll(force) {
     lastCheck = Date.now();
     $("recheck").classList.remove("busy");
     render(); // 舊結果在新結果回來前保留，避免畫面閃爍
+    if (recheckPending) {
+      recheckPending = false;
+      checkAll(false); // 只查還沒有結果的
+    }
   }
 }
 
