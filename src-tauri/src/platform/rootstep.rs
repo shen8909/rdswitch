@@ -37,7 +37,8 @@ impl Fingerprint {
 pub enum RootStepError {
     /// 使用者沒有授權。
     Cancelled,
-    /// 使用者遲遲沒有授權，已取消；提權腳本沒有開始。
+    /// 使用者遲遲沒有授權，已取消；提權腳本沒有開始。macOS 不設時限，見 `macupdate::install_as_root`。
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
     TimedOut,
     /// root 收到的內容與已驗證簽章的內容不同。
     Tampered,
@@ -50,6 +51,7 @@ pub enum RootStepError {
 }
 
 /// 執行授權程式的結果；有結束狀態時一律交給 `check` 判斷，錯誤只剩「沒有開始」的情況。
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 pub fn finished(result: Result<Output, RunError>) -> Result<Output, RootStepError> {
     match result {
         Ok(out) => Ok(out),
