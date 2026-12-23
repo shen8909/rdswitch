@@ -56,6 +56,10 @@ pub enum Code {
     SudoersRejected,
     InstallFailed,
     UninstallFailed,
+    /// 無法建立獨立的行程來執行。什麼都還沒做。
+    IsolateFailed,
+    /// 執行的行程意外結束，不知道做到哪裡。
+    Interrupted,
 }
 
 impl Code {
@@ -88,6 +92,8 @@ impl Code {
             Self::SudoersRejected => "sudoers_rejected",
             Self::InstallFailed => "install_failed",
             Self::UninstallFailed => "uninstall_failed",
+            Self::IsolateFailed => "isolate_failed",
+            Self::Interrupted => "interrupted",
         }
     }
 }

@@ -1,10 +1,11 @@
-//! 給呼叫端的結果（stdout 的單行 JSON）與稽核紀錄（系統日誌的單行 JSON）。
+//! 給呼叫端的結果（stdout 的單行 JSON）與稽核紀錄（同樣是單行 JSON）。
 //!
-//! 結果只有穩定的代碼，不含技術細節：呼叫者沒有 root 權限，細節只進系統日誌。
+//! 結果只有穩定的代碼，不含技術細節：呼叫者沒有 root 權限，細節只進稽核紀錄。
 
 use super::admin::ListOutcome;
 use super::fault::Fault;
 use super::request::{Command, Uid};
+use super::server::ServerId;
 use super::switch::{ConfigState, Failure, ServiceState};
 use serde::Serialize;
 
@@ -103,21 +104,38 @@ impl Report {
     }
 }
 
-/// 稽核紀錄。時間、主機與行程編號由系統日誌記錄；控制字元由 JSON 跳脫，無法偽造多行紀錄。
+/// 一次執行的稽核資訊；開始與結束的紀錄以 `correlation_id` 對應。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuditContext {
+    pub correlation_id: String,
+    /// 參數不合法時為 None。
+    pub action: Option<Command>,
+    /// 呼叫者；以管理員授權執行時可能沒有。
+    pub uid: Option<Uid>,
+    /// 操作的伺服器。
+    pub target: Option<ServerId>,
+}
+
+/// 稽核紀錄。控制字元由 JSON 跳脫，無法偽造多行紀錄。
 #[derive(Serialize)]
-pub struct AuditLine<'a> {
+struct AuditLine<'a> {
+    time: &'a str,
     log_type: &'static str,
     app: &'static str,
+    correlation_id: &'a str,
     phase: &'static str,
-    /// 參數不合法時為 None。
     action: Option<&'static str>,
-    /// 呼叫者；以管理員授權執行時可能沒有。
     uid: Option<u32>,
-    /// 伺服器 ID。
+    /// 安裝時獲准免密碼切換的使用者（不一定是執行安裝的人）。
     #[serde(skip_serializing_if = "Option::is_none")]
-    target: Option<&'a str>,
+    granted_uid: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    target: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     result: Option<&'static str>,
+    /// 安裝時核准清單的處理方式；`reset` 代表原有的核准全部作廢。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    list: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     code: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -128,47 +146,55 @@ pub struct AuditLine<'a> {
     services: Option<&'static str>,
 }
 
-/// 開始執行時的紀錄：即使行程被強制結束，也查得到誰在什麼時候做了什麼。
-pub fn audit_start(action: Option<Command>, uid: Option<Uid>) -> String {
-    to_line(&AuditLine {
-        log_type: "audit",
-        app: "rdswitch-helper",
-        phase: "start",
-        action: action.map(Command::name),
-        uid: uid.map(Uid::get),
-        target: None,
-        result: None,
-        code: None,
-        detail: None,
-        config: None,
-        services: None,
-    })
-}
+impl AuditContext {
+    fn line<'a>(&'a self, time: &'a str, phase: &'static str) -> AuditLine<'a> {
+        AuditLine {
+            time,
+            log_type: "audit",
+            app: "rdswitch-helper",
+            correlation_id: &self.correlation_id,
+            phase,
+            action: self.action.map(Command::name),
+            uid: self.uid.map(Uid::get),
+            granted_uid: match self.action {
+                Some(Command::Install(uid)) => Some(uid.get()),
+                _ => None,
+            },
+            target: self.target.map(|id| id.to_string()),
+            result: None,
+            list: None,
+            code: None,
+            detail: None,
+            config: None,
+            services: None,
+        }
+    }
 
-pub fn audit_finish(
-    action: Option<Command>,
-    uid: Option<Uid>,
-    target: Option<&str>,
-    report: &Report,
-) -> String {
-    let fault = match &report.0 {
-        Ok(s) => s.warning.as_ref(),
-        Err(f) => Some(&f.fault),
-    };
-    let failure = report.0.as_ref().err();
-    to_line(&AuditLine {
-        log_type: "audit",
-        app: "rdswitch-helper",
-        phase: "finish",
-        action: action.map(Command::name),
-        uid: uid.map(Uid::get),
-        target,
-        result: Some(if report.is_ok() { "success" } else { "failure" }),
-        code: fault.map(|f| f.code.as_str()),
-        detail: fault.map(|f| f.detail.as_str()),
-        config: failure.map(|f| config_name(f.config)),
-        services: failure.map(|f| services_name(f.services)),
-    })
+    /// 即將改變系統時的紀錄：即使之後斷電，也查得到誰做了什麼。
+    pub fn start(&self, time: &str) -> String {
+        to_line(&self.line(time, "start"))
+    }
+
+    pub fn finish(&self, time: &str, report: &Report) -> String {
+        let base = self.line(time, "finish");
+        to_line(&match &report.0 {
+            Ok(s) => AuditLine {
+                result: Some("success"),
+                list: s.list.map(list_name),
+                code: s.warning.as_ref().map(|w| w.code.as_str()),
+                detail: s.warning.as_ref().map(|w| w.detail.as_str()),
+                ..base
+            },
+            Err(f) => AuditLine {
+                result: Some("failure"),
+                code: Some(f.fault.code.as_str()),
+                detail: Some(&f.fault.detail),
+                config: Some(config_name(f.config)),
+                services: Some(services_name(f.services)),
+                ..base
+            },
+        })
+    }
 }
 
 #[cfg(test)]
@@ -207,12 +233,13 @@ mod tests {
 
     #[test]
     fn audit_lines_cannot_be_forged_with_newlines() {
-        let line = audit_finish(
-            Some(Command::Switch),
-            Some(uid()),
-            None,
-            &failed("a\nb\0{\"log_type\":\"audit\"}"),
-        );
+        let context = AuditContext {
+            correlation_id: "1".into(),
+            action: Some(Command::Switch),
+            uid: Some(uid()),
+            target: None,
+        };
+        let line = context.finish("t", &failed("a\nb\0{\"log_type\":\"audit\"}"));
         assert!(!line.chars().any(char::is_control), "{line}");
         let v: serde_json::Value = serde_json::from_str(&line).unwrap();
         assert_eq!(v["action"], "switch");

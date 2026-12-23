@@ -35,6 +35,7 @@ const NEW_DIR_MODE: libc::mode_t = 0o700;
 const GROUP_OTHER_WRITE: u32 = 0o022;
 
 /// 以 `base` 為根目錄的檔案操作。
+#[derive(Clone)]
 pub struct RootFs {
     base: PathBuf,
     owner: u32,
@@ -90,9 +91,9 @@ impl RootFs {
         Ok((self.open_dir(&parents)?, leaf))
     }
 
-    /// 給外部程式（visudo）與列出資料夾使用的路徑；只在確認過整條路徑之後使用。
+    /// 給外部程式（visudo）、日誌輪替與列出資料夾使用的路徑；只在確認過整條路徑之後使用。
     /// 路徑上每一層都只有 root 能改，所以確認之後不會被其他人換掉。
-    fn absolute(&self, path: &str) -> PathBuf {
+    pub fn absolute(&self, path: &str) -> PathBuf {
         self.base.join(path.trim_start_matches('/'))
     }
 
@@ -289,20 +290,20 @@ impl InstallFiles for RootFs {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     use std::os::unix::fs::symlink;
     use std::process::Command;
     use std::sync::atomic::{AtomicU32, Ordering};
 
     /// 以暫存資料夾當作根目錄；測試結束時刪除。
-    struct Root {
+    pub struct Root {
         dir: PathBuf,
-        fs: RootFs,
+        pub fs: RootFs,
     }
 
     impl Root {
-        fn new() -> Self {
+        pub fn new() -> Self {
             static N: AtomicU32 = AtomicU32::new(0);
             let n = N.fetch_add(1, Ordering::Relaxed);
             let dir =
@@ -318,11 +319,11 @@ mod tests {
             Self { dir, fs }
         }
 
-        fn at(&self, path: &str) -> PathBuf {
+        pub fn at(&self, path: &str) -> PathBuf {
             self.dir.join(path.trim_start_matches('/'))
         }
 
-        fn mkdir(&self, path: &str) {
+        pub fn mkdir(&self, path: &str) {
             fs::create_dir(self.at(path)).unwrap();
             self.chmod(path, 0o755);
         }
@@ -332,11 +333,11 @@ mod tests {
             self.chmod(path, 0o644);
         }
 
-        fn chmod(&self, path: &str, mode: u32) {
+        pub fn chmod(&self, path: &str, mode: u32) {
             fs::set_permissions(self.at(path), Permissions::from_mode(mode)).unwrap();
         }
 
-        fn names(&self, path: &str) -> Vec<String> {
+        pub fn names(&self, path: &str) -> Vec<String> {
             let mut v: Vec<String> = fs::read_dir(self.at(path))
                 .unwrap()
                 .map(|e| e.unwrap().file_name().into_string().unwrap())
@@ -493,13 +494,27 @@ mod tests {
         assert_eq!(r.names("/"), ["rule"]);
     }
 
+    /// 取得剛被放開的鎖。其他測試同時啟動子行程時，子行程在 exec 之前會短暫持有鎖定檔的 fd，
+    /// 所以要重試；正式的小工具只有一個執行緒，沒有這個情況。
+    pub fn lock_soon(fs: &RootFs, path: &str) -> Box<dyn Held> {
+        for _ in 0..500 {
+            match fs.lock(path) {
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                other => return other.unwrap(),
+            }
+        }
+        panic!("{path}: still locked");
+    }
+
     #[test]
     fn lock_is_exclusive_and_released_on_drop() {
         let r = Root::new();
         let held = r.fs.lock("/lock").unwrap();
         assert_eq!(kind(r.fs.lock("/lock")), io::ErrorKind::WouldBlock);
         drop(held);
-        assert!(r.fs.lock("/lock").is_ok());
+        drop(lock_soon(&r.fs, "/lock"));
         assert_eq!(kind(r.fs.lock("/none/lock")), io::ErrorKind::NotFound);
         let mode = fs::metadata(r.at("/lock")).unwrap().mode();
         assert_eq!(mode & 0o777, 0o600);

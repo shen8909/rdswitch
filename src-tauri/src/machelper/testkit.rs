@@ -4,7 +4,7 @@ use super::approved::{self, ApprovedList};
 use super::paths;
 use super::ports::{
     AppTrust, AppVerifier, Audit, Held, InstallFiles, Job, Launchd, Pause, RootFiles, Stamp,
-    SudoersCheck,
+    SudoersCheck, Trail,
 };
 use super::request::Uid;
 use super::server::{Fields, Server};
@@ -79,7 +79,7 @@ pub struct FakeSystem {
     app: Cell<Option<AppTrust>>,
     on_bootout: RefCell<Option<Vec<u8>>>,
     on_bootstrap: RefCell<Option<Vec<u8>>>,
-    pub audit: RefCell<Vec<String>>,
+    pub audit: RefCell<Vec<(Trail, String)>>,
 }
 
 impl FakeSystem {
@@ -476,6 +476,10 @@ impl Stamp for FakeSystem {
         1_700_000_000
     }
 
+    fn utc_text(&self) -> String {
+        "2026-01-02T03:04:05Z".into()
+    }
+
     fn nonce(&self) -> io::Result<u64> {
         let fate = self.op("nonce".into())?;
         finish(fate, 0xabcd)
@@ -483,7 +487,7 @@ impl Stamp for FakeSystem {
 }
 
 impl Audit for FakeSystem {
-    fn record(&self, line: &str) {
-        self.audit.borrow_mut().push(line.into());
+    fn record(&self, trail: Trail, line: &str) {
+        self.audit.borrow_mut().push((trail, line.into()));
     }
 }

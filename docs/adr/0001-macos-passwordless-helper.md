@@ -32,6 +32,7 @@ RustDesk 在 macOS 裝成服務後，生效的設定在 root 擁有的 `RustDesk
 | 小工具 | `/Library/PrivilegedHelperTools/rdswitch-helper` | root:wheel 0755 |
 | 核准清單 | `/Library/Application Support/rdswitch/approved.json` | root:wheel 0644 |
 | 鎖定檔、備份（最新 20 份） | 同資料夾的 `lock`、`backups/` | 0600、0700 |
+| 稽核紀錄 | 同資料夾的 `logs/` | 0700，檔案 0600 |
 | sudoers 規則 | `/etc/sudoers.d/rdswitch` | root:wheel 0440 |
 
 規則只允許一位使用者、不帶任何參數：
@@ -54,15 +55,42 @@ RustDesk 在 macOS 裝成服務後，生效的設定在 root 擁有的 `RustDesk
 4. 重新啟動由小工具停止的工作，連續三次確認都已載入。**不論前面成敗都會執行。**
 5. 連續三次讀回設定，確認沒有被舊值覆寫；不符就再停一次、還原、啟動。
 
-等待與確認約需 5 秒（以假的 `launchctl` 量測），實機還要加上 RustDesk 結束的時間。結果是單行 JSON，只有穩定的代碼與「設定是否已還原、服務是否在執行」；技術細節只進系統日誌。
+等待與確認約需 5 秒（以假的 `launchctl` 量測），實機還要加上 RustDesk 結束的時間。結果是單行 JSON，只有穩定的代碼與「設定是否已還原、服務是否在執行」；技術細節只進稽核紀錄。
 
 服務原本就沒有在執行時拒絕切換（`service_stopped`），不替管理員啟動；代理程式沒有在執行時照常切換，但不啟動它。代價是：如果前一次切換沒能把服務啟動起來（`start_failed`），要先重新開機或手動載入服務才能再切換，介面必須說明。
+
+### 脫離 sudo 執行
+
+sudo 收到 SIGALRM 時，會對它執行的程式依序送出 SIGTERM 與 SIGKILL。計時器在 `exec` 之後仍然有效，所以呼叫者只要先設定 alarm 再執行 sudo，就能在 RustDesk 已停止時殺掉小工具，而 SIGKILL 無法攔截。這個攻擊已在容器內以真正的 sudo 重現：代理程式從此停在關閉狀態。
+
+因此小工具讀完 stdin、通過格式檢查之後 fork 出另一個行程，以 `setsid` 建立新的 session，由它完成全部工作，再透過 pipe 把結果交給原本的行程輸出。sudo 只認得原本的行程，殺掉它只會讓呼叫者拿不到結果。
+
+- fork 時小工具只有一個執行緒，也沒有使用 CoreFoundation 或 Objective-C，符合 macOS 對 fork 後不 exec 的限制。
+- 必須先讀完 stdin 才 fork，否則呼叫者可以留下永遠等待輸入的 root 行程。
+- 執行工作的行程意外結束時回報 `interrupted`，設定與服務的狀態標示為不確定。
+- 沒有交給 launchd 執行：那需要多安裝一個常駐或隨選的 root 工作，也要另外設計傳遞輸入的方式。
 
 ### 解除安裝
 
 1. 不等鎖，先刪除 sudoers 規則。否則呼叫者只要不斷切換，就能一直佔住鎖而無法解除安裝。**刪不掉就立即結束，什麼都不動**：規則還在時，它指向的路徑不可空出來。
 2. 刪除核准清單，讓已經通過 sudo 的行程無法再開始切換；接著等進行中的切換結束，最多一分鐘。逾時回報忙碌，這時免密碼權限已經收回，重新執行即可完成。
 3. 再刪一次規則（等待期間可能有另一個安裝寫入），然後刪除小工具、備份與其餘檔案。
+4. 稽核紀錄保留，否則解除安裝就成為清除紀錄的方法。
+
+### 稽核紀錄
+
+寫入 root 擁有的檔案（JSON Lines），並送一份到系統日誌。系統日誌的保存期限不受我們控制，所以以檔案為準。輪替、壓縮與清理沿用主程式的 `logging::sink`，預設單檔 10 MB。
+
+| 檔案 | 內容 | 上限 |
+|---|---|---|
+| `audit_*.log` | 真正開始執行的操作，開始與結束各一筆 | 180 天、共 300 MB |
+| `denied_*.log` | 被拒絕、沒有改變任何東西的呼叫，各一筆 | 180 天、共 50 MB |
+
+- 分成兩組，是因為免密碼的呼叫者可以大量製造被拒絕的紀錄，不可讓它們把真正的操作擠掉。
+- 每筆包含時間（UTC）、操作、呼叫者 uid、伺服器 ID、結果、代碼、細節與對應編號；安裝另外記錄**獲准免密碼切換的 uid**，以及清單是新建、保留或**重設**。
+- 同資料夾的 `logging.json`（格式同主程式）可以調整期限，但不能低於 180 天。
+- 不是 root 就直接拒絕、不留紀錄：這時 `SUDO_UID` 是呼叫者自己填的，寫了等於讓他偽造紀錄。
+- 寫入失敗只送到系統日誌，不影響切換。
 
 ### 驗證 RustDesk 的簽章
 
@@ -90,8 +118,9 @@ RustDesk 的服務以 root 執行 `/Applications/RustDesk.app` 內的程式，�
 | 冒用其他使用者 | `SUDO_UID` 由 sudo 覆寫，再與清單內的 uid 比對 |
 | 環境變數 | 規則加上 `NOSETENV`；小工具只讀 `SUDO_UID`；外部程式用絕對路徑並清空環境 |
 | symlink、TOCTOU | 從 `/` 逐層 `openat(O_NOFOLLOW)`，在已開啟的 fd 上檢查擁有者與權限，寫入也相對於該 fd |
-| 在 RustDesk 停止時中斷小工具 | 忽略可攔截的訊號與計時器、重設資源限制、執行期間不輸出；重新開機時 launchd 會自動載入兩個工作（bootout 不會持久停用） |
+| 在 RustDesk 停止時中斷小工具 | 在脫離 sudo 的行程執行，忽略可攔截的訊號與計時器、重設資源限制（包括堆疊大小）、執行期間不輸出；重新開機時 launchd 會自動載入兩個工作（bootout 不會持久停用） |
 | RustDesk 被換成惡意程式後觸發重啟 | 停止服務之前驗證官方簽章，見上一節與下方的剩餘空窗 |
+| 偽造或洗掉稽核紀錄 | 只有 root 寫得進去；被拒絕的呼叫分開存放；解除安裝不刪除紀錄 |
 | 同時執行 | root 才能開啟的鎖定檔，第二個立即回報忙碌 |
 | 損毀的 sudoers 檔 | 暫存檔通過 `visudo -cf` 才取代；安裝時規則最後寫入，解除安裝時最先刪除，刪不掉就停止 |
 
@@ -103,7 +132,7 @@ RustDesk 的服務以 root 執行 `/Applications/RustDesk.app` 內的程式，�
 
 ### 相依套件
 
-`sha2` 與 `toml` 都已在相依樹中（MIT／Apache-2.0），由 `Cargo.lock` 鎖定，沒有新的來源。
+`sha2` 與 `toml` 都已在相依樹中（MIT／Apache-2.0），由 `Cargo.lock` 鎖定，沒有新的來源。稽核檔使用主程式原有的 `flexi_logger` 與 `jiff`；加上主程式日誌模組用到的 `regex`，小工具的正式建置約 2.3 MB（Linux 上量測）。
 
 ## 後果
 
@@ -120,7 +149,9 @@ RustDesk 的服務以 root 執行 `/Applications/RustDesk.app` 內的程式，�
 - 自行編譯、客製或改用其他 Team ID 簽署的 RustDesk 無法使用免密碼切換。官方若更換 Team ID，要更新小工具。
 - 沒有 Apple 簽章，安裝當下無法防止已入侵同一帳號的程式事先換掉 App 內的小工具；管理員輸入密碼等於信任當時的 App。
 - 只支援一位使用者；換另一位使用者安裝會重設清單。
-- 解除安裝會一併刪除設定檔備份。
+- 解除安裝會一併刪除設定檔備份，但留下 `logs/`；README 要說明如何手動刪除。
+- 稽核紀錄有總量上限，達到上限時最舊的會先被刪除，可能不滿 180 天。一次切換約 5 秒、兩筆紀錄約 600 位元組，一直切換 180 天約 2 GB，gzip 之後可能接近 300 MB 的上限；被拒絕的紀錄更容易被大量製造而提早刪除。
+- 服務被 `launchctl disable` 但仍在執行時，切換會停止它而無法再啟動（結果為 `start_failed`）。
 - 直接刪除 App 不會移除小工具與規則，介面與 README 必須提供解除安裝的方法。
 
 ## 接上介面前必須在實機確認
@@ -132,4 +163,6 @@ RustDesk 的服務以 root 執行 `/Applications/RustDesk.app` 內的程式，�
 5. 還原之後，使用者的設定檔是否也回到舊值。
 6. 多位使用者同時登入時，其他人的 `--server` 會不會把舊設定寫回。
 7. 由小工具以 root、清空環境變數執行 `codesign` 時，官方 App 會通過（結束碼 0），以及需要多久（逾時設為 60 秒）；修改 `Contents/MacOS/service` 的副本會被拒絕。
-8. 重新開機後設定仍保留；稽核紀錄能以 `log show --predicate 'process == "rdswitch-helper"'` 查到。
+8. 重新開機後設定仍保留；稽核檔有寫入，也能以 `log show --predicate 'process == "rdswitch-helper"'` 查到（紀錄由 fork 出來的行程送出）。
+9. 重現 alarm 攻擊：`perl -e 'alarm 1; exec @ARGV' sudo -n /Library/PrivilegedHelperTools/rdswitch-helper < id.txt`，之後兩個工作都要在執行中；並確認脫離 sudo 的行程仍能操作 `gui/<uid>`。
+10. 呼叫者以很小的堆疊上限（`ulimit -s`）執行時，要能正常切換或在停止服務之前失敗。

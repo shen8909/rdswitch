@@ -2,9 +2,10 @@
 //!
 //! 外部程式一律用絕對路徑、清空環境變數、不經過 shell，也不接觸呼叫者的 stdin/stdout。
 
-use super::ports::{AppTrust, AppVerifier, Audit, Job, Launchd, Pause, Stamp, SudoersCheck};
+use super::ports::{AppTrust, AppVerifier, Job, Launchd, Pause, Stamp, SudoersCheck};
 use std::ffi::{CStr, CString, OsStr};
-use std::io;
+use std::io::{self, Read, Write};
+use std::os::fd::AsRawFd;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -26,6 +27,8 @@ const NOT_LOADED: i32 = 113;
 const TIMEOUT: Duration = Duration::from_secs(40);
 /// 檢查簽章要讀過整個 App；此時服務還在執行，等久一點沒有影響。
 const CODESIGN_TIMEOUT: Duration = Duration::from_secs(60);
+/// macOS 的預設堆疊大小。
+const STACK_BYTES: libc::rlim_t = 8 * 1024 * 1024;
 const POLL: Duration = Duration::from_millis(20);
 const SYSLOG_IDENT: &CStr = c"rdswitch-helper";
 
@@ -64,6 +67,10 @@ pub fn harden() -> io::Result<()> {
         rlim_cur: 256,
         rlim_max: 256,
     };
+    let stack = libc::rlimit {
+        rlim_cur: STACK_BYTES,
+        rlim_max: STACK_BYTES,
+    };
     let none = libc::rlimit {
         rlim_cur: 0,
         rlim_max: 0,
@@ -74,6 +81,7 @@ pub fn harden() -> io::Result<()> {
         (libc::RLIMIT_DATA, &unlimited),
         (libc::RLIMIT_AS, &unlimited),
         (libc::RLIMIT_NOFILE, &files),
+        (libc::RLIMIT_STACK, &stack),
         (libc::RLIMIT_CORE, &none), // 記憶體內有 root 設定檔的內容，不產生 core dump
     ] {
         // SAFETY: limit 指向有效的 rlimit，resource 是系統定義的常數。
@@ -84,6 +92,85 @@ pub fn harden() -> io::Result<()> {
     // SAFETY: umask 不會失敗，也沒有記憶體安全的前提。
     unsafe { libc::umask(0o077) };
     std::env::set_current_dir("/")
+}
+
+/// 獨立行程的結果。`output` 是空的代表它意外結束。
+pub struct Detached {
+    pub output: Vec<u8>,
+    pub success: bool,
+}
+
+/// 在脫離 sudo 的行程裡執行 `work`，等它結束並取回輸出。
+///
+/// sudo 收到 SIGALRM 時會對它的子行程（或整個行程群組）依序送出 SIGTERM 與 SIGKILL，而呼叫者
+/// 可以先設定 alarm 再執行 sudo，因此能在 RustDesk 已停止時殺掉小工具。這裡 fork 出另一個
+/// 行程並建立新的 session：sudo 只認得原本的行程，殺掉它不影響正在進行的工作。
+///
+/// 呼叫前必須讀完 stdin，否則呼叫者可以讓脫離的行程永遠等下去。
+/// 回傳錯誤代表 `work` 完全沒有執行；開始之後的任何問題都以空的 `output` 表示。
+pub fn run_detached(work: impl FnOnce() -> (String, bool)) -> io::Result<Detached> {
+    let (mut reader, mut writer) = io::pipe()?; // 兩端都是 CLOEXEC，不會漏給 launchctl 等程式
+                                                // SAFETY: 小工具此時只有一個執行緒，子行程沒有其他執行緒留下的鎖。
+    match unsafe { libc::fork() } {
+        -1 => Err(io::Error::last_os_error()),
+        0 => {
+            drop(reader);
+            let ok = isolate().is_ok() && {
+                let (output, ok) = work();
+                // 原本的行程可能已被殺掉而沒有人讀取；工作已完成，紀錄也寫了
+                writer.write_all(output.as_bytes()).is_ok() && ok
+            };
+            // SAFETY: 直接結束子行程，不執行原行程的收尾，也不會返回呼叫端。
+            unsafe { libc::_exit(i32::from(!ok)) }
+        }
+        pid => {
+            drop(writer);
+            let mut output = Vec::new();
+            if reader.read_to_end(&mut output).is_err() {
+                output.clear();
+            }
+            Ok(Detached {
+                output,
+                success: matches!(wait_for(pid), Ok(0)),
+            })
+        }
+    }
+}
+
+/// 建立新的 session，並放開呼叫者的 stdin/stdout/stderr（對方不讀取時寫入會卡住）。
+fn isolate() -> io::Result<()> {
+    let null = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/null")?;
+    // SAFETY: setsid 不接受參數；剛 fork 出來的行程不是群組領導者，符合它的前提。
+    if unsafe { libc::setsid() } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    for fd in 0..=2 {
+        // SAFETY: null 是有效的已開啟 fd；0 到 2 是標準輸出入，由這個行程自己擁有。
+        if unsafe { libc::dup2(null.as_raw_fd(), fd) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
+/// 等子行程結束並回傳結束碼；被訊號結束視為失敗。
+fn wait_for(pid: libc::pid_t) -> io::Result<i32> {
+    let mut status = 0;
+    // SAFETY: status 指向有效的整數；pid 是我們剛建立、尚未等待過的子行程。
+    while unsafe { libc::waitpid(pid, &mut status, 0) } < 0 {
+        let e = io::Error::last_os_error();
+        if e.kind() != io::ErrorKind::Interrupted {
+            return Err(e);
+        }
+    }
+    Ok(if libc::WIFEXITED(status) {
+        libc::WEXITSTATUS(status)
+    } else {
+        -1
+    })
 }
 
 fn set_signal(sig: libc::c_int, action: libc::sighandler_t) -> io::Result<()> {
@@ -201,26 +288,20 @@ impl SudoersCheck for Visudo {
     }
 }
 
-/// 系統日誌（macOS 由統一日誌保存並自動輪替，不需要自己管理檔案）。
-pub struct Syslog;
-
-impl Audit for Syslog {
-    fn record(&self, line: &str) {
-        let Ok(line) = CString::new(line) else {
-            eprintln!("rdswitch-helper: audit record contains NUL"); // 單行 JSON 不會發生
-            return;
-        };
-        // SAFETY: ident 是 'static 的 C 字串（openlog 會保留指標）；格式固定為 "%s"，
-        // 內容只作為參數傳入；兩者都以 NUL 結尾並在呼叫期間有效。
-        unsafe {
-            libc::openlog(SYSLOG_IDENT.as_ptr(), libc::LOG_PID, libc::LOG_AUTHPRIV);
-            libc::syslog(
-                libc::LOG_AUTHPRIV | libc::LOG_NOTICE,
-                c"%s".as_ptr(),
-                line.as_ptr(),
-            );
-            libc::closelog();
-        }
+/// 寫入系統日誌。macOS 的統一日誌會自動輪替，但保存期限不受我們控制，
+/// 所以它只是稽核檔的副本，以及稽核檔寫不進去時的後備。
+pub fn syslog(line: &str) {
+    let line = CString::new(line.replace('\0', " ")).unwrap_or_default();
+    // SAFETY: ident 是 'static 的 C 字串（openlog 會保留指標）；格式固定為 "%s"，
+    // 內容只作為參數傳入；兩者都以 NUL 結尾並在呼叫期間有效。
+    unsafe {
+        libc::openlog(SYSLOG_IDENT.as_ptr(), libc::LOG_PID, libc::LOG_AUTHPRIV);
+        libc::syslog(
+            libc::LOG_AUTHPRIV | libc::LOG_NOTICE,
+            c"%s".as_ptr(),
+            line.as_ptr(),
+        );
+        libc::closelog();
     }
 }
 
@@ -246,6 +327,10 @@ impl Stamp for Clock {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or_default() // 只影響備份檔名的排序
+    }
+
+    fn utc_text(&self) -> String {
+        jiff::Timestamp::now().to_string()
     }
 
     fn nonce(&self) -> io::Result<u64> {
@@ -333,12 +418,7 @@ mod tests {
     /// `harden` 會影響整個行程，所以在獨立的子行程裡執行下面那個平時略過的測試。
     #[test]
     fn hardened_process_survives_signals() {
-        let (_, module) = module_path!().split_once("::").unwrap();
-        let name = format!("{module}::hardened_child");
-        let output = Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", &name, "--ignored"])
-            .output()
-            .unwrap();
+        let output = single_threaded("hardened_child").output().unwrap();
         let text = String::from_utf8_lossy(&output.stdout);
         assert!(output.status.success(), "{text}");
         assert!(text.contains("1 passed"), "{text}");
@@ -358,6 +438,100 @@ mod tests {
         }
         assert_eq!(run("/bin/sh", &["-c", "exit 7"], LIMIT).unwrap(), 7);
         assert_eq!(std::env::current_dir().unwrap(), Path::new("/"));
+        let mut stack = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: stack 是有效且可寫入的 rlimit。
+        assert_eq!(
+            unsafe { libc::getrlimit(libc::RLIMIT_STACK, &mut stack) },
+            0
+        );
+        assert_eq!((stack.rlim_cur, stack.rlim_max), (STACK_BYTES, STACK_BYTES));
+    }
+
+    /// 在另一個行程、單一執行緒執行指定的測試：fork 不可在有其他執行緒時使用。
+    fn single_threaded(test: &str) -> Command {
+        let (_, module) = module_path!().split_once("::").unwrap();
+        let mut c = Command::new(std::env::current_exe().unwrap());
+        c.args(["--exact", &format!("{module}::{test}")])
+            .args(["--ignored", "--test-threads=1"]);
+        c
+    }
+
+    /// 模擬 sudo：工作開始之後，以 SIGKILL 殺掉呼叫 `run_detached` 的行程。工作仍要做完。
+    #[test]
+    fn detached_work_survives_when_its_parent_is_killed() {
+        let dir = std::env::temp_dir().join(format!("rdswitch-detach-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let wait_until = |name: &str| {
+            let deadline = Instant::now() + LIMIT;
+            while !dir.join(name).exists() {
+                assert!(Instant::now() < deadline, "{name}");
+                std::thread::sleep(POLL);
+            }
+        };
+        let mut parent = single_threaded("detached_child")
+            .env("RDSWITCH_TEST_DIR", &dir)
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        wait_until("started");
+        parent.kill().unwrap();
+        parent.wait().unwrap();
+        assert!(!dir.join("done").exists());
+        wait_until("done");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    #[ignore = "由 detached_work_survives_when_its_parent_is_killed 在子行程執行"]
+    fn detached_child() {
+        let Some(dir) = std::env::var_os("RDSWITCH_TEST_DIR") else {
+            return;
+        };
+        let dir = Path::new(&dir);
+        let _ = run_detached(|| {
+            std::fs::write(dir.join("started"), "").unwrap();
+            std::thread::sleep(Duration::from_millis(500));
+            std::fs::write(dir.join("done"), "").unwrap();
+            (String::new(), true)
+        });
+    }
+
+    #[test]
+    fn detached_output_and_result_are_returned() {
+        let out = single_threaded("detached_results").output().unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success(), "{text}");
+        assert!(text.contains("1 passed"), "{text}");
+    }
+
+    #[test]
+    #[ignore = "由 detached_output_and_result_are_returned 在子行程執行"]
+    fn detached_results() {
+        for ok in [true, false] {
+            let done = run_detached(|| ("result".into(), ok)).unwrap();
+            assert_eq!(done.output, b"result");
+            assert_eq!(done.success, ok);
+        }
+        // 意外結束：沒有輸出，也不算成功
+        let killed = run_detached(|| {
+            // SAFETY: 對自己（脫離的子行程）送出訊號，不涉及記憶體。
+            unsafe { libc::raise(libc::SIGKILL) };
+            ("unreachable".into(), true)
+        })
+        .unwrap();
+        assert_eq!(killed.output, b"");
+        assert!(!killed.success);
+        // 脫離後是自己的 session 領導者，不在 sudo 送訊號的行程群組裡
+        let leader = run_detached(|| {
+            // SAFETY: 三個函式都只查詢自己的編號。
+            let (sid, pgid, pid) = unsafe { (libc::getsid(0), libc::getpgrp(), libc::getpid()) };
+            (format!("{}", sid == pid && pgid == pid), true)
+        })
+        .unwrap();
+        assert_eq!(leader.output, b"true");
     }
 
     #[test]

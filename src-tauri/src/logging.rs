@@ -6,11 +6,12 @@
 //!   因為輪替與刪除是以路徑操作，放在使用者可寫處會被 symlink/junction 導向系統檔案。
 //!   資料夾另以 `platform::securefs` 檢查並在執行期間保持開啟。
 
-mod config;
+// `config` 與 `sink` 也給 macOS 的 root 小工具使用（src/machelper/auditfile.rs）
+pub(crate) mod config;
 mod hidden;
 mod record;
 mod retention;
-mod sink;
+pub(crate) mod sink;
 
 pub use hidden::{message as hide_message, secret};
 #[cfg(test)]

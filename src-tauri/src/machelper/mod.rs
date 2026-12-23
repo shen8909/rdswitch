@@ -12,14 +12,18 @@
 //! 分層：
 //! - 純邏輯：`server`、`approved`、`config`、`request`、`report`
 //! - 流程：`switch`（切換與還原）、`admin`（安裝與核准）、`cli`（分派與稽核）
-//! - 抽象：`ports`；實作只在 Unix 編譯：`rootfs`（檔案）、`system`（launchctl、codesign、visudo、syslog）
+//! - 抽象：`ports`；實作只在 Unix 編譯：`rootfs`（檔案）、`auditfile`（稽核檔）、
+//!   `system`（行程隔離、launchctl、codesign、visudo、syslog）
 //!
 //! 這個模組同時被兩個 crate 編譯：主程式的 lib（目前只有測試），以及 `helper/main.rs`
 //! （以 `#[path]` 引入，讓 root 執行的程式不連結 Tauri／WebKit）。後者的巢狀模組要能找到檔案，
-//! 所以這裡用 `mod.rs`；對外只能依賴 `crate::validate` 與 `crate::tomledit`。
+//! 所以這裡用 `mod.rs`；對外只能依賴 `crate::validate`、`crate::tomledit` 與 `crate::logging`
+//! 的輪替功能。
 
 pub mod admin;
 pub mod approved;
+#[cfg(unix)]
+pub mod auditfile;
 pub mod cli;
 pub mod config;
 pub mod fault;
@@ -52,8 +56,9 @@ pub mod paths {
     /// root 設定檔的備份（0700；設定檔可能含敏感選項，不讓一般使用者讀取）。
     pub const BACKUP_DIR: &str = "/Library/Application Support/rdswitch/backups";
     /// 稽核紀錄（0700）。解除安裝後仍保留，否則解除安裝就能清掉紀錄。
-    #[cfg(test)]
     pub const LOG_DIR: &str = "/Library/Application Support/rdswitch/logs";
+    /// 稽核紀錄的保留設定（可省略；格式同主程式的 logging.json）。
+    pub const LOG_CONFIG: &str = "/Library/Application Support/rdswitch/logs/logging.json";
     /// sudoers 規則檔（0440）。
     pub const SUDOERS: &str = "/private/etc/sudoers.d/rdswitch";
     /// RustDesk 服務以 root 執行時使用的設定檔。

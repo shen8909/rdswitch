@@ -107,13 +107,25 @@ pub trait Pause {
     fn pause(&self, d: Duration);
 }
 
-/// 備份檔名的時間與隨機成分。
+/// 時間與隨機成分（備份檔名、稽核紀錄）。
 pub trait Stamp {
     fn unix_secs(&self) -> u64;
+    /// 目前時間，UTC、RFC 3339。
+    fn utc_text(&self) -> String;
     fn nonce(&self) -> io::Result<u64>;
+}
+
+/// 稽核紀錄分成兩組檔案，各有容量上限。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Trail {
+    /// 真正開始執行的操作。
+    Operations,
+    /// 被拒絕、沒有改變任何東西的呼叫。免密碼的呼叫者可以大量製造這種紀錄，
+    /// 分開存放才不會把上面那組擠掉。
+    Denied,
 }
 
 pub trait Audit {
     /// 寫入一筆稽核紀錄（單行 JSON）。寫入失敗不可影響主要功能。
-    fn record(&self, line: &str);
+    fn record(&self, trail: Trail, line: &str);
 }

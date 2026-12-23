@@ -15,17 +15,38 @@ mod tomledit;
 #[path = "../src/validate.rs"]
 mod validate;
 
+/// 主程式的日誌輪替（稽核檔使用）。只引入檔案輪替需要的部分，不含主程式的全域 logger。
+#[cfg(unix)]
+#[allow(dead_code)]
+#[path = "../src/logging"]
+mod logging {
+    pub mod config;
+    mod hidden;
+    mod record;
+    mod retention;
+    pub mod sink;
+
+    /// 輪替時的清理警告。執行中的行程沒有 stderr，所以送到系統日誌。
+    fn warn_stderr(message: &str) {
+        crate::machelper::system::syslog(message);
+    }
+}
+
 #[cfg_attr(not(unix), allow(dead_code))]
 #[path = "../src/machelper/mod.rs"]
 mod machelper;
 
 #[cfg(unix)]
 fn main() -> ExitCode {
-    use machelper::cli::{execute, Invocation, Ports};
+    use machelper::auditfile::AuditFiles;
+    use machelper::cli::{abandon, accept, perform, Invocation, Ports};
+    use machelper::fault::{Code, Fault};
     use machelper::rootfs::RootFs;
-    use machelper::system::{effective_uid, harden, Clock, Codesign, Launchctl, Syslog, Visudo};
+    use machelper::switch::{ConfigState, Failure, ServiceState};
+    use machelper::system::{
+        effective_uid, harden, run_detached, Clock, Codesign, Launchctl, Visudo,
+    };
     use std::ffi::OsString;
-    use std::io::Write;
 
     let euid = effective_uid();
     // 一般使用者直接執行時無法調整資源限制；之後會因為不是 root 而被拒絕
@@ -35,27 +56,55 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     }
+    let ports = Ports {
+        files: &RootFs::system(),
+        launchd: &Launchctl,
+        app: &Codesign,
+        sudoers: &Visudo,
+        pause: &Clock,
+        stamp: &Clock,
+        audit: &AuditFiles::new(RootFs::system()),
+    };
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
-    let report = execute(
+    let accepted = accept(
         &mut Invocation {
             args: &args,
             euid,
             sudo_uid: std::env::var_os("SUDO_UID"),
             stdin: &mut std::io::stdin().lock(),
         },
-        &Ports {
-            files: &RootFs::system(),
-            launchd: &Launchctl,
-            app: &Codesign,
-            sudoers: &Visudo,
-            pause: &Clock,
-            stamp: &Clock,
-            audit: &Syslog,
-        },
+        ports.stamp,
+        ports.audit,
     );
-    // 到這裡 RustDesk 已經重新啟動；呼叫者不讀取輸出也不影響結果（稽核紀錄已寫入）
-    let written = writeln!(std::io::stdout(), "{}", report.to_json());
-    if report.is_ok() && written.is_ok() {
+    let task = match accepted {
+        Ok(task) => task,
+        Err(report) => return finish(report.to_json(), false),
+    };
+    // 從這裡開始不受呼叫者與 sudo 影響：這個行程被殺掉，工作仍會做完
+    let done = run_detached(|| {
+        let report = perform(&task, &ports);
+        (report.to_json(), report.is_ok())
+    });
+    let failure = match done {
+        Ok(d) if !d.output.is_empty() => {
+            return finish(String::from_utf8_lossy(&d.output).into_owned(), d.success)
+        }
+        Ok(_) => Failure {
+            fault: Fault::new(Code::Interrupted, "the worker process ended unexpectedly"),
+            config: ConfigState::Unknown,
+            services: ServiceState::Unconfirmed,
+        },
+        Err(e) => Fault::new(Code::IsolateFailed, format!("start worker: {e}")).into(),
+    };
+    finish(abandon(&task, failure, &ports).to_json(), false)
+}
+
+/// 輸出結果。呼叫者不讀取也不影響已完成的工作。
+#[cfg(unix)]
+fn finish(line: String, success: bool) -> ExitCode {
+    use std::io::Write;
+    let written = writeln!(std::io::stdout(), "{line}");
+    if success && written.is_ok() {
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE
