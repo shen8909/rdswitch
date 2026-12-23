@@ -41,7 +41,7 @@ pub const CONFIG_NAME: &str = "RustDesk2.toml";
 const TOOL_LIMIT: Duration = Duration::from_secs(10);
 /// 單次 `rustdesk --option` 的時限。正常不到一秒；留時間給剛開機、防毒軟體掃描等較慢的情況。
 const RUSTDESK_LIMIT: Duration = Duration::from_secs(15);
-/// 等待使用者在系統密碼視窗回應的時限。
+/// 等待使用者在系統的密碼或授權視窗回應的時限。
 const AUTHORIZATION_LIMIT: Duration = Duration::from_secs(5 * 60);
 
 /// 建立子行程指令；Windows 下不彈出主控台視窗。路徑原樣傳遞，不經過有損的文字轉換，
@@ -503,7 +503,8 @@ fn request_gui_stop() -> Result<Vec<GuiProcess>, (Vec<GuiProcess>, String)> {
     let mut quit = command(OSASCRIPT);
     quit.args(["-e", "tell application \"RustDesk\" to quit"]);
     // 逾時的時候關閉要求可能已經送達：視為已關閉，讓呼叫端重新開啟（已開啟時 `open` 不會重複開啟）
-    let status = bounded::output(&mut quit, TOOL_LIMIT)
+    // 第一次會跳出「允許控制 RustDesk」的授權視窗，要留時間給使用者閱讀
+    let status = bounded::output(&mut quit, AUTHORIZATION_LIMIT)
         .map_err(|e| (running.clone(), e.to_string()))?
         .status;
     if !status.success() {
