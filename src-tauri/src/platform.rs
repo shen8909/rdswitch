@@ -777,8 +777,8 @@ pub fn rustdesk_get_option(key: &str) -> Option<String> {
 #[cfg(windows)]
 const TASK_NAME: &str = "rdswitch";
 
-/// 開機排程是否會啟動「目前這個執行檔」。同名工作指向別處（例如舊版安裝在使用者可寫入的位置）
-/// 或無法確認時都視為未啟用；使用者重新啟用時會覆蓋掉舊的工作。
+/// 開機排程是否會啟動「目前這個執行檔」。同名工作指向別處（例如舊版安裝在使用者可寫入的位置）、
+/// 已停用或無法確認時都視為未啟用；使用者重新啟用時會覆蓋掉舊的工作。
 #[cfg(windows)]
 pub fn autostart_enabled() -> bool {
     let current = env::current_exe()

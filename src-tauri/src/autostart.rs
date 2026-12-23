@@ -143,10 +143,23 @@ fn task_command(xml: &str) -> Option<String> {
     Some(command.trim_matches('"').to_string())
 }
 
-/// 工作執行的是不是 `exe`（`task_command_path` 的格式）。Windows 路徑不分大小寫。
-/// 只看工作是否存在不夠：舊版留下的工作可能指向別的位置，登入時啟動的並不是本程式。
+/// 工作本身是否已停用（`Settings/Enabled`；省略時預設為啟用）。
+/// 觸發程序與其他區段也有名為 `Enabled` 的元素，因此只看 `Settings` 之內。
+fn task_disabled(xml: &str) -> bool {
+    let between = |s: &str, open: &str, close: &str| -> Option<String> {
+        let (_, rest) = s.split_once(open)?;
+        Some(rest.split_once(close)?.0.trim().to_string())
+    };
+    between(xml, "<Settings>", "</Settings>")
+        .and_then(|settings| between(&settings, "<Enabled>", "</Enabled>"))
+        .is_some_and(|enabled| enabled == "false" || enabled == "0")
+}
+
+/// 工作是否會執行 `exe`（`task_command_path` 的格式）。Windows 路徑不分大小寫。
+/// 只看工作是否存在不夠：舊版留下的工作可能指向別的位置，登入時啟動的並不是本程式；
+/// 使用者也可能在工作排程器中停用了它。
 pub fn task_runs_exe(xml: &str, exe: &str) -> bool {
-    task_command(xml).is_some_and(|c| c.to_lowercase() == exe.to_lowercase())
+    !task_disabled(xml) && task_command(xml).is_some_and(|c| c.to_lowercase() == exe.to_lowercase())
 }
 
 #[cfg(test)]
@@ -265,6 +278,27 @@ mod tests {
                 !task_runs_exe(&xml_with(&exec(other)), INSTALLED),
                 "{other}"
             );
+        }
+    }
+
+    /// 使用者在工作排程器中停用工作時，登入時不會啟動，不可顯示為已啟用。
+    #[test]
+    fn disabled_task_does_not_match() {
+        let enabled = task_xml(INSTALLED, r"PC\alice");
+        let setting = "<Enabled>true</Enabled>\n  </Settings>";
+        assert!(enabled.contains(setting));
+        for value in ["false", " false ", "0"] {
+            let disabled = enabled.replace(
+                setting,
+                &format!("<Enabled>{value}</Enabled>\n  </Settings>"),
+            );
+            assert!(!task_runs_exe(&disabled, INSTALLED), "{value}");
+        }
+        // 工作排程器會省略預設值；其他區段的 Enabled 不代表工作本身
+        let trigger = "<Triggers><LogonTrigger><Enabled>false</Enabled></LogonTrigger></Triggers>";
+        for settings in ["", "<Settings></Settings>"] {
+            let xml = format!("{trigger}{settings}{}", xml_with(&exec(INSTALLED)));
+            assert!(task_runs_exe(&xml, INSTALLED), "{xml}");
         }
     }
 
