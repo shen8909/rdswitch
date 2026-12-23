@@ -26,6 +26,8 @@ pub trait AccountSource {
 pub struct Desktop<Id> {
     pub account: Id,
     pub elevated: bool,
+    /// 整台電腦停用了 UAC，而且這個權杖沒有權限分離。
+    pub uac_disabled: bool,
 }
 
 impl<Id> Desktop<Id> {
@@ -33,10 +35,11 @@ impl<Id> Desktop<Id> {
     ///
     /// 登入時由系統啟動的檔案總管是一般權限。已提升的檔案總管可能是有人在 UAC 輸入另一個
     /// 管理員之後，由已提升的程式重新啟動的，它的帳號就是那個管理員：拿來比對會把別人當成
-    /// 登入者。停用 UAC 或以內建 Administrator 登入時，桌面本來就是已提升的，和前一種情況
-    /// 無法分辨，所以同樣不採用；這只影響連工作階段紀錄都查不到的時候。
+    /// 登入者。停用 UAC 的電腦例外：桌面本來就是已提升的，也沒有 UAC 可以輸入另一個帳號。
+    /// 以內建 Administrator 登入時桌面同樣是已提升的，但 UAC 仍在，和前一種情況無法分辨，
+    /// 所以不採用；這只影響連工作階段紀錄都查不到的時候。
     fn signed_in(self) -> io::Result<Id> {
-        if self.elevated {
+        if self.elevated && !self.uac_disabled {
             Err(io::Error::other("the desktop shell is elevated"))
         } else {
             Ok(self.account)
@@ -279,6 +282,7 @@ mod tests {
         session: Option<u32>,
         desktop: Option<u32>,
         elevated_desktop: bool,
+        uac_disabled: bool,
     }
 
     fn answer(id: Option<u32>, what: &str) -> io::Result<u32> {
@@ -297,6 +301,7 @@ mod tests {
             Ok(Desktop {
                 account: answer(self.desktop, "desktop")?,
                 elevated: self.elevated_desktop,
+                uac_disabled: self.uac_disabled,
             })
         }
     }
@@ -310,6 +315,7 @@ mod tests {
             session,
             desktop,
             elevated_desktop: false,
+            uac_disabled: false,
         })
     }
 
@@ -352,6 +358,7 @@ mod tests {
                 session: None,
                 desktop,
                 elevated_desktop: true,
+                uac_disabled: false,
             };
             let r = relation(&source);
             assert!(matches!(r, Relation::Unknown(_)), "{r:?}");
@@ -359,6 +366,22 @@ mod tests {
             // 工作階段紀錄查得到時不需要桌面，不受影響
             source.session = B;
             assert_eq!(relation(&source), Relation::Same);
+        }
+    }
+
+    /// 停用 UAC 時桌面一定是已提升的：查不到工作階段帳號的 SID 也不可誤擋同一個帳號，
+    /// 不同的帳號仍要分得出來。
+    #[test]
+    fn elevated_desktop_is_trusted_when_uac_is_disabled() {
+        for (process, expected) in [(A, Relation::Same), (B, Relation::Other)] {
+            let source = Fake {
+                process,
+                session: None,
+                desktop: A,
+                elevated_desktop: true,
+                uac_disabled: true,
+            };
+            assert_eq!(relation(&source), expected);
         }
     }
 

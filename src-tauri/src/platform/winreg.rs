@@ -5,7 +5,8 @@ use std::io;
 use std::ptr::null_mut;
 use windows_sys::Win32::Foundation::ERROR_SUCCESS;
 use windows_sys::Win32::System::Registry::{
-    RegGetValueW, HKEY_LOCAL_MACHINE, RRF_NOEXPAND, RRF_RT_REG_EXPAND_SZ, RRF_RT_REG_SZ,
+    RegGetValueW, HKEY_LOCAL_MACHINE, RRF_NOEXPAND, RRF_RT_REG_DWORD, RRF_RT_REG_EXPAND_SZ,
+    RRF_RT_REG_SZ,
 };
 
 /// 值的長度上限（UTF-16 單位）。Windows 路徑最長 32767；超過時 API 回報錯誤，不會截斷。
@@ -41,6 +42,30 @@ pub fn hklm_string(subkey: &str, value: &str) -> io::Result<String> {
     String::from_utf16(text).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
 }
 
+/// 讀取 HKLM 底下的整數值（REG_DWORD）；型別不符或不存在都是錯誤。
+pub fn hklm_dword(subkey: &str, value: &str) -> io::Result<u32> {
+    let subkey = wide(subkey)?;
+    let value = wide(value)?;
+    let mut data = 0u32;
+    let mut bytes = size_of::<u32>() as u32;
+    // SAFETY: 兩個名稱都以 NUL 結尾；data 可寫入 bytes 個位元組，API 不會寫超過這個長度。
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            subkey.as_ptr(),
+            value.as_ptr(),
+            RRF_RT_REG_DWORD,
+            null_mut(),
+            (&raw mut data).cast(),
+            &mut bytes,
+        )
+    };
+    if status != ERROR_SUCCESS {
+        return Err(io::Error::from_raw_os_error(status as i32));
+    }
+    Ok(data)
+}
+
 /// 轉成以 NUL 結尾的 UTF-16；內含 NUL 會被 API 截斷成別的名稱，因此拒絕。
 fn wide(s: &str) -> io::Result<Vec<u16>> {
     if s.contains('\0') {
@@ -55,6 +80,14 @@ mod tests {
     use super::*;
 
     const NT: &str = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion";
+
+    #[test]
+    fn reads_an_integer_value_of_the_right_type_only() {
+        assert!(hklm_dword(NT, "CurrentMajorVersionNumber").unwrap() >= 10);
+        assert!(hklm_dword(NT, "ProductName").is_err()); // 字串
+        let missing = hklm_dword(NT, "rdswitch-no-such-value").unwrap_err();
+        assert_eq!(missing.kind(), io::ErrorKind::NotFound);
+    }
 
     #[test]
     fn reads_a_string_value() {

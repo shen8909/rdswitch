@@ -6,17 +6,17 @@
 //!    這是系統記錄的登入者，不受桌面上執行的程式影響。
 //! 2. 桌面 shell（檔案總管）的權杖。文件說明遠端桌面服務沒有執行時 WTS 查詢會失敗，
 //!    網域帳號離線時也可能無法由名稱查到 SID，這時才使用，避免誤擋同一個帳號。
-//!    已提升的 shell 不能代表登入者，由 `crate::account` 排除。
+//!    已提升的 shell 除非是停用了 UAC，否則不能代表登入者，由 `crate::account` 排除。
 
 use super::winlaunch::{self, LaunchError};
-use super::winproc;
+use super::{winproc, winreg};
 use crate::account::{AccountSource, Desktop};
 use std::io;
 use std::os::windows::io::{AsRawHandle, OwnedHandle};
 use std::ptr::{null, null_mut};
 use windows_sys::Win32::Security::{
-    GetTokenInformation, LookupAccountNameW, SidTypeUser, TokenUser, SECURITY_MAX_SID_SIZE,
-    TOKEN_USER,
+    GetTokenInformation, LookupAccountNameW, SidTypeUser, TokenElevationTypeDefault, TokenUser,
+    SECURITY_MAX_SID_SIZE, TOKEN_USER,
 };
 use windows_sys::Win32::System::RemoteDesktop::{
     WTSDomainName, WTSFreeMemory, WTSQuerySessionInformationW, WTSUserName,
@@ -67,8 +67,23 @@ impl AccountSource for CurrentSession {
         Ok(Desktop {
             account: token_user(&token)?,
             elevated: winproc::token_is_elevated(&token)?,
+            uac_disabled: uac_is_off(uac_setting())
+                && winproc::token_elevation_type(&token)? == TokenElevationTypeDefault,
         })
     }
+}
+
+/// 系統的 UAC 開關（只有管理員能更改）。
+fn uac_setting() -> io::Result<u32> {
+    winreg::hklm_dword(
+        r"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System",
+        "EnableLUA",
+    )
+}
+
+/// 只有明確設為 0 才是停用；沒有這個值或讀不到時視為啟用。
+fn uac_is_off(setting: io::Result<u32>) -> bool {
+    matches!(setting, Ok(0))
 }
 
 /// 登入這個工作階段的帳號（`DOMAIN\user`）；沒有人登入時是錯誤。只讀取本機的紀錄，不連線到網域。
@@ -255,6 +270,14 @@ mod tests {
     fn not_a_token_is_an_error() {
         let file = std::fs::File::open(std::env::current_exe().unwrap()).unwrap();
         assert!(token_user(&OwnedHandle::from(file)).is_err());
+    }
+
+    #[test]
+    fn uac_counts_as_disabled_only_when_explicitly_turned_off() {
+        assert!(uac_is_off(Ok(0)));
+        assert!(!uac_is_off(Ok(1)));
+        assert!(!uac_is_off(Err(io::ErrorKind::NotFound.into())));
+        assert!(!uac_is_off(Err(io::ErrorKind::PermissionDenied.into())));
     }
 
     /// 在真實的工作階段執行：SID 比對的結果要與帳號名稱一致（同帳號不可誤判成不同）。
