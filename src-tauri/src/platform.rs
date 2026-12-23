@@ -1133,14 +1133,18 @@ static UPDATE_STAGING: std::sync::Mutex<()> = std::sync::Mutex::new(());
 /// 啟動已驗證簽章的更新安裝檔。成功後呼叫端必須立刻結束本程式，安裝程式才能替換檔案。
 #[cfg(windows)]
 pub fn launch_update_installer(installer: &[u8], start_minimized: bool) -> Result<(), String> {
-    use winupdate::{installer_command, Stage, StageError};
+    use winupdate::{installer_command, OriginalTemp, Stage, StageError};
     let _guard = UPDATE_STAGING.lock().unwrap_or_else(|e| e.into_inner());
+    let original_temp = OriginalTemp::read(&|name| env::var_os(name))
+        .map_err(|name| trf("err.update_invalid_temp", &[("name", name)]))?;
     let unsafe_staging =
         |path: &str, e: &str| trf("err.update_unsafe_staging", &[("path", path), ("err", e)]);
     let dir = update_staging_dir().map_err(|e| unsafe_staging("Program Files", &e))?;
     Stage::new(&dir)
-        .run(installer, &mut |path| {
-            installer_command(path, start_minimized).spawn().map(|_| ())
+        .run(installer, &mut |staged| {
+            installer_command(staged, &original_temp, start_minimized)
+                .spawn()
+                .map(|_| ())
         })
         .map_err(|e| match e {
             StageError::Prepare(e) => unsafe_staging(&dir.display().to_string(), &e.to_string()),
