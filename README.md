@@ -65,6 +65,8 @@ When switching a portable / no-service RustDesk on Windows, the app reopens Rust
 
 Because that task runs the app with the highest privileges at every logon, the app only creates it when it is installed under `Program Files`, where regular users cannot replace the executable. The Windows installer therefore installs per machine (`Program Files`) in releases after 0.1.3. **If you installed 0.1.3 or earlier** (a per-user install under `%LOCALAPPDATA%`), "Start at login" is refused there: uninstall that version and install the new one; your profiles and settings in `%APPDATA%\rdswitch` are kept. A task left behind by the old version still points to the old location, so the new version shows "Start at login" as off, together with a warning and a button that removes the old task; turning the option on also replaces it. The task also runs on battery power and has no time limit; tasks created by 0.2.0 or earlier stop when the laptop is unplugged and after 72 hours, so turn the option off and on once to update them.
 
+On Windows, the app also applies the same rules to **its own install location** every time it starts (the executable, the DLLs in its folder, and every folder above). If someone other than an administrator could change any of these, or if this cannot be confirmed, the app explains why, writes it to the log and exits, because other programs could gain administrator rights by replacing its files. The default `Program Files` location passes; only an install into a custom folder can be affected, and updates keep using that folder. If this happens, run the installer again, change the folder to `C:\Program Files\rdswitch` (the installer fills in the previous location), then delete `rdswitch.exe` and `uninstall.exe` from the previous location; your profiles and settings are kept. The check has one limit: Windows loads some DLLs before the program itself starts, so a malicious DLL already placed in the install folder may run first, and the check cannot stop it.
+
 The settings that are switched: `custom-rendezvous-server`, `relay-server`, `api-server` and `key`. A backup of the previous config is written to the app data folder before every change.
 
 Each call to RustDesk may take at most 15 seconds. If RustDesk stops responding, the app ends that call, restores the previous settings and shows the reason. On Linux, an unanswered password prompt is cancelled after 5 minutes.
@@ -141,6 +143,8 @@ node scripts/check-i18n.mjs      # front-end translation consistency
 node scripts/check-version.mjs   # the five version numbers must agree
 npm run tauri build               # installers: nsis, dmg, deb/rpm/AppImage
 ```
+
+On Windows, release builds refuse to run from a folder regular users can write to, including `src-tauri\target\release`; to try a release build, install it under `Program Files`. Debug builds (`npm run tauri dev`, `cargo run`) skip this check.
 
 `cargo test` never touches a real RustDesk installation. The end-to-end checks below **temporarily change your real RustDesk settings** and need administrator/root:
 

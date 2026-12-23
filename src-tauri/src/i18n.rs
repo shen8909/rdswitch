@@ -364,6 +364,15 @@ const TABLE: &[(&str, [&str; 4])] = &[
     ("trust.unknown_entry", ["含有無法判讀的權限設定", "it has a permission entry that cannot be interpreted", "含有无法解读的权限设置", "解釈できないアクセス許可の設定が含まれています"]),
     ("trust.unreadable", ["無法確認權限：{err}", "its permissions could not be checked: {err}", "无法确认权限：{err}", "アクセス許可を確認できません：{err}"]),
     (
+        "err.unsafe_install",
+        [
+            "無法確認 rdswitch 的安裝位置只有系統管理員能更改，因此沒有啟動。\n\n程式：{exe}\n有問題的位置：{path}\n原因：{reason}\n\nrdswitch 以系統管理員權限執行，其他程式若能更改這裡的檔案，就能藉此取得系統管理員權限。\n\n處理方式：重新執行 rdswitch 的安裝程式，在選擇資料夾時改成\n{folder}\n安裝程式會先帶出原本的位置，請記得更改。安裝完成後，請刪除原本位置的 rdswitch.exe 與 uninstall.exe。伺服器清單與設定會保留。\n\n如果已經安裝在這個資料夾，請修正上述位置的權限後再試。",
+            "rdswitch did not start because it could not confirm that only administrators can change the location it is installed in.\n\nProgram: {exe}\nUnsafe location: {path}\nReason: {reason}\n\nrdswitch runs with administrator privileges, so any program that can change the files here could gain them too.\n\nWhat to do: run the rdswitch installer again and change the destination folder to\n{folder}\nThe installer fills in the previous location, so make sure to change it. After installing, delete rdswitch.exe and uninstall.exe from the previous location. Your servers and settings are kept.\n\nIf rdswitch is already installed in this folder, correct the permissions of the location above and try again.",
+            "无法确认 rdswitch 的安装位置只有系统管理员能更改，因此没有启动。\n\n程序：{exe}\n有问题的位置：{path}\n原因：{reason}\n\nrdswitch 以管理员权限运行，其他程序如果能更改这里的文件，就能借此获得管理员权限。\n\n处理方法：重新运行 rdswitch 的安装程序，在选择文件夹时改为\n{folder}\n安装程序会先填入原来的位置，请记得更改。安装完成后，请删除原来位置的 rdswitch.exe 和 uninstall.exe。服务器列表和设置会保留。\n\n如果已经安装在这个文件夹，请修正上述位置的权限后再试。",
+            "rdswitch のインストール先を変更できるのが管理者だけであることを確認できないため、起動しませんでした。\n\nプログラム：{exe}\n問題のある場所：{path}\n理由：{reason}\n\nrdswitch は管理者権限で実行されるため、ここにあるファイルを変更できるプログラムは管理者権限を取得できてしまいます。\n\n対処方法：rdswitch のインストーラーをもう一度実行し、インストール先フォルダーを次の場所に変更してください\n{folder}\nインストーラーには以前の場所が入力されているので、必ず変更してください。インストール後、以前の場所にある rdswitch.exe と uninstall.exe を削除してください。サーバーの一覧と設定は保持されます。\n\nすでにこのフォルダーにインストールしている場合は、上記の場所のアクセス許可を修正してから再度お試しください。",
+        ],
+    ),
+    (
         "err.mismatch",
         [
             "切換後讀回的 {field} 為「{now}」，與預期「{expected}」不符",
@@ -592,6 +601,7 @@ mod tests {
             "trust.no_acl",
             "trust.unknown_entry",
             "trust.unreadable",
+            "err.unsafe_install",
         ] {
             assert!(TABLE.iter().any(|(k, _)| *k == key), "缺少鍵：{key}");
         }

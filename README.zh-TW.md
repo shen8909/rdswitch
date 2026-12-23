@@ -65,6 +65,8 @@ Windows 上切換免安裝／無服務的 RustDesk 時，本程式會以**桌面
 
 這個排程會在每次登入時以最高權限執行本程式，因此只有當本程式安裝在 `Program Files`（一般使用者無法替換執行檔）時才會建立。Windows 安裝檔在 0.1.3 之後的版本改為安裝到 `Program Files`（perMachine）。**若你安裝的是 0.1.3 或更早的版本**（每位使用者各自安裝在 `%LOCALAPPDATA%`），在那個位置會被拒絕開啟「開機自動啟動」：請先解除安裝舊版，再安裝新版；`%APPDATA%\rdswitch` 內的 profile 與設定會保留。舊版留下的排程仍指向舊位置，因此新版會顯示「開機自動啟動」未啟用，並在主視窗顯示警告與移除按鈕；重新開啟也會覆蓋舊的排程。排程在使用電池時也會啟動，且沒有執行時間上限；0.2.0 或更早版本建立的排程會在拔掉電源時或執行 72 小時後結束程式，請將此選項關閉再開啟一次以更新。
 
+Windows 上每次啟動時，本程式也會以相同的規則檢查**自己的安裝位置**（執行檔、同一資料夾的 DLL 與每一層上層資料夾）。非系統管理員可以更改其中任何一個，或無法確認時，本程式會說明原因、寫入日誌並結束，因為其他程式可以藉由替換檔案取得系統管理員權限。預設的 `Program Files` 會通過；只有在安裝時自訂到其他位置才可能受影響，而更新會沿用自訂的位置。遇到時請重新執行安裝程式，把資料夾改成 `C:\Program Files\rdswitch`（安裝程式會先帶出原本的位置），再刪除原本位置的 `rdswitch.exe` 與 `uninstall.exe`；profile 與設定會保留。這個檢查有一個限制：Windows 在程式開始執行之前就會先載入一部分 DLL，已經被放在安裝資料夾的惡意 DLL 可能更早執行，這個檢查擋不住。
+
 切換的設定：`custom-rendezvous-server`、`relay-server`、`api-server`、`key`。每次變更前都會把原本的設定備份到本程式的資料夾。
 
 每次呼叫 RustDesk 最多等 15 秒。RustDesk 沒有回應時，本程式會結束那次呼叫、還原成原本的設定，並顯示原因。Linux 的系統密碼視窗若 5 分鐘沒有回應，也會取消切換。
@@ -141,6 +143,8 @@ node scripts/check-i18n.mjs      # 前端翻譯字典的一致性
 node scripts/check-version.mjs   # 五個檔案的版本號必須一致
 npm run tauri build               # 產生安裝檔：nsis、dmg、deb/rpm/AppImage
 ```
+
+Windows 的 release 版會拒絕從一般使用者可寫入的資料夾執行，包含 `src-tauri\target\release`；要試用 release 版請安裝到 `Program Files`。debug 版（`npm run tauri dev`、`cargo run`）不做這個檢查。
 
 一般的 `cargo test` 不會碰真實的 RustDesk。下面的端到端驗證**會暫時改動真實的 RustDesk 設定**，且需要系統管理員／root：
 

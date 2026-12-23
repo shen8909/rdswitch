@@ -642,6 +642,8 @@ pub fn run() {
     i18n::set(i18n::resolve(
         &settings::load().unwrap_or_default().language,
     ));
+    // 必須在建立視窗、載入 WebView 等其他動作之前；只有說明要用的語言先準備好
+    platform::refuse_unsafe_install();
     // single-instance 必須最先註冊：再次啟動時直接叫出既有視窗
     #[allow(unused_mut)] // Windows 不註冊 autostart plugin，不會重新指派
     let mut builder = tauri::Builder::default()

@@ -629,6 +629,13 @@ mod tests {
         }
     }
 
+    /// 本程式啟動時檢查自己：執行中的執行檔也能開啟並檢查，不會因為共用模式而失敗。
+    #[test]
+    fn a_running_executable_can_be_checked() {
+        let exe = std::env::current_exe().unwrap();
+        verify_with(&exe, &accept).unwrap();
+    }
+
     /// data 裡指回自己的 junction 不可造成無限走訪，也不可跟隨。
     #[test]
     fn a_link_inside_the_loaded_content_is_refused() {
