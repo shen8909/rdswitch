@@ -8,7 +8,7 @@
 //!
 //! 安裝程式自己也會把外掛 DLL 等檔案解壓到 %TEMP% 再載入，所以啟動時只在它的環境裡把
 //! TEMP、TMP 指向同樣受保護的子資料夾；原值另外傳入，由安裝掛鉤（windows/hooks.nsh）
-//! 在重新啟動本程式之前還原。
+//! 在重新啟動本程式之前還原。重新啟動也由掛鉤直接建立行程，理由與上面的 ShellExecuteW 相同。
 //!
 //! 任何一步失敗都中止更新，沒有退回使用者 %TEMP% 的路徑。
 
@@ -79,6 +79,33 @@ fn temp_path(value: &OsStr) -> Option<&str> {
         .chars()
         .any(|c| c.is_control() || matches!(c, '"' | '<' | '>' | '|' | '?' | '*'));
     (absolute && clean && s.encode_utf16().count() <= MAX_TEMP_LEN).then_some(s)
+}
+
+/// 本程式的 TEMP 或 TMP 是否位於 `dir` 之內；是的話回傳變數名稱。
+///
+/// 正常情況下安裝掛鉤已經還原。還原失敗時，`dir` 裡的暫存資料夾就是本程式正在使用的，
+/// 不可清除，也不可當成原值再交給下一個安裝程式。
+pub fn temp_inside(dir: &Path, var: &dyn Fn(&str) -> Option<OsString>) -> Option<&'static str> {
+    TEMP_VARS
+        .iter()
+        .map(|(name, _)| *name)
+        .find(|name| var(name).is_some_and(|v| !v.is_empty() && is_inside(Path::new(&v), dir)))
+}
+
+/// 先比對字面（路徑可能還不存在），再比對真正的位置（8.3 短檔名、連結、`..`）。
+/// Windows 的路徑不分大小寫。
+fn is_inside(path: &Path, dir: &Path) -> bool {
+    let lower = |p: &Path| PathBuf::from(p.to_string_lossy().to_lowercase());
+    if lower(path).starts_with(lower(dir)) {
+        return true;
+    }
+    let Ok(dir) = fs::canonicalize(dir) else {
+        return false; // 資料夾不存在，裡面沒有使用中的東西
+    };
+    // 路徑本身可能已被刪除，改看最接近的上層
+    path.ancestors()
+        .find_map(|p| fs::canonicalize(p).ok())
+        .is_some_and(|p| p.starts_with(&dir))
 }
 
 /// 安裝檔的暫存位置。安全檢查由外部注入，方便在一般權限下測試。
@@ -492,6 +519,78 @@ mod tests {
         assert!(!dir.exists());
     }
 
+    /// 真的有行程從安裝檔執行中：清除必須失敗，且不可動到它的暫存檔。
+    #[test]
+    fn a_running_installer_keeps_its_temp_directory() {
+        let t = TestDir::new("running");
+        let dir = t.stage();
+        let ping = PathBuf::from(std::env::var_os("SystemRoot").unwrap())
+            .join("System32")
+            .join("ping.exe");
+        let stage = accepting(&dir);
+        let mut child = None;
+        stage
+            .run(&fs::read(ping).unwrap(), &mut |staged| {
+                child = Some(
+                    Command::new(&staged.installer)
+                        .args(["-n", "60", "127.0.0.1"])
+                        .stdout(Stdio::null())
+                        .spawn()?,
+                );
+                Ok(())
+            })
+            .unwrap();
+        let mut child = child.unwrap();
+        let in_use = dir.join(TEMP_NAME).join("System.dll");
+        fs::write(&in_use, b"x").unwrap();
+
+        let cleaned = stage.clean();
+        let rerun = stage.run(DATA, &mut |_| Ok(()));
+        let running = child.try_wait().unwrap().is_none();
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(running, "檢查期間行程必須還在執行");
+        assert!(cleaned.is_err());
+        assert!(matches!(rerun, Err(StageError::Prepare(_))), "{rerun:?}");
+        assert!(in_use.exists());
+
+        stage.clean().unwrap();
+        assert!(!dir.exists());
+    }
+
+    #[test]
+    fn own_temp_inside_the_staging_directory_is_detected() {
+        let t = TestDir::new("own-temp");
+        let dir = t.stage();
+        let temp = dir.join(TEMP_NAME);
+        let check = |temp: Option<&Path>, tmp: Option<&Path>| {
+            temp_inside(&dir, &|name| match name {
+                "TEMP" => temp.map(Into::into),
+                "TMP" => tmp.map(Into::into),
+                other => panic!("不應該讀取 {other}"),
+            })
+        };
+        let outside = t.0.join("stage-other");
+        let upper = PathBuf::from(temp.to_str().unwrap().to_uppercase());
+        // 資料夾不存在時只比對字面
+        assert_eq!(check(Some(&outside), None), None);
+        assert_eq!(check(Some(&upper), None), Some("TEMP"));
+
+        fs::create_dir_all(&temp).unwrap();
+        fs::create_dir(&outside).unwrap();
+        let link = t.0.join("link");
+        junction(&link, &temp);
+        assert_eq!(check(None, None), None);
+        assert_eq!(check(Some(Path::new("")), Some(&outside)), None);
+        assert_eq!(check(Some(&t.0), Some(&outside)), None);
+        assert_eq!(check(Some(&outside), Some(&temp)), Some("TMP"));
+        assert_eq!(check(Some(&dir), None), Some("TEMP"));
+        assert_eq!(check(Some(&link), None), Some("TEMP"));
+        assert_eq!(check(Some(&link.join("deleted")), None), Some("TEMP"));
+        let dotted = outside.join("..").join("stage").join(TEMP_NAME);
+        assert_eq!(check(Some(&dotted), None), Some("TEMP"));
+    }
+
     /// 真的從暫存位置建立行程（用系統內建、只印出主機名稱的 hostname.exe 代替安裝檔）。
     #[test]
     fn the_staged_file_can_be_started_while_the_directory_is_held() {
@@ -672,5 +771,30 @@ mod tests {
         for line in code.iter().filter(|l| l.starts_with("System::Call")) {
             assert!(!line.replace("${NAME}", "").contains('$'), "{line}");
         }
+    }
+
+    /// 安裝程式已提升權限，啟動本程式不可經過 shell（會查詢使用者可改寫的 HKCU 檔案關聯）。
+    #[test]
+    fn the_installer_hook_starts_the_app_without_the_shell() {
+        let code: Vec<&str> = include_str!("../../windows/hooks.nsh")
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty() && !l.starts_with(';'))
+            .collect();
+        let position = |line: &str| {
+            code.iter()
+                .position(|l| *l == line)
+                .unwrap_or_else(|| panic!("缺少 {line}"))
+        };
+        for forbidden in ["ExecShell", "ShellExecute", "RunAsUser"] {
+            assert!(!code.iter().any(|l| l.contains(forbidden)), "{forbidden}");
+        }
+        position(r#"Exec '"$INSTDIR\${MAINBINARYNAME}.exe" ${ARGS}'"#);
+        position("!define /redef MUI_FINISHPAGE_RUN_FUNCTION RdswitchRunFromFinishPage");
+        // 先還原環境，再停用範本的重新啟動，最後才啟動
+        let restored = position("!insertmacro RDSWITCH_RESTORE_ENV TMP");
+        let disabled = position(r#"StrCpy $CMDLINE """#);
+        let started = position(r#"!insertmacro RDSWITCH_RUN_APP "$R9""#);
+        assert!(restored < disabled && disabled < started);
     }
 }
