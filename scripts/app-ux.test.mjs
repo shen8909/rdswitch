@@ -232,6 +232,118 @@ test("切換失敗訊息或指令本身失敗都會解除停用", async () => {
   assert.ok(broken.$("toast").textContent.includes("ipc"));
 });
 
+/** 開啟指定列的「更多」選單並按下其中一項。 */
+async function chooseMenu(app, name, item) {
+  const opener = app.button(name, "more");
+  opener.focus();
+  await app.click(opener);
+  const choice = app.$("menu").querySelector(`[data-m="${item}"]`);
+  choice.dataset.m = item;
+  await app.$("menu").listeners.click({ target: { closest: () => choice } });
+  await flush();
+  return opener;
+}
+
+test("從選單開啟編輯前焦點先回到開啟按鈕，關閉對話框才回得去", async () => {
+  const app = await boot();
+  let focusedAtOpen = null;
+  app.$("dlg").showModal = () => (focusedAtOpen = app.doc.activeElement);
+  app.$("f-name").select = () => {};
+  const opener = await chooseMenu(app, "b", "edit");
+  assert.equal(focusedAtOpen, opener);
+});
+
+test("刪除後原本那一列不在了，焦點移到「新增」", async () => {
+  const app = await boot();
+  app.$("groups").writes = 0;
+  const opener = app.button("b", "more");
+  opener.focus();
+  await app.click(opener);
+  const del = app.$("menu").querySelector('[data-m="del"]');
+  del.dataset.m = "del";
+  const press = () => app.$("menu").listeners.click({ target: { closest: () => del } });
+  await press(); // 第一次只進入確認狀態
+  await app.setState({});
+  await press();
+  await app.setState({ profiles: [profile("a", "a.example:21116", { active: true })] });
+  assert.equal(app.doc.activeElement, app.$("add"));
+});
+
+test("「檢查更新」停用期間焦點掉到 body，完成後接回按鈕", async () => {
+  const app = await boot({
+    check_update: () => {
+      app.doc.activeElement = app.doc.body; // 模擬瀏覽器讓停用中的按鈕失焦
+      return { state: "uptodate" };
+    },
+  });
+  app.doc.body = {};
+  await app.$("check-update").onclick();
+  assert.equal(app.doc.activeElement, app.$("check-update"));
+});
+
+test("按「稍後」橫幅消失，焦點移到「新增」", async () => {
+  const app = await boot();
+  await app.setState({ update: { version: "9.9.9", current: "0.0.0", notes: null } });
+  app.$("upd-later").onclick();
+  assert.equal(app.$("update-bar").hidden, true);
+  assert.equal(app.doc.activeElement, app.$("add"));
+});
+
+test("儲存失敗與設定失敗的錯誤訊息會捲到看得到的地方", async () => {
+  const fail = () => Promise.reject(new Error("boom"));
+  const app = await boot({ save_profile: fail, set_autostart: fail });
+  const scrolled = [];
+  for (const id of ["dlg-err", "set-err"]) app.$(id).scrollIntoView = () => scrolled.push(id);
+  app.$("f-name").value = "x";
+  await app.$("form").listeners.submit({ preventDefault() {}, submitter: null });
+  await app.$("autostart").listeners.change({ target: { checked: true } });
+  assert.deepEqual(scrolled, ["dlg-err", "set-err"]);
+});
+
+/** 回傳樣式表中某個選擇器第一次出現的宣告區塊。 */
+function cssBlock(css, selector) {
+  const at = css.indexOf(`\n${selector} {`);
+  assert.ok(at >= 0, `找不到 ${selector}`);
+  return css.slice(at, css.indexOf("}", at));
+}
+
+test("可點的控制項至少 44x44", () => {
+  const css = read("src/style.css");
+  const px = (selector, prop) => Number(new RegExp(`[^-]${prop}: (\\d+)px`).exec(cssBlock(css, selector))?.[1] ?? 0);
+  for (const selector of [".btn", ".icon-btn", ".star", ".more, .more-ph"]) {
+    assert.ok(px(selector, "min-width") >= 44, `${selector} 寬度不足`);
+    assert.ok(px(selector, "min-height") >= 44, `${selector} 高度不足`);
+  }
+  for (const selector of [".menu button", ".select", ".field input, .field textarea", ".upd-notes summary"]) {
+    assert.ok(px(selector, "min-height") >= 44, `${selector} 高度不足`);
+  }
+});
+
+test("文字與輸入框邊框的對比（淺色與深色）", () => {
+  const css = read("src/style.css");
+  const luminance = (hex) => {
+    const [r, g, b] = [1, 3, 5]
+      .map((i) => parseInt(hex.slice(i, i + 2), 16) / 255)
+      .map((v) => (v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4));
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+  };
+  const ratio = (a, b) => {
+    const [hi, lo] = [luminance(a), luminance(b)].sort((x, y) => y - x);
+    return (hi + 0.05) / (lo + 0.05);
+  };
+  const values = (name) => [...css.matchAll(new RegExp(`--${name}: (#[0-9a-f]{6})`, "g"))].map((m) => m[1]);
+  const mix = (top, bottom, a) =>
+    "#" + [1, 3, 5].map((i) => Math.round(parseInt(top.slice(i, i + 2), 16) * a + parseInt(bottom.slice(i, i + 2), 16) * (1 - a)).toString(16).padStart(2, "0")).join("");
+  for (const i of [0, 1]) {
+    const of = (name) => values(name)[i];
+    // 使用中那一列的底色是 --ok-bg 以 38% 疊在 --card 上
+    const inUseRow = mix(of("ok-bg"), of("card"), 0.38);
+    assert.ok(ratio(of("mute"), inUseRow) >= 4.5, "使用中列的次要文字");
+    assert.ok(ratio(of("danger"), of("hover")) >= 4.5, "選單「刪除」的滑過底色");
+    for (const ground of ["card", "bg"]) assert.ok(ratio(of("field-line"), of(ground)) >= 3, `輸入框邊框對 --${ground}`);
+  }
+});
+
 test("開關關閉狀態的非文字對比至少 3:1（淺色與深色）", () => {
   const css = read("src/style.css");
   const luminance = (hex) => {

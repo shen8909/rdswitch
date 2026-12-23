@@ -6,7 +6,7 @@ use crate::autostart::TaskStatus;
 use crate::elevate;
 use crate::i18n::{tr, trf};
 use crate::switch::{self, ReadError};
-#[cfg(all(unix, not(target_os = "macos")))]
+#[cfg(unix)]
 use crate::trust;
 use std::collections::HashMap;
 use std::env;
@@ -17,6 +17,14 @@ use std::time::{Duration, Instant};
 // 除了讀取 /proc 的部分，所有平台都編譯以便測試；實際只在 Linux 使用
 #[cfg_attr(any(windows, target_os = "macos"), allow(dead_code))]
 mod linuxgui;
+#[cfg(all(unix, not(target_os = "macos")))]
+mod linuxupdate;
+// Linux 也編譯它來測試由 root 執行的腳本；實際只在 macOS 使用
+#[cfg(any(target_os = "macos", all(test, unix)))]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+mod macupdate;
+#[cfg(unix)]
+mod rootstep;
 pub mod securefs;
 #[cfg(windows)]
 mod winacl;
@@ -826,7 +834,7 @@ fn unix_realpath(p: &std::path::Path) -> std::io::Result<PathBuf> {
 }
 
 /// 不跟隨 symlink 取得檔案的種類、擁有者與權限，交給 trust 模組判斷。
-#[cfg(all(unix, not(target_os = "macos")))]
+#[cfg(unix)]
 fn unix_lstat(p: &std::path::Path) -> std::io::Result<trust::NodeFacts> {
     use std::os::unix::fs::MetadataExt;
     let m = std::fs::symlink_metadata(p)?;
@@ -843,6 +851,7 @@ fn unix_lstat(p: &std::path::Path) -> std::io::Result<trust::NodeFacts> {
     Ok(trust::NodeFacts {
         kind,
         uid: m.uid(),
+        gid: m.gid(),
         mode: m.mode(),
     })
 }
@@ -1356,6 +1365,74 @@ pub fn set_autostart(on: bool) -> Result<(), String> {
             &[("err", String::from_utf8_lossy(&out.stderr).trim())],
         ))
     }
+}
+
+/// 更新時由 root 執行的步驟失敗，轉成使用者看得懂的訊息。
+#[cfg(unix)]
+fn root_step_error(e: rootstep::RootStepError) -> String {
+    use rootstep::RootStepError as E;
+    match e {
+        E::Cancelled => tr("err.elevate_cancelled"),
+        E::Tampered => tr("err.update_tampered"),
+        E::Start(e) => trf("err.update_launch", &[("err", &e.to_string())]),
+        E::Failed { status, stderr } => trf(
+            "err.elevate_failed",
+            &[("status", &status), ("err", &stderr)],
+        ),
+    }
+}
+
+/// 這份安裝能否自動更新；不能時說明原因與手動下載的位置（`download_page`）。下載前先呼叫。
+pub fn ensure_update_supported(download_page: &str) -> Result<(), String> {
+    #[cfg(all(unix, not(target_os = "macos")))]
+    if linuxupdate::Package::current().is_some() && !can_elevate_on_demand() {
+        return Err(trf("err.update_no_pkexec", &[("url", download_page)]));
+    }
+    let _ = download_page;
+    Ok(())
+}
+
+/// 由 deb/rpm 安裝的程式：以 root 核對並安裝已驗證簽章的套件。
+/// 其他形式（AppImage）不需要提升權限，回傳 None，由呼叫端以更新外掛安裝。
+#[cfg(all(unix, not(target_os = "macos")))]
+pub fn install_update_package(data: &[u8]) -> Option<Result<(), String>> {
+    let package = linuxupdate::Package::current()?;
+    Some(linuxupdate::install(package, data, PKEXEC, SH).map_err(root_step_error))
+}
+
+/// 以已驗證簽章的 .app.tar.gz 替換執行中的 App；需要授權時由 root 核對並安裝。
+#[cfg(target_os = "macos")]
+pub fn install_app_update(archive: &[u8], download_page: &str) -> Result<(), String> {
+    use macupdate::MacUpdateError as E;
+    let run = || {
+        let exe = env::current_exe()?.canonicalize()?;
+        let bundle = macupdate::bundle_of(&exe)?;
+        macupdate::install(bundle, archive, &env::temp_dir(), &|package, expected| {
+            crate::logging::info("updater", "替換 App 需要管理員授權，改由 root 核對並安裝");
+            let prompt = tr("update.auth_prompt");
+            macupdate::install_as_root(bundle, package, expected, &prompt, &unix_lstat)
+        })
+    };
+    let manual = |path: &std::path::Path, reason: &str| {
+        trf(
+            "err.update_location",
+            &[
+                ("path", &path.display().to_string()),
+                ("err", reason),
+                ("url", download_page),
+            ],
+        )
+    };
+    run().map_err(|e| match e {
+        E::NotInBundle(path) => manual(&path, "not inside an app"),
+        E::UnsafeLocation { path, reason } => manual(&path, &reason),
+        E::Io(e) => e.to_string(),
+        E::NotRestored(path) => trf(
+            "err.update_not_restored",
+            &[("path", &path.display().to_string())],
+        ),
+        E::RootStep(e) => root_step_error(e),
+    })
 }
 
 /// 更新安裝檔的暫存資料夾。放在 Program Files 底下，一般使用者無法事先建立或寫入；

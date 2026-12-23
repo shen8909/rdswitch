@@ -5,6 +5,7 @@
   --card: #f8f5f1;
   --line: #d6cec3;
   --switch-off: #857b6e; /* 對底色 3.50:1，白色圓鈕對軌道 4.15:1 */
+  --field-line: #857b6e; /* 輸入框與選單邊框，對 --card、--bg 皆 ≥ 3:1 */
   --hover: #ece7e0;
   --fg: #3b3733;
   --mute: #6d655d;
@@ -36,9 +37,10 @@
     --card: #34312d;
     --line: #46423c;
     --switch-off: #7f776c; /* 對底色 3.33:1，白色圓鈕對軌道 4.41:1 */
+    --field-line: #8a8276;
     --hover: #3b3833;
     --fg: #e9e3db;
-    --mute: #a89f95;
+    --mute: #ada49a;
     --acc: #8faec2;
     --acc-hover: #a3bdce;
     --on-acc: #1c2830;
@@ -88,20 +90,23 @@ button { cursor: pointer; }
 ::-webkit-scrollbar-corner { background: transparent; }
 
 /* ---- 版面：頂部工具列 / 狀態列 / 可捲動清單 ---- */
-.app { display: flex; flex-direction: column; height: 100vh; }
+/* 橫幅很多、視窗又矮時整頁可捲動，清單保有最小高度而不是被擠到看不見 */
+.app { display: flex; flex-direction: column; height: 100vh; overflow-y: auto; }
 .appbar {
   flex: none; display: flex; align-items: center; justify-content: space-between; gap: 12px;
-  padding: 10px 20px; background: var(--bar); border-bottom: 1px solid var(--line);
+  padding: 6px 20px; background: var(--bar); border-bottom: 1px solid var(--line);
 }
 h1 { font-size: 16px; margin: 0; font-weight: 650; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .appbar-actions { flex: none; display: flex; align-items: center; gap: 6px; }
-.content { flex: 1; overflow: auto; }
+.content { flex: 1; min-height: 11rem; overflow: auto; }
+/* 提示訊息固定在底部，多留捲動空間，最後幾列才不會一直被蓋住（錯誤訊息不會自動消失） */
+body:has(> #toast:not([hidden])) #groups { padding-bottom: 9rem; }
 .content > div, .statusbar, .warn { max-width: 760px; margin-left: auto; margin-right: auto; width: calc(100% - 40px); }
 .content > div { padding: 4px 0 24px; }
 
 .btn {
   display: inline-flex; align-items: center; justify-content: center; gap: 6px;
-  min-height: 34px; padding: 5px 14px;
+  min-width: 44px; min-height: 44px; padding: 5px 14px;
   background: var(--card); border: 1px solid var(--line); border-radius: 8px;
   transition: background-color .14s, border-color .14s, color .14s;
 }
@@ -112,7 +117,7 @@ h1 { font-size: 16px; margin: 0; font-weight: 650; min-width: 0; overflow: hidde
 .btn.pri { background: var(--acc); border-color: var(--acc); color: var(--on-acc); }
 .btn.pri:hover { background: var(--acc-hover); border-color: var(--acc-hover); }
 .icon-btn {
-  min-width: 36px; min-height: 36px; display: grid; place-items: center;
+  min-width: 44px; min-height: 44px; display: grid; place-items: center;
   border: 0; border-radius: 8px; background: none; color: var(--mute);
 }
 .icon-btn:hover { background: var(--line); color: var(--fg); }
@@ -127,8 +132,10 @@ h1 { font-size: 16px; margin: 0; font-weight: 650; min-width: 0; overflow: hidde
 .upd-body { flex: 1 1 260px; min-width: 0; }
 .upd-text { font-weight: 600; overflow-wrap: anywhere; }
 .upd-actions { flex: none; display: flex; gap: 8px; }
-.upd-notes { margin-top: 4px; font-size: 13px; }
-.upd-notes summary { cursor: pointer; }
+.upd-notes { font-size: 13px; }
+.upd-notes summary {
+  cursor: pointer; min-height: 44px; padding: 12px 0;
+}
 .upd-notes pre { margin: 6px 0 0; white-space: pre-wrap; overflow-wrap: anywhere; font-family: inherit; font-size: 12px; line-height: 1.5; max-height: 28vh; overflow: auto; }
 #upd-progress { display: block; width: 100%; height: 6px; margin-top: 6px; accent-color: var(--acc); }
 
@@ -149,7 +156,7 @@ h1 { font-size: 16px; margin: 0; font-weight: 650; min-width: 0; overflow: hidde
 /* ---- 目前狀態列 ---- */
 .statusbar {
   display: flex; align-items: center; gap: 10px;
-  margin-top: 14px; padding: 6px 8px 6px 14px;
+  margin-top: 14px; padding: 4px 8px 4px 14px;
   background: var(--card); border: 1px solid var(--line); border-radius: 10px;
 }
 .cur-info { flex: 1; min-width: 0; display: flex; align-items: center; gap: 4px 10px; flex-wrap: wrap; padding: 4px 0; }
@@ -188,7 +195,7 @@ h1 { font-size: 16px; margin: 0; font-weight: 650; min-width: 0; overflow: hidde
 .srv { font: 13px ui-monospace, "Cascadia Mono", Consolas, monospace; color: var(--mute); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .badge { font: 12px system-ui, sans-serif; color: var(--mute); border: 1px solid var(--line); border-radius: 5px; padding: 0 5px; margin-left: 6px; vertical-align: 1px; font-weight: 400; }
 .star {
-  min-width: 34px; min-height: 34px; display: grid; place-items: center;
+  min-width: 44px; min-height: 44px; display: grid; place-items: center;
   border: 0; border-radius: 8px; background: none; color: var(--mute);
 }
 .star:hover { background: var(--line); color: var(--fg); }
@@ -197,11 +204,11 @@ h1 { font-size: 16px; margin: 0; font-weight: 650; min-width: 0; overflow: hidde
 .star[aria-pressed="true"] { color: var(--star-on); }
 .star[aria-pressed="true"] svg { fill: currentColor; }
 .pill {
-  display: inline-flex; align-items: center; justify-content: center; min-height: 34px; padding: 0 14px; font-size: 13px; font-weight: 500;
+  display: inline-flex; align-items: center; justify-content: center; min-height: 44px; padding: 0 14px; font-size: 13px; font-weight: 500;
   border-radius: 8px; background: var(--ok-fg); color: var(--ok-bg); white-space: nowrap;
 }
 .act { white-space: nowrap; }
-.more, .more-ph { min-width: 34px; min-height: 34px; }
+.more, .more-ph { min-width: 44px; min-height: 44px; }
 .more {
   display: grid; place-items: center; border: 0; border-radius: 8px; background: none; color: var(--mute);
 }
@@ -213,11 +220,13 @@ h1 { font-size: 16px; margin: 0; font-weight: 650; min-width: 0; overflow: hidde
   background: var(--card); border: 1px solid var(--line); border-radius: 10px; box-shadow: var(--shadow);
 }
 .menu button {
-  display: block; width: 100%; text-align: left; padding: 7px 12px;
+  display: block; width: 100%; min-height: 44px; text-align: left; padding: 7px 12px;
   border: 0; border-radius: 7px; background: none;
 }
 .menu button:hover, .menu button:focus-visible { background: var(--line); outline-offset: -2px; }
 .menu .danger { color: var(--danger); }
+/* 紅字在 --line 上對比不足，改用較淡的底色 */
+.menu .danger:hover, .menu .danger:focus-visible { background: var(--hover); }
 
 /* ---- 設定 ---- */
 .panel { background: var(--bg); border: 1px solid var(--line); border-radius: 12px; margin-top: 10px; }
@@ -239,8 +248,8 @@ h1 { font-size: 16px; margin: 0; font-weight: 650; min-width: 0; overflow: hidde
 /* 開啟時圓鈕改用 --on-acc：對軌道 淺色 5.33:1、深色 6.45:1（深色模式用白色只有 2.33:1） */
 .switch:checked::after { transform: translateX(18px); background: var(--on-acc); }
 .select {
-  flex: none; min-height: 34px; padding: 5px 10px; max-width: 55%;
-  background: var(--card); color: var(--fg); border: 1px solid var(--line); border-radius: 8px;
+  flex: none; min-height: 44px; padding: 5px 10px; max-width: 70%;
+  background: var(--card); color: var(--fg); border: 1px solid var(--field-line); border-radius: 8px;
 }
 .select:hover { border-color: var(--acc); }
 
@@ -249,6 +258,7 @@ h1 { font-size: 16px; margin: 0; font-weight: 650; min-width: 0; overflow: hidde
   position: fixed; left: 50%; bottom: 20px; transform: translateX(-50%); z-index: 30;
   width: max-content; max-width: min(560px, calc(100vw - 24px)); padding: 10px 18px; border-radius: 10px;
   background: var(--toast-bg); color: var(--toast-fg); box-shadow: var(--shadow); font-size: 14px;
+  max-height: 50vh; overflow: auto; overflow-wrap: anywhere;
 }
 .toast.err { background: var(--toast-err-bg); color: var(--toast-err-fg); }
 
@@ -262,9 +272,10 @@ dialog::backdrop { background: rgba(30, 27, 24, .5); }
 dialog h2 { font-size: 17px; margin: 0 0 4px; overflow-wrap: anywhere; }
 .field { display: block; font-size: 13px; color: var(--mute); margin-top: 12px; }
 .field input, .field textarea {
-  display: block; width: 100%; margin-top: 4px; padding: 7px 10px;
-  background: var(--bg); color: var(--fg); border: 1px solid var(--line); border-radius: 8px;
+  display: block; width: 100%; min-height: 44px; margin-top: 4px; padding: 7px 10px;
+  background: var(--bg); color: var(--fg); border: 1px solid var(--field-line); border-radius: 8px;
 }
+.field input::placeholder, .field textarea::placeholder { color: var(--mute); opacity: 1; }
 .hint { font-size: 12px; color: var(--mute); margin: 10px 0 0; }
 .err { color: var(--danger); font-size: 13px; margin: 10px 0 0; overflow-wrap: anywhere; }
 .dlg-actions { display: flex; justify-content: flex-end; flex-wrap: wrap; gap: 8px; margin-top: 18px; }
@@ -272,16 +283,15 @@ dialog h2 { font-size: 17px; margin: 0 0 4px; overflow-wrap: anywhere; }
 /* ---- 響應式 ---- */
 /* 窄視窗：狀態標籤掉到名稱下方，其餘欄位維持同一列 */
 @media (max-width: 560px) {
-  .appbar { padding: 8px 12px; }
+  .appbar { padding: 6px 12px; }
   .updatebar { padding: 8px 12px; }
   .content > div, .statusbar, .warn { width: calc(100% - 24px); }
   .statusbar { padding-left: 12px; }
-  .row { grid-template-columns: auto minmax(0, 1fr) auto auto; row-gap: 0; }
+  .row { grid-template-columns: auto minmax(0, 1fr) auto auto; gap: 0 4px; padding: 6px 4px 6px 2px; }
   .row > .star, .row > .row-main, .row > .act, .row > .more, .row > .more-ph { grid-row: 1; }
   .row > .act { grid-column: 3; }
   .row > .more, .row > .more-ph { grid-column: 4; }
   .row > .st { grid-column: 2 / -1; grid-row: 2; justify-self: start; padding: 0 0 4px; }
-  .select { max-width: 50%; }
 }
 @media (max-width: 400px) {
   h1 { font-size: 15px; }
@@ -292,7 +302,7 @@ dialog h2 { font-size: 17px; margin: 0 0 4px; overflow-wrap: anywhere; }
 }
 /* 視窗很矮時縮小上下留白，讓清單有更多空間 */
 @media (max-height: 460px) {
-  .appbar { padding-top: 6px; padding-bottom: 6px; }
+  .appbar { padding-top: 4px; padding-bottom: 4px; }
   .statusbar, .warn { margin-top: 8px; }
   .group-title { margin-top: 12px; }
 }
