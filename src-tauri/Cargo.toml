@@ -30,7 +30,7 @@ serde_json = "1"
 base64 = "0.23"
 regex = "1"
 # 備份檔名的隨機成分（作業系統的密碼學安全亂數）。這個版本原本就在相依樹中，由 Cargo.lock 鎖定。
-getrandom = "0.3.4"
+getrandom = "0.4.3"
 # 日誌的大小輪替與 gzip（只用它的 FileLogWriter）；固定版本。授權 MIT OR Apache-2.0。
 flexi_logger = { version = "=0.32.1", default-features = false, features = ["compress"] }
 # 日誌的 UTC 時間格式；flexi_logger 本身就依賴它

@@ -441,17 +441,17 @@ fn parse_text(text: String) -> Result<Profile, String> {
     Ok(p)
 }
 
-/// 檢查各伺服器的連線狀態（TCP）。空字串（Default）不檢查。
+/// 檢查各伺服器的連線狀態（TCP 與 UDP）。空字串（Default）不檢查；數量超過上限時整批拒絕。
 #[tauri::command]
 async fn check_servers(servers: Vec<String>) -> Result<Vec<probe::Reach>, String> {
-    let mut uniq: Vec<String> = servers
-        .into_iter()
-        .filter(|s| !s.trim().is_empty())
-        .collect();
-    uniq.sort();
-    uniq.dedup();
+    let targets = probe::targets(servers).map_err(|_| {
+        trf(
+            "err.too_many_servers",
+            &[("max", &probe::MAX_SERVERS.to_string())],
+        )
+    })?;
     tauri::async_runtime::spawn_blocking(move || {
-        probe::probe_all(uniq, std::time::Duration::from_secs(3))
+        probe::probe_all(targets, std::time::Duration::from_secs(3))
     })
     .await
     .map_err(|e| e.to_string())
