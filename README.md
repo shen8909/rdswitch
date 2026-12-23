@@ -121,6 +121,8 @@ Files: `profiles.json`, `favorites.json`, `settings.json` (language), `backups/`
 
 `app_*.log` holds application and error records, `audit_*.log` records actions (switching, adding/editing/deleting profiles, favorites, language, autostart, updates, plus restores after a failed switch and the clean-up of old config backups). Records are JSON Lines with UTC timestamps. Profile names are logged, and action records include the OS account (`DOMAIN\user` on Windows, the uid elsewhere); server fields and keys are not logged. On Windows every user of the computer can read them.
 
+When several people are signed in to the same Windows computer, their rdswitch instances write to the same log files, and the size limits below apply to all of them together. The `*.lock` files in the log folder coordinate this; only administrators can open them. Changes are also made one at a time across the computer: if another rdswitch is still changing settings after 15 seconds, the operation is refused with a message and nothing is changed. On Linux the same applies to switches that need the system password.
+
 Files rotate daily and at 10 MB, and old files are gzip-compressed. Application logs are kept for 30 days (200 MB at most), action logs for 180 days (300 MB at most). To change this, put a `logging.json` in the log folder and restart; values outside the allowed range are clamped, and if the file cannot be read or parsed the action log uses the maximum retention so nothing is deleted early:
 
 ```json
