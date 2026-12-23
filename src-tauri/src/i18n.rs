@@ -190,7 +190,11 @@ const TABLE: &[(&str, [&str; 4])] = &[
     ),
     (
         "err.invalid_key",
-        ["「{field}」格式不正確：公鑰只能包含英數字與 + / = - _，長度上限 256 字元", "“{field}” is invalid: a public key may only contain letters, digits and + / = - _, at most 256 characters", "“{field}”格式不正确：公钥只能包含字母、数字与 + / = - _，长度上限 256 字符", "「{field}」の形式が正しくありません：公開鍵には英数字と + / = - _ のみ使用でき、256 文字以内で指定してください"],
+        ["「{field}」格式不正確：公鑰只能包含英數字與 + / = - _，不可以 - 開頭，長度上限 256 字元", "“{field}” is invalid: a public key may only contain letters, digits and + / = - _, must not start with -, at most 256 characters", "“{field}”格式不正确：公钥只能包含字母、数字与 + / = - _，不能以 - 开头，长度上限 256 字符", "「{field}」の形式が正しくありません：公開鍵には英数字と + / = - _ のみ使用でき、先頭に - は使えません。256 文字以内で指定してください"],
+    ),
+    (
+        "err.too_many_servers",
+        ["一次最多檢查 {max} 個伺服器", "At most {max} servers can be checked at once", "一次最多检查 {max} 个服务器", "一度に確認できるサーバーは {max} 台までです"],
     ),
     (
         "err.stop_gui_failed",

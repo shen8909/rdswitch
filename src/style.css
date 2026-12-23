@@ -231,7 +231,8 @@ h1 { font-size: 16px; margin: 0; font-weight: 650; min-width: 0; overflow: hidde
   background: #fff; box-shadow: 0 1px 3px rgba(0, 0, 0, .3); transition: transform .16s;
 }
 .switch:checked { background: var(--acc); }
-.switch:checked::after { transform: translateX(18px); }
+/* 開啟時圓鈕改用 --on-acc：對軌道 淺色 5.33:1、深色 6.45:1（深色模式用白色只有 2.33:1） */
+.switch:checked::after { transform: translateX(18px); background: var(--on-acc); }
 .select {
   flex: none; min-height: 34px; padding: 5px 10px; max-width: 55%;
   background: var(--card); color: var(--fg); border: 1px solid var(--line); border-radius: 8px;

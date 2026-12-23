@@ -1,7 +1,7 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "主視窗只需要事件監聽與自訂命令",
+  "description": "主視窗只需要監聽事件；自訂命令由 invoke_handler 註冊，不需要列在這裡",
   "windows": ["main"],
-  "permissions": ["core:default"]
+  "permissions": ["core:event:allow-listen"]
 }
