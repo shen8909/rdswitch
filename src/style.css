@@ -4,6 +4,7 @@
   --bar: #e3ddd4;
   --card: #f8f5f1;
   --line: #d6cec3;
+  --switch-off: #857b6e; /* 對底色 3.50:1，白色圓鈕對軌道 4.15:1 */
   --hover: #ece7e0;
   --fg: #3b3733;
   --mute: #6d655d;
@@ -34,6 +35,7 @@
     --bar: #211f1d;
     --card: #34312d;
     --line: #46423c;
+    --switch-off: #7f776c; /* 對底色 3.33:1，白色圓鈕對軌道 4.41:1 */
     --hover: #3b3833;
     --fg: #e9e3db;
     --mute: #a89f95;
@@ -221,7 +223,7 @@ h1 { font-size: 16px; margin: 0; font-weight: 650; min-width: 0; overflow: hidde
 .setting-desc { font-size: 13px; color: var(--mute); }
 .switch {
   appearance: none; -webkit-appearance: none; flex: none; position: relative; margin: 0;
-  width: 44px; height: 26px; border-radius: 13px; background: var(--line); border: 0; cursor: pointer;
+  width: 44px; height: 26px; border-radius: 13px; background: var(--switch-off); border: 0; cursor: pointer;
   transition: background-color .16s;
 }
 .switch::after {

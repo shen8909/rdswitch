@@ -227,3 +227,25 @@ test("切換失敗訊息或指令本身失敗都會解除停用", async () => {
   assert.ok(!broken.$("groups").innerHTML.includes("aria-disabled"));
   assert.ok(broken.$("toast").textContent.includes("ipc"));
 });
+
+test("開關關閉狀態的非文字對比至少 3:1（淺色與深色）", () => {
+  const css = read("src/style.css");
+  const luminance = (hex) => {
+    const [r, g, b] = [1, 3, 5]
+      .map((i) => parseInt(hex.slice(i, i + 2), 16) / 255)
+      .map((v) => (v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4));
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+  };
+  const ratio = (a, b) => {
+    const [hi, lo] = [luminance(a), luminance(b)].sort((x, y) => y - x);
+    return (hi + 0.05) / (lo + 0.05);
+  };
+  const values = (name) => [...css.matchAll(new RegExp(`--${name}: (#[0-9a-f]{6})`, "g"))].map((m) => m[1]);
+  const tracks = values("switch-off");
+  const grounds = values("bg");
+  assert.equal(tracks.length, 2);
+  tracks.forEach((track, i) => {
+    assert.ok(ratio(track, grounds[i]) >= 3, `軌道對底色不足：${track}`);
+    assert.ok(ratio("#ffffff", track) >= 3, `圓鈕對軌道不足：${track}`);
+  });
+});
