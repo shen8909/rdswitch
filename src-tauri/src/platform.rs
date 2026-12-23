@@ -17,6 +17,8 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
+use service::ServiceState;
+
 // 除了讀取 /proc 的部分，所有平台都編譯以便測試；實際只在 Linux 使用
 #[cfg_attr(any(windows, target_os = "macos"), allow(dead_code))]
 mod linuxgui;
@@ -29,6 +31,7 @@ mod macupdate;
 #[cfg(unix)]
 mod rootstep;
 pub mod securefs;
+mod service;
 #[cfg(windows)]
 mod winaccount;
 #[cfg(windows)]
@@ -41,6 +44,8 @@ mod winlaunch;
 mod winproc;
 #[cfg(windows)]
 mod winreg;
+#[cfg(windows)]
+mod winservice;
 #[cfg(windows)]
 mod winupdate;
 
@@ -934,6 +939,49 @@ pub fn service_installed() -> bool {
             .any(|p| std::path::Path::new(p).exists())
         }
     }
+}
+
+/// 已安裝的 RustDesk 服務目前的狀態（為什麼需要確認見 `service` 模組）。
+fn service_state() -> ServiceState {
+    #[cfg(windows)]
+    {
+        winservice::state("RustDesk")
+    }
+    #[cfg(target_os = "macos")]
+    {
+        // 不支援切換服務型態的 RustDesk（見 `SERVICE_SWITCH_SUPPORTED`），沒有實作查詢
+        ServiceState::Unknown("not supported on macOS".into())
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        // 使用固定的絕對路徑，不經過 PATH
+        let Some(systemctl) = ["/usr/bin/systemctl", "/bin/systemctl"]
+            .into_iter()
+            .find(|p| std::path::Path::new(p).is_file())
+        else {
+            return ServiceState::Unknown("systemctl not found".into());
+        };
+        match command(systemctl)
+            .args(["is-active", "rustdesk.service"])
+            .output()
+        {
+            Ok(o) => service::parse_is_active(
+                &String::from_utf8_lossy(&o.stdout),
+                &String::from_utf8_lossy(&o.stderr),
+            ),
+            Err(e) => ServiceState::Unknown(e.to_string()),
+        }
+    }
+}
+
+/// `--option` 讀寫的是不是執行中的服務；不確定時回傳 false。
+pub fn service_running() -> bool {
+    service_state() == ServiceState::Running
+}
+
+/// 服務沒有執行，或無法確認時，回傳可翻譯的錯誤。
+pub fn ensure_service_running() -> Result<(), String> {
+    service_state().ensure_running()
 }
 
 const NEED_ADMIN_MSG: &str = "privileges required";

@@ -316,13 +316,17 @@ fn user_config() -> PathBuf {
     platform::user_config_dir().join(CONFIG_NAME)
 }
 
-/// 目前生效的四個欄位（沒有名稱）：已安裝服務且有權限時，向執行中的 RustDesk 詢問
+/// 目前生效的四個欄位（沒有名稱）：服務正在執行且有權限時，向執行中的 RustDesk 詢問
 /// （設定檔可能與記憶體不一致）；任何一欄問不到就整組改用設定檔，不混用兩種來源。
+/// 服務沒有執行時不詢問：RustDesk 會改讀執行本程式的帳號自己的設定，卻看不出來源不同。
 /// 只供顯示，不是切換與還原時的原值：RustDesk 被拒絕執行時這裡改用設定檔（原因已寫入日誌），
 /// 切換則由 `apply_via_cli` 直接回報錯誤。
 /// 只能看設定檔、而它屬於另一個帳號時回傳 `None`：不可把別人的設定顯示成登入者的。
 pub fn current() -> Option<Profile> {
-    if platform::service_installed() && platform::elevation().allows_admin_operations() {
+    if platform::service_installed()
+        && platform::elevation().allows_admin_operations()
+        && platform::service_running()
+    {
         // 四個欄位共用同一次檢查，並持有到全部問完
         let asked = platform::rustdesk_exe()
             .ok()
@@ -393,23 +397,33 @@ pub fn apply(p: &Profile) -> Result<(), String> {
     apply_by_installation(
         platform::service_installed(),
         platform::account_issue,
+        ensure_service_ready,
         || apply_via_cli(p),
         || apply_via_file(p),
     )
+}
+
+/// 服務模式能不能切換。平台不支援（macOS）時先說明那個原因，不論服務有沒有執行都一樣。
+fn ensure_service_ready() -> Result<(), String> {
+    platform::ensure_service_switch_supported()?;
+    platform::ensure_service_running()
 }
 
 /// 依安裝型態選擇切換方式。
 ///
 /// 設定檔在執行本程式的帳號底下：不是登入者本人時，要在關閉 RustDesk 視窗與寫檔之前就拒絕。
 /// 服務模式不受影響：`--option` 透過管道交給以 SYSTEM 執行的 RustDesk，改的是整台電腦共用的
-/// 服務設定，與呼叫者是哪個帳號無關（執行檔與權限的檢查照舊）。
+/// 服務設定，與呼叫者是哪個帳號無關（執行檔與權限的檢查照舊）。這只在服務正在執行時成立，
+/// 所以備份與寫入之前要先通過 `service_ready`；不會改用設定檔，那對服務沒有作用。
 fn apply_by_installation(
     service: bool,
     issue: impl FnOnce() -> Option<Issue>,
+    service_ready: impl FnOnce() -> Result<(), String>,
     via_cli: impl FnOnce() -> Result<(), String>,
     via_file: impl FnOnce() -> Result<(), String>,
 ) -> Result<(), String> {
     if service {
+        service_ready()?;
         return via_cli();
     }
     account::ensure_same(issue(), "err.account_switch")?;
@@ -428,15 +442,15 @@ impl OptionStore for ServiceOptions<'_> {
         platform::rustdesk_get_option(self.exe, key)
     }
 
+    /// 每次寫入前都再確認：服務可能在切換途中停止，之後的寫入會進到錯的地方卻回報成功。
     fn set(&self, key: &str, value: &str) -> Result<(), String> {
+        platform::ensure_service_running()?;
         platform::rustdesk_set_option(self.exe, key, value)
     }
 }
 
 /// 已安裝服務：以 `rustdesk --option` 通知執行中的服務，讀回驗證，失敗時還原。
 fn apply_via_cli(p: &Profile) -> Result<(), String> {
-    // 平台不支援（macOS）時直接說明原因，不論目前是否已是管理員，都不以管理員權限執行 RustDesk
-    platform::ensure_service_switch_supported()?;
     let elevated = platform::elevation().allows_admin_operations();
     // 不是管理員時：Linux 可在切換當下跳出系統密碼視窗；Windows 則要求以管理員啟動
     if !elevated && !platform::can_elevate_on_demand() {
@@ -632,6 +646,7 @@ mod tests {
             let e = apply_by_installation(
                 false,
                 || Some(issue),
+                || panic!("沒有安裝服務，不必確認它是否執行"),
                 || panic!("沒有安裝服務，不可呼叫 --option"),
                 || panic!("不可動到另一個帳號的設定"),
             )
@@ -641,7 +656,13 @@ mod tests {
         }
         // 同一個帳號照常切換，結果原樣傳回
         let done = |result: Result<(), String>| {
-            apply_by_installation(false, || None, || panic!("沒有安裝服務"), || result)
+            apply_by_installation(
+                false,
+                || None,
+                || panic!("沒有安裝服務"),
+                || panic!("沒有安裝服務"),
+                || result,
+            )
         };
         assert_eq!(done(Ok(())), Ok(()));
         assert_eq!(done(Err("disk full".into())), Err("disk full".into()));
@@ -654,9 +675,24 @@ mod tests {
             true,
             || panic!("服務模式不需要查詢帳號"),
             || Ok(()),
+            || Ok(()),
             || panic!("已安裝服務，不可改設定檔"),
         );
         assert_eq!(r, Ok(()));
+    }
+
+    /// 服務沒有執行時 `--option` 會改到呼叫者自己的設定，讀回還相符：完全不可開始，
+    /// 也不可改用設定檔。
+    #[test]
+    fn service_switch_is_refused_unless_the_service_is_ready() {
+        let e = apply_by_installation(
+            true,
+            || panic!("服務模式不需要查詢帳號"),
+            || Err("not running".into()),
+            || panic!("服務沒有執行，不可呼叫 --option"),
+            || panic!("已安裝服務，不可改設定檔"),
+        );
+        assert_eq!(e, Err("not running".into()));
     }
 
     /// 另一個帳號的設定檔不可顯示成登入者目前的設定。

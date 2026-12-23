@@ -289,6 +289,24 @@ const TABLE: &[(&str, [&str; 4])] = &[
         ],
     ),
     (
+        "err.service_stopped",
+        [
+            "RustDesk 已安裝為系統服務，但服務目前沒有執行，這時切換不會生效。請先啟動 RustDesk 服務再試一次",
+            "RustDesk is installed as a system service, but the service is not running, so switching would have no effect. Start the RustDesk service and try again.",
+            "RustDesk 已安装为系统服务，但服务当前没有运行，此时切换不会生效。请先启动 RustDesk 服务再试一次",
+            "RustDesk はシステムサービスとしてインストールされていますが、サービスが実行されていないため、切り替えても反映されません。RustDesk サービスを開始してから再度お試しください",
+        ],
+    ),
+    (
+        "err.service_unknown",
+        [
+            "無法確認 RustDesk 的系統服務是否正在執行，因此無法切換：{err}",
+            "Could not confirm that the RustDesk system service is running, so the server cannot be switched: {err}",
+            "无法确认 RustDesk 的系统服务是否正在运行，因此无法切换：{err}",
+            "RustDesk のシステムサービスが実行中かどうかを確認できないため、切り替えできません：{err}",
+        ],
+    ),
+    (
         "err.service_unsupported_macos",
         [
             "macOS 上以系統服務型態安裝的 RustDesk 暫不支援切換伺服器：本程式無法確認 RustDesk 不會被一般使用者替換，因此不會以管理員權限執行它。請改用未安裝系統服務的 RustDesk（不安裝服務／免安裝），或直接在 RustDesk 的設定中修改伺服器",
