@@ -4,6 +4,8 @@
 //! 簽章驗證由外掛使用內嵌公鑰（tauri.conf.json 的 plugins.updater.pubkey）完成；簽章不符一律拒絕。
 //! 維護者尚未設定公鑰與更新來源時，整個功能視為停用（不會對外連線）。
 
+mod audit;
+
 use crate::gate::OPERATIONS;
 use crate::i18n::trf;
 use serde::Serialize;
@@ -139,6 +141,9 @@ fn manual_page(app: &AppHandle) -> &str {
 /// 下載、驗證簽章並安裝先前找到的更新，然後重新啟動。Windows 的安裝程式會自行結束並重新啟動本程式。
 /// 下載期間仍可切換；安裝會結束本程式，因此要等進行中的操作做完，之後也不再開始新的操作。
 pub async fn install(app: &AppHandle) -> Result<(), String> {
+    // 沿用指令層「開始」紀錄的 correlation ID；要在第一個 await 之前取得
+    let id = crate::logging::take_started(audit::ACTION)
+        .unwrap_or_else(crate::logging::new_correlation_id);
     // 不能自動更新的安裝形式在下載前就說明，待安裝的更新保留著
     crate::platform::ensure_update_supported(manual_page(app))?;
     let update = app
@@ -168,7 +173,15 @@ pub async fn install(app: &AppHandle) -> Result<(), String> {
             let app = app.clone();
             // 等待與安裝都可能很久，不可占用非同步執行緒
             tauri::async_runtime::spawn_blocking(move || {
-                let res = OPERATIONS.finish(|| apply(&app, &update, &installer));
+                let res = crate::logging::in_scope(&id, || {
+                    OPERATIONS.finish(|| {
+                        apply(&app, &update, &installer)?;
+                        // 要在閘門釋放前寫好：等著結束程式的一方一拿到閘門就會離開。
+                        // Windows 成功時 apply 不返回，不會在尚未安裝時記成功。
+                        audit::installed(&crate::logging::Global, &update.version);
+                        Ok(())
+                    })
+                });
                 (update, res)
             })
             .await
@@ -191,9 +204,15 @@ pub async fn install(app: &AppHandle) -> Result<(), String> {
 ///
 /// 不使用外掛的安裝步驟：它從使用者可寫的 %TEMP% 執行安裝檔，見 `platform::winupdate`。
 #[cfg(windows)]
-fn apply(app: &AppHandle, _update: &Update, installer: &[u8]) -> Result<(), String> {
+fn apply(app: &AppHandle, update: &Update, installer: &[u8]) -> Result<(), String> {
     let minimized = std::env::args_os().any(|a| a == "--minimized");
-    crate::platform::launch_update_installer(installer, minimized)?;
+    // 安裝程式會結束本程式，要在啟動它之前保存這次更新
+    let pending = audit::FileStore::in_log_dir();
+    let previous = audit::handing_over(&crate::logging::Global, &pending, &update.version);
+    if let Err(e) = crate::platform::launch_update_installer(installer, minimized) {
+        audit::withdraw(&pending, previous);
+        return Err(e);
+    }
     app.cleanup_before_exit();
     std::process::exit(0)
 }
@@ -214,9 +233,28 @@ fn apply(_app: &AppHandle, update: &Update, installer: &[u8]) -> Result<(), Stri
         .unwrap_or_else(|| update.install(installer).map_err(|e| e.to_string()))
 }
 
+/// 上次啟動的安裝程式是否可能還在執行：它的安裝檔刪不掉，清除就會失敗。
+#[cfg(windows)]
+fn installer_running() -> bool {
+    crate::platform::clean_update_staging().is_err()
+}
+
+/// 只有 Windows 把安裝交給另一個程式。
+#[cfg(not(windows))]
+fn installer_running() -> bool {
+    false
+}
+
 /// 背景定期檢查；找到新版本就通知前端並更新系統匣。失敗（例如離線）只記日誌，下次再試。
+/// 啟動時先記下上次交給安裝程式的更新結果。
 pub fn spawn_auto_check(app: AppHandle, on_found: impl Fn(&AppHandle) + Send + 'static) {
     std::thread::spawn(move || {
+        audit::confirm(
+            &crate::logging::Global,
+            &audit::FileStore::in_log_dir(),
+            &app.package_info().version,
+            &installer_running,
+        );
         std::thread::sleep(FIRST_CHECK_DELAY);
         #[cfg(windows)]
         if let Err(e) = crate::platform::clean_update_staging() {
