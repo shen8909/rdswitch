@@ -172,7 +172,7 @@ RDS_E2E_PROFILE=<已存在的 profile 名稱> cargo test --manifest-path src-tau
 5. 執行 `src-tauri/target/release/bundle/nsis/` 裡的安裝檔（會覆蓋已安裝的 rdswitch；profile 會保留）。啟動幾秒後，橫幅應顯示 `0.3.0-rc.1`。按「立即更新」，確認程式重新啟動、版本號已更新、profile 仍在。
 6. 更新後的預發行版會改回使用正式的更新清單，正式版 `0.3.0` 發佈後會自動收到。測完用 `git worktree remove ../rdswitch-old` 移除測試資料夾。
 
-**簽章測試（Windows x64）。** `src-tauri/tests/updater_e2e.rs` 會讓真正的更新外掛對著本機的假發佈來源與一個真實簽章過的安裝檔運作，全程不安裝任何東西。它檢查：真實的更新能下載並逐位元組驗證通過；檔案被竄改、金鑰不符、假造較高的版本號都會被拒絕。這些測試標了 `#[ignore]`；設定下列環境變數並加上 `--ignored` 才會執行：
+**簽章測試。** `src-tauri/tests/updater_e2e.rs` 會讓真正的更新外掛對著本機的假發佈來源運作，全程不安裝任何東西。它檢查：真實的更新能下載並逐位元組驗證通過；檔案被竄改、金鑰不符、假造較高的版本號都會被拒絕；以及 `requireSignedVersion` 防的是什麼。一般的 `cargo test`（含 CI）就會用記憶體中臨時產生的金鑰執行。要改用真實簽章過的安裝檔，請一起設定下列三個環境變數：
 
 ```
 npx tauri signer generate --ci -w /tmp/test.key            # 一次性的測試金鑰，不是你的發佈金鑰
@@ -182,10 +182,8 @@ npx tauri signer generate --ci -w /tmp/other.key           # 另一組不相干�
 RDS_UPDATER_TEST_EXE=<簽章過的 *-setup.exe 路徑> \
 RDS_UPDATER_TEST_PUB=/tmp/test.key.pub \
 RDS_UPDATER_TEST_OTHER_PUB=/tmp/other.key.pub \
-cargo test --manifest-path src-tauri/Cargo.toml --test updater_e2e -- --ignored --nocapture
+cargo test --manifest-path src-tauri/Cargo.toml --test updater_e2e -- --nocapture
 ```
-
-另可設定 `RDS_UPDATER_TEST_UNVERSIONED_EXE`，指向用 `npx tauri signer sign` 簽的安裝檔副本（它不會記錄版本號），就能一併示範 `requireSignedVersion` 防的是什麼。
 
 ## 架構
 
