@@ -44,6 +44,24 @@ impl Profile {
         std::array::from_fn(|i| (OPTION_KEYS[i], values[i].as_str()))
     }
 
+    /// 由選項值組成（沒有名稱）；任何一個讀不到就回傳 None，不拿部分結果充數。
+    fn from_options(get: impl Fn(&str) -> Option<String>) -> Option<Self> {
+        let [server, relay, api, key] = OPTION_KEYS.map(get);
+        Some(Self {
+            name: String::new(),
+            server: server?,
+            relay: relay?,
+            api: api?,
+            key: key?,
+        })
+    }
+
+    /// 四個欄位是否完全相同（不比較名稱）。只比 server 會分不出伺服器相同、
+    /// 公鑰或中繼不同的 profile。
+    pub fn same_config(&self, other: &Self) -> bool {
+        self.options() == other.options()
+    }
+
     fn changes(&self) -> Vec<Change> {
         self.options()
             .into_iter()
@@ -70,7 +88,7 @@ pub fn default_profile() -> Profile {
 }
 
 impl Profile {
-    fn is_empty_config(&self) -> bool {
+    pub fn is_empty_config(&self) -> bool {
         self.server.is_empty()
             && self.relay.is_empty()
             && self.api.is_empty()
@@ -288,18 +306,23 @@ fn user_config() -> PathBuf {
     platform::user_config_dir().join(CONFIG_NAME)
 }
 
-/// 目前生效的 ID 伺服器：已安裝服務且有權限時，向執行中的 RustDesk 詢問（設定檔可能與記憶體不一致）。
-pub fn current_server() -> String {
+/// 目前生效的四個欄位（沒有名稱）：已安裝服務且有權限時，向執行中的 RustDesk 詢問
+/// （設定檔可能與記憶體不一致）；任何一欄問不到就整組改用設定檔，不混用兩種來源。
+pub fn current() -> Profile {
     if platform::service_installed() && platform::is_elevated() {
-        if let Some(v) = platform::rustdesk_get_option("custom-rendezvous-server") {
-            return v;
+        if let Some(p) = Profile::from_options(platform::rustdesk_get_option) {
+            return p;
         }
     }
     fs::read_to_string(user_config())
-        .map(|t| tomledit::get_options(&t))
+        .map(|t| config_in(&t))
         .unwrap_or_default()
-        .remove("custom-rendezvous-server")
-        .unwrap_or_default()
+}
+
+/// 設定檔內容中的四個欄位；沒有的選項視為官方預設（空字串）。
+fn config_in(text: &str) -> Profile {
+    let opts = tomledit::get_options(text);
+    Profile::from_options(|k| Some(opts.get(k).cloned().unwrap_or_default())).unwrap_or_default()
 }
 
 /// 備份寫入器：備份資料夾位於使用者可寫的位置，以系統管理員/root 執行時採嚴格檢查。
@@ -803,6 +826,49 @@ custom-rendezvous-server = 'other:1'
     }
 
     #[test]
+    fn same_config_compares_all_four_fields_but_not_the_name() {
+        let base = Profile {
+            relay: "r:1".into(),
+            api: "https://a.example.com".into(),
+            key: "K".into(),
+            ..p("a", "h:1")
+        };
+        let renamed = Profile {
+            name: "b".into(),
+            ..base.clone()
+        };
+        assert!(base.same_config(&renamed));
+        let edits: [fn(&mut Profile); 4] = [
+            |q| q.server = "x".into(),
+            |q| q.relay = "x".into(),
+            |q| q.api = "x".into(),
+            |q| q.key = "x".into(),
+        ];
+        for edit in edits {
+            let mut q = base.clone();
+            edit(&mut q);
+            assert!(!base.same_config(&q), "{q:?}");
+        }
+    }
+
+    #[test]
+    fn current_config_is_read_from_all_four_options() {
+        let text = "[options]\ncustom-rendezvous-server = 'h:1'\nrelay-server = 'r'\n\
+api-server = 'https://a.example.com'\nkey = 'K'\n";
+        let c = config_in(text);
+        assert_eq!(
+            [&c.server, &c.relay, &c.api, &c.key],
+            ["h:1", "r", "https://a.example.com", "K"]
+        );
+        assert!(config_in("").same_config(&default_profile()));
+        // 任何一欄讀不到就不採用部分結果
+        for missing in OPTION_KEYS {
+            let get = |k: &str| (k != missing).then(String::new);
+            assert_eq!(Profile::from_options(get), None, "{missing}");
+        }
+    }
+
+    #[test]
     fn default_profile_is_empty_config() {
         let d = default_profile();
         assert_eq!(d.name, "Default");
@@ -822,30 +888,23 @@ mod e2e {
     fn switch_real_profile_and_restore() {
         let name = std::env::var("RDS_E2E_PROFILE").expect("set RDS_E2E_PROFILE");
         let target = find(&name).expect("profile");
-        let opts = fs::read_to_string(user_config())
-            .map(|t| tomledit::get_options(&t))
-            .unwrap_or_default();
-        let get = |k: &str| opts.get(k).cloned().unwrap_or_default();
         let orig = Profile {
             name: "orig".into(),
-            server: get("custom-rendezvous-server"),
-            relay: get("relay-server"),
-            api: get("api-server"),
-            key: get("key"),
+            ..current()
         };
 
         let r = apply(&target);
-        let during = current_server();
-        println!("切換後 RustDesk 回報的伺服器：{during}");
+        let during = current();
+        println!("切換後 RustDesk 回報的設定：{during:?}");
         std::thread::sleep(Duration::from_secs(10));
         let back = apply(&orig);
-        let after = current_server();
-        println!("還原後 RustDesk 回報的伺服器：{after}");
+        let after = current();
+        println!("還原後 RustDesk 回報的設定：{after:?}");
 
         r.expect("apply target");
         back.expect("restore");
-        assert_eq!(during, target.server);
-        assert_eq!(after, orig.server);
+        assert!(during.same_config(&target));
+        assert!(after.same_config(&orig));
     }
 
     /// 需以系統管理員執行：開機自動啟動排程工作的建立/查詢/刪除。

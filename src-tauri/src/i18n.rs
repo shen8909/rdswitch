@@ -103,6 +103,7 @@ const TABLE: &[(&str, [&str; 4])] = &[
     ("tray.current", ["目前：{name}", "Current: {name}", "当前：{name}", "現在：{name}"]),
     ("tray.default_item", ["{name}（官方預設）", "{name} (RustDesk default)", "{name}（官方默认）", "{name}（公式デフォルト）"]),
     ("tray.official", ["官方預設", "RustDesk default", "官方默认", "公式デフォルト"]),
+    ("tray.custom", ["自訂設定", "Custom settings", "自定义设置", "カスタム設定"]),
     ("tray.more", ["其他", "More", "其他", "その他"]),
     ("tray.autostart", ["開機自動啟動", "Start at login", "开机自动启动", "ログイン時に起動"]),
     ("tray.open", ["開啟主視窗", "Open window", "打开主窗口", "ウィンドウを開く"]),
