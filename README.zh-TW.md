@@ -112,7 +112,7 @@ Windows 上切換免安裝／無服務的 RustDesk 時，本程式會以**桌面
 | macOS／Linux | 資料資料夾下的 `logs/` |
 | 以 root 執行 | `/Library/Logs/rdswitch`（macOS）、`/var/log/rdswitch`（Linux） |
 
-`app_*.log` 是應用程式與錯誤日誌，`audit_*.log` 是操作紀錄（切換、Profile 增刪改、我的最愛、語言、開機自動啟動、更新）。格式為 JSON Lines、時間為 UTC；會記 Profile 名稱，操作紀錄另記作業系統帳號（Windows 為 `DOMAIN\user`，其他為 uid）；不記伺服器欄位值或金鑰。Windows 上這台電腦的所有使用者都能讀取。
+`app_*.log` 是應用程式與錯誤日誌，`audit_*.log` 是操作紀錄（切換、Profile 增刪改、我的最愛、語言、開機自動啟動、更新，以及切換失敗後的還原與舊備份的清理）。格式為 JSON Lines、時間為 UTC；會記 Profile 名稱，操作紀錄另記作業系統帳號（Windows 為 `DOMAIN\user`，其他為 uid）；不記伺服器欄位值或金鑰。Windows 上這台電腦的所有使用者都能讀取。
 
 每天以及超過 10 MB 時輪替，舊檔以 gzip 壓縮；應用程式日誌保留 30 天（上限 200 MB），操作紀錄保留 180 天（上限 300 MB）。要調整就在日誌資料夾放 `logging.json`（重新啟動生效），超出允許範圍的值會被拉回範圍內；檔案讀不到或格式錯誤時，操作紀錄的保留天數與總量暫用上限，不會提早刪除：
 
@@ -155,7 +155,19 @@ RDS_E2E_PROFILE=<已存在的 profile 名稱> cargo test --manifest-path src-tau
 4. 在儲存庫新增 secrets：`TAURI_SIGNING_PRIVATE_KEY`（金鑰內容），若有設定密碼則加上 `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`。
 5. 五個檔案的版本號都要更新（`package.json`、`package-lock.json`、`src-tauri/Cargo.toml`、`src-tauri/Cargo.lock`、`src-tauri/tauri.conf.json`；用 `node scripts/check-version.mjs` 確認），推送 `v*` tag，並**發佈**工作流程建立的草稿 release。用戶端只看得到已發佈、非草稿、非預先發行的 release。
 
-正式宣布前，請用真實的 release 完整測試一次：安裝版本 *N*、發佈 *N+1*，確認橫幅出現且更新能順利安裝。（下面的自動化測試涵蓋簽章檢查，**不包含**真實的發佈來源，以及安裝與重新啟動這一步。）
+正式宣布前，請照下面的方式用預發行版完整測試一次。（下面的自動化測試涵蓋簽章檢查，**不包含**真實的發佈來源，以及安裝與重新啟動這一步。）
+
+**預發行版與實機更新測試（Windows）。** `v0.3.0-rc.1` 這類預發行版，五個檔案的版本號也要改成 `0.3.0-rc.1`，與標籤完全相同；否則打包出的程式會自稱 `0.3.0`，之後收不到正式版 `0.3.0`。標籤含 `-` 時，工作流程會標示為預發行。已安裝的使用者不會看到它（`releases/latest` 會略過預發行版），所以測試更新時，要自己打包一個指向預發行版更新清單的「舊版」：
+
+1. 推送標籤，等工作流程完成，再把草稿**以預發行版發佈**（草稿的檔案無法匿名下載）：`gh release edit v0.3.0-rc.1 --draft=false --prerelease --latest=false`。
+2. 在另一個資料夾取出目前的正式版：`git worktree add ../rdswitch-old v0.2.0`。
+3. 在專案之外存成 `../rds-test-endpoint.json`：
+   ```json
+   { "plugins": { "updater": { "endpoints": ["https://github.com/shen8909/rdswitch/releases/download/v0.3.0-rc.1/latest.json"] } } }
+   ```
+4. 在 `../rdswitch-old` 執行 `npm ci --ignore-scripts`，再執行 `npx tauri build --bundles nsis --config ../rds-test-endpoint.json`。不需要簽章私鑰：打包結果沿用官方公鑰，也不產生更新用檔案。
+5. 執行 `src-tauri/target/release/bundle/nsis/` 裡的安裝檔（會覆蓋已安裝的 rdswitch；profile 會保留）。啟動幾秒後，橫幅應顯示 `0.3.0-rc.1`。按「立即更新」，確認程式重新啟動、版本號已更新、profile 仍在。
+6. 更新後的預發行版會改回使用正式的更新清單，正式版 `0.3.0` 發佈後會自動收到。測完用 `git worktree remove ../rdswitch-old` 移除測試資料夾。
 
 **簽章測試（Windows x64）。** `src-tauri/tests/updater_e2e.rs` 會讓真正的更新外掛對著本機的假發佈來源與一個真實簽章過的安裝檔運作，全程不安裝任何東西。它檢查：真實的更新能下載並逐位元組驗證通過；檔案被竄改、金鑰不符、假造較高的版本號都會被拒絕。這些測試標了 `#[ignore]`；設定下列環境變數並加上 `--ignored` 才會執行：
 
