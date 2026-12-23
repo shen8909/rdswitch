@@ -4,6 +4,8 @@
 //! 簽章驗證由外掛使用內嵌公鑰（tauri.conf.json 的 plugins.updater.pubkey）完成；簽章不符一律拒絕。
 //! 維護者尚未設定公鑰與更新來源時，整個功能視為停用（不會對外連線）。
 
+mod audit;
+
 use crate::gate::OPERATIONS;
 use crate::i18n::trf;
 use serde::Serialize;
@@ -162,7 +164,13 @@ pub async fn install(app: &AppHandle) -> Result<(), String> {
             let app = app.clone();
             // 等待與安裝都可能很久，不可占用非同步執行緒
             tauri::async_runtime::spawn_blocking(move || {
-                let res = OPERATIONS.finish(|| apply(&app, &update, &installer));
+                let res = OPERATIONS.finish(|| {
+                    apply(&app, &update, &installer)?;
+                    // 要在閘門釋放前寫好：等著結束程式的一方一拿到閘門就會離開。
+                    // Windows 成功時 apply 不返回，不會在尚未安裝時記成功。
+                    audit::installed(&crate::logging::Global, &update.version);
+                    Ok(())
+                });
                 (update, res)
             })
             .await
@@ -185,9 +193,13 @@ pub async fn install(app: &AppHandle) -> Result<(), String> {
 ///
 /// 不使用外掛的安裝步驟：它從使用者可寫的 %TEMP% 執行安裝檔，見 `platform::winupdate`。
 #[cfg(windows)]
-fn apply(app: &AppHandle, _update: &Update, installer: &[u8]) -> Result<(), String> {
+fn apply(app: &AppHandle, update: &Update, installer: &[u8]) -> Result<(), String> {
     let minimized = std::env::args_os().any(|a| a == "--minimized");
-    crate::platform::launch_update_installer(installer, minimized)?;
+    // 安裝程式會結束本程式，要在啟動它之前留下待確認的版本
+    let pending = audit::FileStore::in_log_dir();
+    audit::handing_over(&crate::logging::Global, &pending, &update.version);
+    crate::platform::launch_update_installer(installer, minimized)
+        .inspect_err(|_| audit::withdraw(&pending))?;
     app.cleanup_before_exit();
     std::process::exit(0)
 }
@@ -209,8 +221,14 @@ fn apply(_app: &AppHandle, update: &Update, installer: &[u8]) -> Result<(), Stri
 }
 
 /// 背景定期檢查；找到新版本就通知前端並更新系統匣。失敗（例如離線）只記日誌，下次再試。
+/// 啟動時先記下上次交給安裝程式的更新結果。
 pub fn spawn_auto_check(app: AppHandle, on_found: impl Fn(&AppHandle) + Send + 'static) {
     std::thread::spawn(move || {
+        audit::confirm(
+            &crate::logging::Global,
+            &audit::FileStore::in_log_dir(),
+            &app.package_info().version.to_string(),
+        );
         std::thread::sleep(FIRST_CHECK_DELAY);
         #[cfg(windows)]
         if let Err(e) = crate::platform::clean_update_staging() {

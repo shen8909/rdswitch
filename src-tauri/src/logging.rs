@@ -32,6 +32,22 @@ pub trait AppLog {
 /// 操作紀錄。
 pub trait AuditLog {
     fn audit(&self, action: &str, target: &str, result: Outcome);
+
+    /// 讓已寫出的紀錄落盤；行程即將結束或重啟時呼叫。
+    fn sync(&self);
+}
+
+/// 全域 logger 的操作紀錄介面，供需要注入 `AuditLog` 的呼叫端使用。
+pub struct Global;
+
+impl AuditLog for Global {
+    fn audit(&self, action: &str, target: &str, result: Outcome) {
+        audit(action, target, result);
+    }
+
+    fn sync(&self) {
+        with_logger(|l| l.sync());
+    }
 }
 
 /// 把紀錄格式化後交給輸出端的 logger。
@@ -98,6 +114,14 @@ impl AuditLog for Logger {
         );
         Self::emit(self.audit.as_ref(), line);
     }
+
+    fn sync(&self) {
+        for sink in [&self.audit, &self.app] {
+            if let Err(e) = sink.sync() {
+                warn_stderr(&format!("sync failed: {e}"));
+            }
+        }
+    }
 }
 
 // ---- 組裝 ----
@@ -107,6 +131,10 @@ struct NullSink;
 
 impl LineSink for NullSink {
     fn write_line(&self, _line: &str) -> io::Result<()> {
+        Ok(())
+    }
+
+    fn sync(&self) -> io::Result<()> {
         Ok(())
     }
 }
@@ -315,12 +343,21 @@ mod tests {
             self.0.lock().unwrap().push(line.to_string());
             Ok(())
         }
+
+        fn sync(&self) -> io::Result<()> {
+            self.0.lock().unwrap().push("sync".into());
+            Ok(())
+        }
     }
 
     struct Broken;
 
     impl LineSink for Broken {
         fn write_line(&self, _line: &str) -> io::Result<()> {
+            Err(io::Error::other("disk full"))
+        }
+
+        fn sync(&self) -> io::Result<()> {
             Err(io::Error::other("disk full"))
         }
     }
@@ -374,6 +411,15 @@ mod tests {
         let l = logger(Broken, Broken);
         l.log(Level::Error, "m", "x", None);
         l.audit("a", "b", Outcome::Success);
+        l.sync();
+    }
+
+    #[test]
+    fn syncing_reaches_both_sinks() {
+        let (app, audit) = (Memory::default(), Memory::default());
+        logger(app.clone(), audit.clone()).sync();
+        assert_eq!(*app.0.lock().unwrap(), ["sync"]);
+        assert_eq!(*audit.0.lock().unwrap(), ["sync"]);
     }
 
     #[test]
