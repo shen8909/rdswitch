@@ -1,8 +1,8 @@
-//! 小工具對作業系統的薄包裝：行程加固、launchctl、visudo、系統日誌、時間與亂數。
+//! 小工具對作業系統的薄包裝：行程加固、launchctl、codesign、visudo、系統日誌、時間與亂數。
 //!
 //! 外部程式一律用絕對路徑、清空環境變數、不經過 shell，也不接觸呼叫者的 stdin/stdout。
 
-use super::ports::{Audit, Job, Launchd, Pause, Stamp, SudoersCheck};
+use super::ports::{AppTrust, AppVerifier, Audit, Job, Launchd, Pause, Stamp, SudoersCheck};
 use std::ffi::{CStr, CString, OsStr};
 use std::io;
 use std::path::Path;
@@ -11,11 +11,21 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const LAUNCHCTL: &str = "/bin/launchctl";
 const VISUDO: &str = "/usr/sbin/visudo";
+const CODESIGN: &str = "/usr/bin/codesign";
+/// 官方 RustDesk 的條件：識別碼、Apple 核發的憑證鏈、開發者的 Team ID（2026-12-23 實機確認）。
+/// 開頭的 `=` 代表後面是條件本身，不是檔名。
+const OFFICIAL_RUSTDESK: &str = concat!(
+    r#"=identifier "com.carriez.rustdesk""#,
+    " and anchor apple generic",
+    r#" and certificate leaf[subject.OU] = "HZF9JMC8YN""#,
+);
 const SAFE_PATH: &str = "/usr/bin:/bin:/usr/sbin:/sbin";
 /// `launchctl print` 找不到工作時的結束碼（ESRCH 類的 launchd 錯誤）。
 const NOT_LOADED: i32 = 113;
 /// bootout 會等行程結束（launchd 預設 20 秒後強制結束），所以要比它長。
 const TIMEOUT: Duration = Duration::from_secs(40);
+/// 檢查簽章要讀過整個 App；此時服務還在執行，等久一點沒有影響。
+const CODESIGN_TIMEOUT: Duration = Duration::from_secs(60);
 const POLL: Duration = Duration::from_millis(20);
 const SYSLOG_IDENT: &CStr = c"rdswitch-helper";
 
@@ -158,6 +168,30 @@ impl Launchd for Launchctl {
     }
 }
 
+/// `codesign --verify -R` 的結束碼代表的意思（見 codesign(1)）；不認得的結束碼視為無法判斷。
+fn trust_from(code: i32) -> io::Result<AppTrust> {
+    match code {
+        0 => Ok(AppTrust::Official),
+        1 => Ok(AppTrust::Invalid),
+        3 => Ok(AppTrust::NotOfficial), // 簽章有效，但不符合 -R 的條件
+        other => Err(io::Error::other(format!("exit code {other}"))),
+    }
+}
+
+/// `--deep` 連同 App 內的其他程式（服務執行的是 Contents/MacOS/service）一起檢查。
+fn codesign(path: &str, requirement: &str) -> io::Result<AppTrust> {
+    let args = ["--verify", "--deep", "--strict", "-R", requirement, path];
+    run(CODESIGN, &args, CODESIGN_TIMEOUT).and_then(trust_from)
+}
+
+pub struct Codesign;
+
+impl AppVerifier for Codesign {
+    fn verify(&self, app: &str) -> io::Result<AppTrust> {
+        codesign(app, OFFICIAL_RUSTDESK)
+    }
+}
+
 pub struct Visudo;
 
 impl SudoersCheck for Visudo {
@@ -232,6 +266,45 @@ mod tests {
         for code in [1, 5, 36, 64, 112, 125, 255] {
             assert!(loaded_from(code).is_err(), "{code}");
         }
+    }
+
+    #[test]
+    fn only_exit_code_zero_means_official() {
+        assert_eq!(trust_from(0).unwrap(), AppTrust::Official);
+        assert_eq!(trust_from(1).unwrap(), AppTrust::Invalid);
+        assert_eq!(trust_from(3).unwrap(), AppTrust::NotOfficial);
+        for code in [2, 4, 126, 127, 255] {
+            assert!(trust_from(code).is_err(), "{code}");
+        }
+    }
+
+    #[test]
+    fn requirement_names_the_official_signer() {
+        assert_eq!(
+            OFFICIAL_RUSTDESK,
+            "=identifier \"com.carriez.rustdesk\" and anchor apple generic \
+             and certificate leaf[subject.OU] = \"HZF9JMC8YN\""
+        );
+    }
+
+    /// 以真正的 codesign 確認條件的語法與結束碼：Apple 自己的程式簽章有效，但不是官方 RustDesk。
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn codesign_tells_valid_official_and_unsigned_apart() {
+        assert_eq!(
+            codesign("/bin/ls", "=anchor apple").unwrap(),
+            AppTrust::Official
+        );
+        assert_eq!(Codesign.verify("/bin/ls").unwrap(), AppTrust::NotOfficial);
+        assert_eq!(
+            Codesign.verify("/nonexistent/RustDesk.app").unwrap(),
+            AppTrust::Invalid
+        );
+        let unsigned = std::env::temp_dir().join(format!("rdswitch-sign-{}", std::process::id()));
+        std::fs::write(&unsigned, "#!/bin/sh\n").unwrap();
+        let trust = Codesign.verify(unsigned.to_str().unwrap());
+        std::fs::remove_file(&unsigned).unwrap();
+        assert_eq!(trust.unwrap(), AppTrust::Invalid);
     }
 
     #[test]

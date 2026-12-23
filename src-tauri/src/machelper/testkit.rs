@@ -3,7 +3,8 @@
 use super::approved::{self, ApprovedList};
 use super::paths;
 use super::ports::{
-    Audit, Held, InstallFiles, Job, Launchd, Pause, RootFiles, Stamp, SudoersCheck,
+    AppTrust, AppVerifier, Audit, Held, InstallFiles, Job, Launchd, Pause, RootFiles, Stamp,
+    SudoersCheck,
 };
 use super::request::Uid;
 use super::server::{Fields, Server};
@@ -68,6 +69,8 @@ pub struct FakeSystem {
     events: RefCell<Vec<String>>,
     rules: RefCell<Vec<Rule>>,
     nth: Cell<Option<(usize, bool)>>,
+    /// None 代表官方簽署。
+    app: Cell<Option<AppTrust>>,
     on_bootout: RefCell<Option<Vec<u8>>>,
     on_bootstrap: RefCell<Option<Vec<u8>>>,
     pub audit: RefCell<Vec<String>>,
@@ -213,6 +216,10 @@ impl FakeSystem {
     /// 第 `n` 個操作失敗一次。
     pub fn fail_nth(&self, n: usize, after_effect: bool) {
         self.nth.set(Some((n, after_effect)));
+    }
+
+    pub fn set_app_trust(&self, trust: AppTrust) {
+        self.app.set(Some(trust));
     }
 
     /// bootout 之後，工作還要再被查詢 `checks` 次才會消失。
@@ -405,6 +412,13 @@ impl Launchd for FakeSystem {
             }
         }
         finish(fate, ())
+    }
+}
+
+impl AppVerifier for FakeSystem {
+    fn verify(&self, app: &str) -> io::Result<AppTrust> {
+        let fate = self.op(format!("codesign {app}"))?;
+        finish(fate, self.app.get().unwrap_or(AppTrust::Official))
     }
 }
 

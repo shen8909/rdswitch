@@ -1,6 +1,6 @@
 # 0001：macOS 以 root 小工具與核准清單免密碼切換
 
-- 狀態：提議中（sudoers 規則、殘餘風險與「安裝時核准官方預設」已於 2026-12-23 由使用者同意；其餘待確認）
+- 狀態：提議中（sudoers 規則與其殘餘風險、「安裝時核准官方預設」、「切換前驗證 RustDesk 官方簽章」已於 2026-12-23 由使用者決定；其餘待確認）
 - 日期：2026-12-23
 - 範圍：只有 macOS，且 RustDesk 已裝成系統服務。目前只有核心（`src-tauri/src/machelper`、`src-tauri/helper`），介面尚未接上，也不會被打包。
 
@@ -43,17 +43,33 @@ RustDesk 在 macOS 裝成服務後，生效的設定在 root 擁有的 `RustDesk
 - **不帶參數 = 切換**，stdin 只收一個 ID。**帶參數 = 管理操作**（`install <uid>`、`approve`、`remove`、`uninstall`），規則不涵蓋，一律需要管理員授權。
 - **ID** 是四個欄位的 SHA-256（含用途標記與各欄位長度）。清單只存內容、不存 ID，由小工具重新計算，因此不會不一致。
 - **官方預設**（四個欄位都空白，介面上的 Default）在安裝時一併核准，介面必須在安裝畫面說明。
-- 小工具是獨立的執行檔，不連結 Tauri／WebKit，不執行 RustDesk，也不碰使用者可寫的路徑。
+- 小工具是獨立的執行檔，不連結 Tauri／WebKit，不直接執行 RustDesk，也不寫入使用者可寫的路徑。
 
 ### 切換流程
 
-1. 檢查：以 root 執行、`SUDO_UID` 是一般使用者且等於清單內的 uid、ID 在清單內、欄位重新驗證、兩個 launchd 定義存在且安全、launchd 狀態查得到、設定檔可以安全改寫。任何一項不符就結束，什麼都還沒停。
+1. 檢查：以 root 執行、`SUDO_UID` 是一般使用者且等於清單內的 uid、ID 在清單內、欄位重新驗證、兩個 launchd 定義存在且安全、launchd 狀態查得到、設定檔可以安全改寫，最後驗證 RustDesk 的官方簽章。任何一項不符就結束，什麼都還沒停。
 2. 停止代理程式與服務，確認工作已從 launchd 消失。
 3. 重新讀取設定（RustDesk 結束時可能回寫）、備份、原子寫入、讀回。
 4. 啟動服務與代理程式，連續三次確認都已載入。**不論前面成敗都會執行。**
 5. 連續三次讀回設定，確認沒有被舊值覆寫；不符就再停一次、還原、啟動。
 
 等待與確認約需 5 秒（以假的 `launchctl` 量測），實機還要加上 RustDesk 結束的時間。結果是單行 JSON，只有穩定的代碼與「設定是否已還原、服務是否在執行」；技術細節只進系統日誌。
+
+### 驗證 RustDesk 的簽章
+
+RustDesk 的服務以 root 執行 `/Applications/RustDesk.app` 內的程式，而 admin 群組可以替換這個 App。這個弱點原本就存在（下次開機或服務重啟時生效），但免密碼切換會讓惡意程式不必等待就能觸發重啟。所以停止服務之前先執行：
+
+```
+/usr/bin/codesign --verify --deep --strict -R '=identifier "com.carriez.rustdesk" and anchor apple generic and certificate leaf[subject.OU] = "HZF9JMC8YN"' /Applications/RustDesk.app
+```
+
+不通過就拒絕切換，執行中的服務維持原狀。介面依代碼說明原因：
+
+| 代碼 | 意思 |
+|---|---|
+| `app_signature_invalid` | 沒有簽章、簽署後被改過，或 App 不存在 |
+| `app_not_official` | 簽章有效，但不是官方 RustDesk 簽署的（例如自行編譯或客製版） |
+| `app_check_failed` | 無法執行 `codesign`、逾時或結果無法判斷 |
 
 ### 威脅與對策
 
@@ -66,6 +82,7 @@ RustDesk 在 macOS 裝成服務後，生效的設定在 root 擁有的 `RustDesk
 | 環境變數 | 小工具只讀 `SUDO_UID`；外部程式用絕對路徑並清空環境 |
 | symlink、TOCTOU | 從 `/` 逐層 `openat(O_NOFOLLOW)`，在已開啟的 fd 上檢查擁有者與權限，寫入也相對於該 fd |
 | 在 RustDesk 停止時中斷小工具 | 忽略可攔截的訊號與計時器、重設資源限制、執行期間不輸出；重新開機時 launchd 會自動載入兩個工作（bootout 不會持久停用） |
+| RustDesk 被換成惡意程式後觸發重啟 | 停止服務之前驗證官方簽章，見上一節與下方的剩餘空窗 |
 | 同時執行 | root 才能開啟的鎖定檔，第二個立即回報忙碌 |
 | 損毀的 sudoers 檔 | 暫存檔通過 `visudo -cf` 才取代；安裝時規則最後寫入，解除安裝時最先刪除 |
 
@@ -89,7 +106,9 @@ RustDesk 在 macOS 裝成服務後，生效的設定在 root 擁有的 `RustDesk
 負面與殘餘風險：
 
 - **已接受**：同一帳號的惡意程式可以在核准清單內切換，並反覆重新啟動 RustDesk 服務。
-- **待決定**：RustDesk 的服務本來就以 root 執行 `/Applications/RustDesk.app` 內的程式，而 admin 群組可以替換這個 App。這個弱點原本就存在（下次開機或服務重啟時生效），但小工具讓惡意程式不必等待就能觸發重啟。可行的對策是切換前以 `codesign` 確認 App 的 Team ID，代價是自行編譯或客製的 RustDesk 無法使用，且檢查與啟動之間仍有空窗。
+- **簽章檢查的剩餘空窗**：檢查與 launchd 實際啟動 App 是兩個步驟，中間要等 RustDesk 結束（通常數秒，沒有回應時更久）。能寫入 `/Applications` 的程式若在這段時間內換掉 App，仍會以 root 執行。檢查放在停止服務的前一步，只能縮短、不能消除。失敗後還原時的重新啟動不再檢查，因為此時優先恢復遠端連線。要完全消除，需要 RustDesk 的服務程式放在只有 root 能改的位置，不在本專案的控制範圍。
+- 簽章檢查只管由小工具觸發的重啟；開機與服務當掉後的自動重啟仍由 launchd 直接執行，風險與沒有小工具時相同。
+- 自行編譯、客製或改用其他 Team ID 簽署的 RustDesk 無法使用免密碼切換。官方若更換 Team ID，要更新小工具。
 - 沒有 Apple 簽章，安裝當下無法防止已入侵同一帳號的程式事先換掉 App 內的小工具；管理員輸入密碼等於信任當時的 App。
 - 只支援一位使用者；換另一位使用者安裝會重設清單。
 - 解除安裝會一併刪除設定檔備份。
@@ -103,4 +122,5 @@ RustDesk 在 macOS 裝成服務後，生效的設定在 root 擁有的 `RustDesk
 4. RustDesk 主視窗開著時切換的結果，以及新值同步到使用者設定所需的時間（目前啟動後約觀察 5 秒）。
 5. 還原之後，使用者的設定檔是否也回到舊值。
 6. 多位使用者同時登入時，其他人的 `--server` 會不會把舊設定寫回。
-7. 重新開機後設定仍保留；稽核紀錄能以 `log show --predicate 'process == "rdswitch-helper"'` 查到。
+7. 由小工具以 root、清空環境變數執行 `codesign` 時，官方 App 會通過（結束碼 0），以及需要多久（逾時設為 60 秒）；修改 `Contents/MacOS/service` 的副本會被拒絕。
+8. 重新開機後設定仍保留；稽核紀錄能以 `log show --predicate 'process == "rdswitch-helper"'` 查到。

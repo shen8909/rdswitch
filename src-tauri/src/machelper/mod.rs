@@ -5,13 +5,14 @@
 //! - 不帶參數 = 切換：stdin 只收一個伺服器 ID，而且必須在 root 擁有的核准清單內。
 //! - 帶參數 = 安裝、核准、移除、解除安裝：規則不涵蓋，一律需要管理員授權。
 //!
-//! 小工具不執行 RustDesk，也不碰任何一般使用者可寫的路徑。stdin、核准清單、設定檔與環境變數
+//! 小工具不執行 RustDesk，也不寫入任何一般使用者可寫的路徑。重新啟動服務會讓 launchd 以 root
+//! 執行 RustDesk，所以停止服務之前先確認它是官方簽署的。stdin、核准清單、設定檔與環境變數
 //! 都視為不可信。
 //!
 //! 分層：
 //! - 純邏輯：`server`、`approved`、`config`、`request`、`report`
 //! - 流程：`switch`（切換與還原）、`admin`（安裝與核准）、`cli`（分派與稽核）
-//! - 抽象：`ports`；實作只在 Unix 編譯：`rootfs`（檔案）、`system`（launchctl、visudo、syslog）
+//! - 抽象：`ports`；實作只在 Unix 編譯：`rootfs`（檔案）、`system`（launchctl、codesign、visudo、syslog）
 //!
 //! 這個模組同時被兩個 crate 編譯：主程式的 lib（目前只有測試），以及 `helper/main.rs`
 //! （以 `#[path]` 引入，讓 root 執行的程式不連結 Tauri／WebKit）。後者的巢狀模組要能找到檔案，
@@ -55,6 +56,8 @@ pub mod paths {
     /// RustDesk 服務以 root 執行時使用的設定檔。
     pub const ROOT_CONFIG: &str =
         "/private/var/root/Library/Preferences/com.carriez.RustDesk/RustDesk2.toml";
+    /// RustDesk 的服務與代理程式都從這個 App 執行；admin 群組可以替換它，所以要檢查簽章。
+    pub const RUSTDESK_APP: &str = "/Applications/RustDesk.app";
     /// RustDesk 的系統服務（system domain）。
     pub const SERVICE_PLIST: &str = "/Library/LaunchDaemons/com.carriez.RustDesk_service.plist";
     /// RustDesk 的使用者代理程式 `--server`（gui/<uid> domain）。

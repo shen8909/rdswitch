@@ -23,7 +23,7 @@ mod machelper;
 fn main() -> ExitCode {
     use machelper::cli::{execute, Invocation, Ports};
     use machelper::rootfs::RootFs;
-    use machelper::system::{effective_uid, harden, Clock, Launchctl, Syslog, Visudo};
+    use machelper::system::{effective_uid, harden, Clock, Codesign, Launchctl, Syslog, Visudo};
     use std::ffi::OsString;
     use std::io::Write;
 
@@ -46,6 +46,7 @@ fn main() -> ExitCode {
         &Ports {
             files: &RootFs::system(),
             launchd: &Launchctl,
+            app: &Codesign,
             sudoers: &Visudo,
             pause: &Clock,
             stamp: &Clock,

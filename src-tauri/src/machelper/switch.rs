@@ -13,7 +13,7 @@ use super::approved;
 use super::config;
 use super::fault::{Code, Fault};
 use super::paths;
-use super::ports::{Domain, Job, Launchd, Pause, RootFiles, Stamp};
+use super::ports::{AppTrust, AppVerifier, Domain, Job, Launchd, Pause, RootFiles, Stamp};
 use super::request::Uid;
 use super::server::{Server, ServerId};
 use std::io;
@@ -130,6 +130,7 @@ pub fn lock_fault(e: io::Error) -> Fault {
 pub struct Switcher<'a> {
     pub files: &'a dyn RootFiles,
     pub launchd: &'a dyn Launchd,
+    pub app: &'a dyn AppVerifier,
     pub pause: &'a dyn Pause,
     pub stamp: &'a dyn Stamp,
 }
@@ -151,7 +152,7 @@ impl Switcher<'_> {
     }
 
     /// 停止任何工作之前的檢查：兩個工作的定義都在且安全、launchd 查得到狀態、
-    /// 備份資料夾可用、目前的設定檔可以安全改寫。
+    /// 備份資料夾可用、目前的設定檔可以安全改寫、RustDesk 是官方簽署的。
     fn preflight(&self, jobs: &Jobs, server: &Server) -> Result<(), Fault> {
         for job in jobs.stop_order() {
             self.files
@@ -166,7 +167,28 @@ impl Switcher<'_> {
             .list(paths::BACKUP_DIR)
             .map_err(Fault::io(Code::BackupFailed, "backup directory"))?;
         config::rewrite(self.read_config()?.as_deref(), server)?;
-        Ok(())
+        self.check_app() // 放在最後，縮短「檢查」到「重新啟動」之間的空窗
+    }
+
+    /// 重新啟動服務等於讓 launchd 以 root 執行 App 內的程式，而 admin 群組可以替換這個 App。
+    /// 不是官方簽署、被改過或無法確認，就不切換（執行中的服務維持原狀）。
+    fn check_app(&self) -> Result<(), Fault> {
+        let refuse = |code, why: &str| {
+            let app = paths::RUSTDESK_APP;
+            Err(Fault::new(code, format!("{app}: {why}")))
+        };
+        match self.app.verify(paths::RUSTDESK_APP) {
+            Ok(AppTrust::Official) => Ok(()),
+            Ok(AppTrust::NotOfficial) => refuse(
+                Code::AppNotOfficial,
+                "not signed by the official RustDesk team",
+            ),
+            Ok(AppTrust::Invalid) => refuse(
+                Code::AppSignatureInvalid,
+                "missing, unsigned or modified after signing",
+            ),
+            Err(e) => refuse(Code::AppCheckFailed, &format!("cannot run codesign: {e}")),
+        }
     }
 
     fn change(&self, jobs: &Jobs, server: &Server) -> Result<Switched, Failure> {
@@ -400,6 +422,7 @@ mod tests {
         Switcher {
             files: sys,
             launchd: sys,
+            app: sys,
             pause: sys,
             stamp: sys,
         }
@@ -488,6 +511,38 @@ mod tests {
         let sys = installed();
         sys.fail_always(&format!("list {}", paths::BACKUP_DIR));
         assert_rejected(&sys, Code::BackupFailed);
+    }
+
+    /// 可能被換掉的 RustDesk 不可由我們觸發重新啟動；原因要能分辨。
+    #[test]
+    fn rejects_rustdesk_that_is_not_official_or_cannot_be_checked() {
+        for (trust, code) in [
+            (AppTrust::Invalid, Code::AppSignatureInvalid),
+            (AppTrust::NotOfficial, Code::AppNotOfficial),
+        ] {
+            let sys = installed();
+            sys.set_app_trust(trust);
+            assert_rejected(&sys, code);
+        }
+        let sys = installed();
+        sys.fail_always("codesign");
+        assert_rejected(&sys, Code::AppCheckFailed);
+    }
+
+    /// 簽章檢查緊接在停止工作之前，而且檢查的就是服務所在的 App。
+    #[test]
+    fn checks_the_signature_right_before_stopping() {
+        let sys = installed();
+        switch(&sys, &target().id()).unwrap();
+        let events: Vec<String> = (0..sys.event_count())
+            .filter_map(|n| sys.event(n))
+            .collect();
+        let check = events
+            .iter()
+            .position(|e| e == "codesign /Applications/RustDesk.app")
+            .unwrap();
+        assert_eq!(events[check + 1], format!("print {AGENT}"));
+        assert_eq!(events[check + 2], format!("bootout {AGENT}"));
     }
 
     #[test]

@@ -2,7 +2,7 @@
 
 use super::admin::Admin;
 use super::fault::{Code, Fault};
-use super::ports::{Audit, InstallFiles, Launchd, Pause, Stamp, SudoersCheck};
+use super::ports::{AppVerifier, Audit, InstallFiles, Launchd, Pause, Stamp, SudoersCheck};
 use super::report::{audit_finish, audit_start, Report, Success};
 use super::request::{self, Command};
 use super::server::ServerId;
@@ -14,6 +14,7 @@ use std::io::Read;
 pub struct Ports<'a> {
     pub files: &'a dyn InstallFiles,
     pub launchd: &'a dyn Launchd,
+    pub app: &'a dyn AppVerifier,
     pub sudoers: &'a dyn SudoersCheck,
     pub pause: &'a dyn Pause,
     pub stamp: &'a dyn Stamp,
@@ -74,6 +75,7 @@ fn dispatch(
             let done = Switcher {
                 files: ports.files,
                 launchd: ports.launchd,
+                app: ports.app,
                 pause: ports.pause,
                 stamp: ports.stamp,
             }
@@ -107,6 +109,7 @@ fn dispatch(
 
 #[cfg(test)]
 mod tests {
+    use super::super::ports::AppTrust;
     use super::super::server::Server;
     use super::super::testkit::{server, FakeSystem};
     use super::super::{approved, paths};
@@ -123,6 +126,7 @@ mod tests {
         let ports = Ports {
             files: sys,
             launchd: sys,
+            app: sys,
             sudoers: sys,
             pause: sys,
             stamp: sys,
@@ -211,6 +215,21 @@ mod tests {
 
         assert!(run(&sys, &["remove"], 0, None, &id).is_ok());
         assert_eq!(code(run(&sys, &[], 0, Some("501"), &id)), Code::NotApproved);
+    }
+
+    /// 呼叫者要能分辨原因，紀錄要有細節。
+    #[test]
+    fn reports_why_rustdesk_is_not_trusted() {
+        let sys = installed();
+        sys.set_app_trust(AppTrust::NotOfficial);
+        let id = server("192.0.2.10:21116").id().to_string();
+        let r = run(&sys, &[], 0, Some("501"), &id);
+        assert_eq!(
+            r.to_json(),
+            r#"{"protocol":1,"ok":false,"code":"app_not_official","config":"original","services":"untouched"}"#
+        );
+        let lines = sys.audit.borrow();
+        assert!(lines[1].contains("not signed by the official"), "{lines:?}");
     }
 
     #[test]

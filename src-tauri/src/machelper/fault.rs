@@ -30,6 +30,12 @@ pub enum Code {
     ListFull,
     /// 找不到 RustDesk 的服務定義，或其權限不安全。
     ServiceMissing,
+    /// RustDesk 的簽章無效：沒有簽章、內容被改過，或 App 不存在。
+    AppSignatureInvalid,
+    /// RustDesk 有有效的簽章，但不是官方簽署的。
+    AppNotOfficial,
+    /// 無法執行簽章檢查，因此不能確認 RustDesk 是否可信。
+    AppCheckFailed,
     /// 無法查詢 launchd 的狀態（例如使用者沒有登入圖形介面）。
     LaunchdQuery,
     /// root 設定檔無法讀取或權限不安全。
@@ -64,6 +70,9 @@ impl Code {
             Self::NotApproved => "not_approved",
             Self::ListFull => "list_full",
             Self::ServiceMissing => "service_missing",
+            Self::AppSignatureInvalid => "app_signature_invalid",
+            Self::AppNotOfficial => "app_not_official",
+            Self::AppCheckFailed => "app_check_failed",
             Self::LaunchdQuery => "launchd_query",
             Self::ConfigUnreadable => "config_unreadable",
             Self::ConfigInvalid => "config_invalid",

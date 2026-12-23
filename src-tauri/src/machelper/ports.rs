@@ -82,6 +82,22 @@ pub trait Launchd {
     fn bootstrap(&self, job: &Job) -> io::Result<()>;
 }
 
+/// RustDesk App 的簽章檢查結果。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AppTrust {
+    /// 簽章有效，而且是官方簽署的。
+    Official,
+    /// 簽章有效，但不是官方簽署的。
+    NotOfficial,
+    /// 沒有簽章、內容被改過，或 App 不存在。
+    Invalid,
+}
+
+pub trait AppVerifier {
+    /// 檢查 `app` 是否為官方簽署且未被修改的 RustDesk；無法檢查時回傳錯誤，不可猜測。
+    fn verify(&self, app: &str) -> io::Result<AppTrust>;
+}
+
 pub trait SudoersCheck {
     /// 語法檢查（`visudo -cf`）；不通過就回傳錯誤。
     fn check(&self, file: &Path) -> io::Result<()>;
