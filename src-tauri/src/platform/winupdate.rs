@@ -6,23 +6,79 @@
 //! - 外掛以 ShellExecuteW 開啟安裝檔，會查詢使用者可改寫的 HKCU 檔案關聯；
 //!   這裡以絕對路徑直接建立行程，不經過 shell。
 //!
-//! 任何一步失敗都中止更新，沒有退回 %TEMP% 的路徑。
+//! 安裝程式自己也會把外掛 DLL 等檔案解壓到 %TEMP% 再載入，所以啟動時只在它的環境裡把
+//! TEMP、TMP 指向同樣受保護的子資料夾；原值另外傳入，由安裝掛鉤（windows/hooks.nsh）
+//! 在重新啟動本程式之前還原。
+//!
+//! 任何一步失敗都中止更新，沒有退回使用者 %TEMP% 的路徑。
 
 use super::{securefs, winacl};
+use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
 use std::io::{self, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf, Prefix};
 use std::process::{Command, Stdio};
 
 /// 固定檔名：資料夾只有系統管理員可寫入，不需要靠亂數避免被猜到；
 /// 上一個安裝程式還在執行時會刪不掉而中止，也避免同時執行兩個。
 const INSTALLER_NAME: &str = "rdswitch-setup.exe";
 
+/// 安裝程式專用的暫存子資料夾。
+const TEMP_NAME: &str = "temp";
+
+/// 要改向的環境變數，以及把原值交給安裝掛鉤的變數。名稱是與 windows/hooks.nsh 的約定。
+const TEMP_VARS: [(&str, &str); 2] = [
+    ("TEMP", "RDSWITCH_RESTORE_TEMP"),
+    ("TMP", "RDSWITCH_RESTORE_TMP"),
+];
+
+/// 原值的長度上限（UTF-16 單位）。GetTempPath 本來就不支援更長的路徑，
+/// 也確保不會超過安裝程式的字串緩衝區（1024）而被截斷。
+const MAX_TEMP_LEN: usize = 260;
+
 #[derive(Debug)]
 pub enum StageError {
     /// 無法在安全的位置準備好安裝檔。
     Prepare(io::Error),
     Launch(io::Error),
+}
+
+/// 準備好、可以啟動的安裝檔。
+pub struct Staged {
+    pub installer: PathBuf,
+    /// 安裝程式專用的暫存資料夾，權限要求與安裝檔的資料夾相同。
+    pub temp: PathBuf,
+}
+
+/// 本程式目前的 TEMP、TMP（順序同 `TEMP_VARS`），安裝後要還原；空字串代表沒有設定。
+#[derive(Debug, PartialEq)]
+pub struct OriginalTemp([String; 2]);
+
+impl OriginalTemp {
+    /// 以 `var` 讀取環境變數。值不正確時回傳該變數的名稱。
+    pub fn read(var: &dyn Fn(&str) -> Option<OsString>) -> Result<Self, &'static str> {
+        let value = |name| match var(name) {
+            None => Ok(String::new()),
+            Some(v) if v.is_empty() => Ok(String::new()),
+            Some(v) => temp_path(&v).map(str::to_owned).ok_or(name),
+        };
+        let [(temp, _), (tmp, _)] = TEMP_VARS;
+        Ok(Self([value(temp)?, value(tmp)?]))
+    }
+}
+
+/// 只接受磁碟或網路共用的絕對路徑，且不含路徑不允許的字元。
+fn temp_path(value: &OsStr) -> Option<&str> {
+    let s = value.to_str()?;
+    let mut parts = Path::new(s).components();
+    let absolute = matches!(
+        parts.next(),
+        Some(Component::Prefix(p)) if matches!(p.kind(), Prefix::Disk(_) | Prefix::UNC(..))
+    ) && parts.next() == Some(Component::RootDir);
+    let clean = !s
+        .chars()
+        .any(|c| c.is_control() || matches!(c, '"' | '<' | '>' | '|' | '?' | '*'));
+    (absolute && clean && s.encode_utf16().count() <= MAX_TEMP_LEN).then_some(s)
 }
 
 /// 安裝檔的暫存位置。安全檢查由外部注入，方便在一般權限下測試。
@@ -43,14 +99,14 @@ impl<'a> Stage<'a> {
     pub fn run(
         &self,
         installer: &[u8],
-        launch: &mut dyn FnMut(&Path) -> io::Result<()>,
+        launch: &mut dyn FnMut(&Staged) -> io::Result<()>,
     ) -> Result<(), StageError> {
-        // 持有到啟動之後：期間資料夾與其上層都無法被改名或換成 junction
-        let dir = self.open().map_err(StageError::Prepare)?;
+        // 兩個資料夾都持有到啟動之後：期間它們與其上層都無法被改名或換成 junction
+        let dir = self.open(self.dir).map_err(StageError::Prepare)?;
         let result = self
             .write(&dir, installer)
             .map_err(StageError::Prepare)
-            .and_then(|path| launch(&path).map_err(StageError::Launch));
+            .and_then(|(staged, _temp)| launch(&staged).map_err(StageError::Launch));
         if result.is_err() {
             drop(dir);
             if let Err(e) = self.clean() {
@@ -60,31 +116,36 @@ impl<'a> Stage<'a> {
         result
     }
 
-    /// 移除先前留下的安裝檔與資料夾；沒有東西可清時不建立任何東西。
+    /// 移除先前留下的安裝檔、暫存子資料夾與資料夾；沒有東西可清時不建立任何東西。
     pub fn clean(&self) -> io::Result<()> {
-        match fs::symlink_metadata(self.dir) {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
-            other => other?,
-        };
-        let dir = self.open()?;
-        remove_installer(&dir)?;
+        if !exists(self.dir)? {
+            return Ok(());
+        }
+        let dir = self.open(self.dir)?;
+        self.remove_leftovers(&dir)?;
         drop(dir);
         fs::remove_dir(self.dir)
     }
 
-    fn open(&self) -> io::Result<securefs::SecureDir> {
-        let dir = securefs::prepare_private_dir(self.dir, true)?;
+    /// 建立（或開啟既有的）資料夾並確認只有系統管理員可寫入。
+    fn open(&self, path: &Path) -> io::Result<securefs::SecureDir> {
+        let dir = securefs::prepare_private_dir(path, true)?;
         if let Err(e) = (self.verify)(dir.handle()) {
             drop(dir);
             // 只會移除空資料夾；失敗不影響結果，原因已經要回報
-            let _ = fs::remove_dir(self.dir);
+            let _ = fs::remove_dir(path);
             return Err(e);
         }
         Ok(dir)
     }
 
-    fn write(&self, dir: &securefs::SecureDir, installer: &[u8]) -> io::Result<PathBuf> {
-        remove_installer(dir)?;
+    /// 回傳的 `SecureDir` 是暫存子資料夾，呼叫端必須持有到啟動之後。
+    fn write(
+        &self,
+        dir: &securefs::SecureDir,
+        installer: &[u8],
+    ) -> io::Result<(Staged, securefs::SecureDir)> {
+        self.remove_leftovers(dir)?;
         // 安裝程式會優先從自己的資料夾載入 DLL，不接受來路不明的檔案
         if let Some(entry) = fs::read_dir(self.dir)?.next() {
             return Err(io::Error::new(
@@ -92,33 +153,66 @@ impl<'a> Stage<'a> {
                 format!("unexpected file: {}", entry?.path().display()),
             ));
         }
+        let staged = Staged {
+            installer: self.dir.join(INSTALLER_NAME),
+            temp: self.dir.join(TEMP_NAME),
+        };
+        let temp = self.open(&staged.temp)?;
         let mut file = dir.create_private_file(INSTALLER_NAME)?;
         // 寫入前先確認：擁有者或權限不對時，內容寫進去之後仍可能被改掉
         (self.verify)(&file)?;
         file.write_all(installer)?;
         file.sync_all()?;
-        Ok(self.dir.join(INSTALLER_NAME))
+        Ok((staged, temp))
+    }
+
+    /// 只移除自己建立的兩個項目，其他檔案一律不動。
+    /// 先刪安裝檔：刪不掉代表安裝程式還在執行，它的暫存資料夾也不能動。
+    fn remove_leftovers(&self, dir: &securefs::SecureDir) -> io::Result<()> {
+        match dir.remove_file(INSTALLER_NAME) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            other => other?,
+        }
+        let temp = self.dir.join(TEMP_NAME);
+        if !exists(&temp)? {
+            return Ok(());
+        }
+        // 確認是真正的資料夾（不是 junction 或檔案）且權限正確，才遞迴刪除；
+        // 上層仍由 `dir` 持有，remove_dir_all 本身也不會跟著裡面的連結走
+        drop(self.open(&temp)?);
+        fs::remove_dir_all(&temp)
     }
 }
 
-fn remove_installer(dir: &securefs::SecureDir) -> io::Result<()> {
-    match dir.remove_file(INSTALLER_NAME) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-        other => other,
+/// 路徑本身是否存在（不跟隨連結）。
+fn exists(path: &Path) -> io::Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
     }
 }
 
 /// 啟動安裝程式的指令。參數與更新外掛的 passive 模式相同（Tauri NSIS 範本的約定）：
 /// `/P` 只顯示進度、`/UPDATE` 更新、`/R` 完成後重新啟動本程式、`/ARGS` 之後是重新啟動的參數。
-pub fn installer_command(installer: &Path, start_minimized: bool) -> Command {
-    let mut c = Command::new(installer);
+///
+/// TEMP、TMP 只在安裝程式的環境裡改向，本程式自己的環境不變。
+pub fn installer_command(
+    staged: &Staged,
+    original: &OriginalTemp,
+    start_minimized: bool,
+) -> Command {
+    let mut c = Command::new(&staged.installer);
     c.args(["/P", "/UPDATE", "/R", "/ARGS"]);
     if start_minimized {
         c.arg("--minimized");
     }
     // 不沿用本程式的工作目錄，它可能是使用者可寫入的位置
-    if let Some(dir) = installer.parent() {
+    if let Some(dir) = staged.installer.parent() {
         c.current_dir(dir);
+    }
+    for ((name, restore), value) in TEMP_VARS.iter().zip(&original.0) {
+        c.env(name, &staged.temp).env(restore, value);
     }
     c.stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -167,8 +261,21 @@ mod tests {
         }
     }
 
-    fn must_not_launch(p: &Path) -> io::Result<()> {
-        panic!("不應該啟動 {}", p.display());
+    fn must_not_launch(staged: &Staged) -> io::Result<()> {
+        panic!("不應該啟動 {}", staged.installer.display());
+    }
+
+    fn junction(link: &Path, target: &Path) {
+        let made = Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .args([link, target])
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "建立 junction 失敗");
+    }
+
+    fn original(temp: &str, tmp: &str) -> OriginalTemp {
+        OriginalTemp([temp.into(), tmp.into()])
     }
 
     #[test]
@@ -178,16 +285,22 @@ mod tests {
         let stage = accepting(&dir);
         let mut launched = None;
         stage
-            .run(DATA, &mut |p| {
-                assert_eq!(fs::read(p)?, DATA);
-                // 啟動期間資料夾不能被換掉
+            .run(DATA, &mut |staged| {
+                assert_eq!(fs::read(&staged.installer)?, DATA);
+                assert_eq!(staged.temp, dir.join(TEMP_NAME));
+                assert_eq!(fs::read_dir(&staged.temp)?.count(), 0);
+                // 啟動期間兩個資料夾都不能被換掉
                 assert!(fs::rename(&dir, t.0.join("moved")).is_err());
-                launched = Some(p.to_path_buf());
+                assert!(fs::rename(&staged.temp, t.0.join("moved")).is_err());
+                launched = Some(staged.installer.clone());
                 Ok(())
             })
             .unwrap();
         assert_eq!(launched, Some(dir.join(INSTALLER_NAME)));
         assert!(dir.join(INSTALLER_NAME).exists(), "安裝程式執行中，要留著");
+        // 安裝程式當掉時會留下的檔案
+        fs::create_dir(dir.join(TEMP_NAME).join("nsa1.tmp")).unwrap();
+        fs::write(dir.join(TEMP_NAME).join("nsa1.tmp/System.dll"), b"x").unwrap();
 
         stage.clean().unwrap();
         assert!(!dir.exists());
@@ -237,18 +350,90 @@ mod tests {
         let target = t.0.join("target");
         fs::create_dir(&target).unwrap();
         fs::write(target.join(INSTALLER_NAME), b"other").unwrap();
-        let made = Command::new("cmd")
-            .args(["/c", "mklink", "/J"])
-            .args([&dir, &target])
-            .output()
-            .unwrap();
-        assert!(made.status.success(), "建立 junction 失敗");
+        junction(&dir, &target);
 
         let stage = accepting(&dir);
         assert!(stage.run(DATA, &mut must_not_launch).is_err());
         assert!(stage.clean().is_err());
         assert_eq!(fs::read(target.join(INSTALLER_NAME)).unwrap(), b"other");
         fs::remove_dir(&dir).unwrap();
+    }
+
+    /// 暫存子資料夾被換成 junction：不可啟動，清除時也不可動到它指向的內容。
+    #[test]
+    fn a_junction_as_the_temp_directory_is_refused_and_its_target_is_untouched() {
+        let t = TestDir::new("temp-junction");
+        let dir = t.stage();
+        let target = t.0.join("target");
+        fs::create_dir(&dir).unwrap();
+        fs::create_dir(&target).unwrap();
+        fs::write(target.join("keep.txt"), b"keep").unwrap();
+        junction(&dir.join(TEMP_NAME), &target);
+
+        let stage = accepting(&dir);
+        let e = stage.run(DATA, &mut must_not_launch).unwrap_err();
+        assert!(matches!(e, StageError::Prepare(_)), "{e:?}");
+        assert!(stage.clean().is_err());
+        assert_eq!(fs::read(target.join("keep.txt")).unwrap(), b"keep");
+        fs::remove_dir(dir.join(TEMP_NAME)).unwrap();
+    }
+
+    /// 暫存子資料夾裡面的連結只移除連結本身，不跟著刪除它指向的內容。
+    #[test]
+    fn links_inside_the_temp_directory_are_removed_without_following_them() {
+        let t = TestDir::new("temp-link");
+        let dir = t.stage();
+        let target = t.0.join("target");
+        fs::create_dir(&target).unwrap();
+        fs::write(target.join("keep.txt"), b"keep").unwrap();
+        fs::create_dir_all(dir.join(TEMP_NAME)).unwrap();
+        junction(&dir.join(TEMP_NAME).join("link"), &target);
+
+        accepting(&dir).clean().unwrap();
+        assert!(!dir.exists());
+        assert_eq!(fs::read(target.join("keep.txt")).unwrap(), b"keep");
+    }
+
+    /// 暫存子資料夾的擁有者或權限不對：不可寫入安裝檔，也不可啟動；既有的內容不刪除。
+    #[test]
+    fn an_unsafe_temp_directory_is_refused() {
+        let t = TestDir::new("temp-acl");
+        let dir = t.stage();
+        let checked = std::cell::Cell::new(0);
+        let stage = Stage {
+            dir: &dir,
+            verify: &|f| {
+                assert!(f.metadata()?.is_dir(), "不應該建立安裝檔");
+                checked.set(checked.get() + 1);
+                // 第一個是外層資料夾，其餘是暫存子資料夾；失敗後的清除會再檢查外層
+                if checked.get() == 2 {
+                    Err(io::ErrorKind::PermissionDenied.into())
+                } else {
+                    Ok(())
+                }
+            },
+        };
+        let e = stage.run(DATA, &mut must_not_launch).unwrap_err();
+        assert!(matches!(e, StageError::Prepare(_)), "{e:?}");
+        assert!(!dir.exists());
+
+        fs::create_dir_all(dir.join(TEMP_NAME)).unwrap();
+        fs::write(dir.join(TEMP_NAME).join("other.txt"), b"other").unwrap();
+        checked.set(0);
+        assert!(stage.clean().is_err());
+        assert!(dir.join(TEMP_NAME).join("other.txt").exists());
+    }
+
+    #[test]
+    fn a_file_in_place_of_the_temp_directory_is_refused_and_kept() {
+        let t = TestDir::new("temp-file");
+        let dir = t.stage();
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join(TEMP_NAME), b"other").unwrap();
+        let stage = accepting(&dir);
+        assert!(stage.run(DATA, &mut must_not_launch).is_err());
+        assert!(stage.clean().is_err());
+        assert_eq!(fs::read(dir.join(TEMP_NAME)).unwrap(), b"other");
     }
 
     #[test]
@@ -277,7 +462,9 @@ mod tests {
     fn a_leftover_is_replaced_but_a_busy_one_stops_the_update() {
         let t = TestDir::new("leftover");
         let dir = t.stage();
-        fs::create_dir(&dir).unwrap();
+        let in_use = dir.join(TEMP_NAME).join("in-use.dll");
+        fs::create_dir_all(dir.join(TEMP_NAME)).unwrap();
+        fs::write(&in_use, b"x").unwrap();
         let file = dir.join(INSTALLER_NAME);
         fs::write(&file, b"old").unwrap();
         let stage = accepting(&dir);
@@ -291,11 +478,13 @@ mod tests {
         assert!(stage.run(DATA, &mut must_not_launch).is_err());
         assert!(stage.clean().is_err());
         assert_eq!(fs::read(&file).unwrap(), b"old");
+        assert!(in_use.exists(), "安裝程式還在執行，不可清掉它的暫存檔");
         drop(busy);
 
         stage
-            .run(DATA, &mut |p| {
-                assert_eq!(fs::read(p)?, DATA);
+            .run(DATA, &mut |staged| {
+                assert_eq!(fs::read(&staged.installer)?, DATA);
+                assert!(!in_use.exists(), "暫存資料夾必須是空的");
                 Ok(())
             })
             .unwrap();
@@ -314,8 +503,8 @@ mod tests {
         let stage = accepting(&dir);
         let mut child = None;
         stage
-            .run(&fs::read(hostname).unwrap(), &mut |p| {
-                child = Some(installer_command(p, true).spawn()?);
+            .run(&fs::read(hostname).unwrap(), &mut |staged| {
+                child = Some(installer_command(staged, &original("", ""), true).spawn()?);
                 Ok(())
             })
             .unwrap();
@@ -337,8 +526,9 @@ mod tests {
         };
         let mut launched = false;
         let e = Stage::new(&dir)
-            .run(DATA, &mut |p| {
-                assert!(p.starts_with(&program_files));
+            .run(DATA, &mut |staged| {
+                assert!(staged.installer.starts_with(&program_files));
+                assert!(staged.temp.starts_with(&program_files));
                 launched = true;
                 Err(io::ErrorKind::Other.into())
             })
@@ -348,15 +538,139 @@ mod tests {
         assert!(!dir.exists());
     }
 
+    fn staged() -> Staged {
+        Staged {
+            installer: r"C:\x\setup.exe".into(),
+            temp: r"C:\x\temp".into(),
+        }
+    }
+
     #[test]
     fn installer_arguments_match_the_updater_contract() {
         let args = |minimized| {
-            installer_command(Path::new(r"C:\x\setup.exe"), minimized)
+            installer_command(&staged(), &original("", ""), minimized)
                 .get_args()
                 .map(|a| a.to_string_lossy().into_owned())
                 .collect::<Vec<_>>()
         };
         assert_eq!(args(false), ["/P", "/UPDATE", "/R", "/ARGS"]);
         assert_eq!(args(true), ["/P", "/UPDATE", "/R", "/ARGS", "--minimized"]);
+    }
+
+    /// 只有安裝程式的環境改向；沒有設定的變數以空字串傳遞，掛鉤才知道要移除。
+    #[test]
+    fn only_the_installer_gets_the_redirected_temp() {
+        let before = [std::env::var_os("TEMP"), std::env::var_os("TMP")];
+        let c = installer_command(&staged(), &original(r"C:\Users\a b\Temp", ""), false);
+        let envs: std::collections::BTreeMap<_, _> = c
+            .get_envs()
+            .map(|(k, v)| (k.to_str().unwrap(), v.unwrap().to_str().unwrap()))
+            .collect();
+        let expected = std::collections::BTreeMap::from([
+            ("TEMP", r"C:\x\temp"),
+            ("TMP", r"C:\x\temp"),
+            ("RDSWITCH_RESTORE_TEMP", r"C:\Users\a b\Temp"),
+            ("RDSWITCH_RESTORE_TMP", ""),
+        ]);
+        assert_eq!(envs, expected);
+        assert_eq!(before, [std::env::var_os("TEMP"), std::env::var_os("TMP")]);
+    }
+
+    /// 真的建立子行程，確認改向與原值都傳得到（空字串也要存在）。
+    #[test]
+    fn the_child_process_sees_the_redirected_and_original_values() {
+        let cmd = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join(r"System32\cmd.exe");
+        let source = installer_command(&staged(), &original(r"C:\T%TEMP%", ""), false);
+        let mut c = Command::new(cmd);
+        c.args(["/d", "/c", "set"]);
+        for (k, v) in source.get_envs() {
+            c.env(k, v.unwrap());
+        }
+        let out = String::from_utf8_lossy(&c.output().unwrap().stdout).into_owned();
+        let has = |line: &str| out.lines().any(|l| l.trim_end().eq_ignore_ascii_case(line));
+        assert!(has(r"TEMP=C:\x\temp"));
+        assert!(has(r"TMP=C:\x\temp"));
+        assert!(has(r"RDSWITCH_RESTORE_TEMP=C:\T%TEMP%"));
+        assert!(has("RDSWITCH_RESTORE_TMP="));
+    }
+
+    #[test]
+    fn original_temp_accepts_paths_and_unset_values() {
+        let read = |temp: Option<&str>, tmp: Option<&str>| {
+            OriginalTemp::read(&|name| match name {
+                "TEMP" => temp.map(Into::into),
+                "TMP" => tmp.map(Into::into),
+                other => panic!("不應該讀取 {other}"),
+            })
+        };
+        assert_eq!(
+            read(
+                Some(r"C:\Users\王 小明\AppData\Local\Temp"),
+                Some(r"D:\Temp\")
+            ),
+            Ok(original(
+                r"C:\Users\王 小明\AppData\Local\Temp",
+                r"D:\Temp\"
+            ))
+        );
+        assert_eq!(
+            read(Some(r"\\server\share\temp"), Some(r"C:\USERS\ME~1\Temp")),
+            Ok(original(r"\\server\share\temp", r"C:\USERS\ME~1\Temp"))
+        );
+        assert_eq!(read(None, Some("")), Ok(original("", "")));
+        // 哪一個變數有問題要說得出來
+        assert_eq!(read(Some(r"C:\T"), Some("relative")), Err("TMP"));
+        assert_eq!(read(Some("relative"), None), Err("TEMP"));
+    }
+
+    #[test]
+    fn malformed_original_temp_is_refused() {
+        use std::os::windows::ffi::OsStringExt;
+        let long = format!(r"C:\{}", "a".repeat(MAX_TEMP_LEN - 3));
+        assert!(temp_path(OsStr::new(&long)).is_some());
+        for bad in [
+            "temp",
+            r"..\temp",
+            r"\temp",
+            "C:temp",
+            r"%USERPROFILE%\Temp",
+            r"\\?\C:\Temp",
+            r"\\.\PhysicalDrive0",
+            "C:\\Temp\"",
+            "C:\\Temp\r\nX=1",
+            "C:\\Temp\0",
+            r"C:\Te|mp",
+            r"C:\Te*mp",
+            &format!("{long}a"),
+        ] {
+            assert_eq!(temp_path(OsStr::new(bad)), None, "{bad:?}");
+        }
+        // 不成對的代理字元無法完整傳給安裝程式
+        let broken = OsString::from_wide(&[0x43, 0x3a, 0x5c, 0xd800]);
+        assert_eq!(temp_path(&broken), None);
+    }
+
+    /// 掛鉤是獨立的 NSIS 檔案，編譯器不會檢查兩邊的約定，所以在這裡比對。
+    #[test]
+    fn the_installer_hook_restores_the_same_variables() {
+        let code: Vec<&str> = include_str!("../../windows/hooks.nsh")
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty() && !l.starts_with(';'))
+            .collect();
+        let hook = code
+            .iter()
+            .position(|l| *l == "!macro NSIS_HOOK_POSTINSTALL")
+            .expect("缺少安裝後的掛鉤");
+        for (name, restore) in TEMP_VARS {
+            assert_eq!(restore, format!("RDSWITCH_RESTORE_{name}"));
+            let call = format!("!insertmacro RDSWITCH_RESTORE_ENV {name}");
+            assert!(code[hook..].contains(&call.as_str()), "沒有還原 {name}");
+        }
+        assert!(code.contains(&r#"ReadEnvStr $R9 "RDSWITCH_RESTORE_${NAME}""#));
+        // 使用者可控制的原值不可展開到呼叫字串裡
+        for line in code.iter().filter(|l| l.starts_with("System::Call")) {
+            assert!(!line.replace("${NAME}", "").contains('$'), "{line}");
+        }
     }
 }

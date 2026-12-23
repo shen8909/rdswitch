@@ -350,6 +350,15 @@ const TABLE: &[(&str, [&str; 4])] = &[
         ],
     ),
     (
+        "err.update_invalid_temp",
+        [
+            "環境變數 {name} 的值不是有效的資料夾路徑，已中止更新。請修正後重新啟動本程式再試",
+            "The environment variable {name} is not a valid folder path, so the update was stopped. Correct it, restart this app and try again.",
+            "环境变量 {name} 的值不是有效的文件夹路径，已中止更新。请修正后重新启动本程序再试",
+            "環境変数 {name} の値が有効なフォルダーのパスではないため、更新を中止しました。修正してからこのアプリを再起動し、もう一度お試しください",
+        ],
+    ),
+    (
         "err.update_launch",
         ["無法啟動安裝程式：{err}", "Could not start the installer: {err}", "无法启动安装程序：{err}", "インストーラーを起動できませんでした：{err}"],
     ),
