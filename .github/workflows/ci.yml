@@ -93,7 +93,7 @@ jobs:
         with:
           workspaces: src-tauri
 
-      # 更新簽章的整合測試需要真實簽章過的安裝檔，沒有設定環境變數時會自動略過；
+      # 更新簽章的整合測試需要真實簽章過的安裝檔，標了 #[ignore]，這裡不會執行；
       # 這裡跑的是單元測試與其餘整合測試。
       - name: cargo test
         run: cargo test --locked --manifest-path src-tauri/Cargo.toml
