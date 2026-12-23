@@ -34,6 +34,12 @@ pub struct SecureDir {
 }
 
 impl SecureDir {
+    /// 已開啟的資料夾 handle，供查詢擁有者與 ACL（不再以路徑重新解析）。
+    #[cfg(windows)]
+    pub fn handle(&self) -> &File {
+        &self.inner.handle
+    }
+
     /// 在這個資料夾內建立新的私有檔案：已存在（含 symlink）就失敗，不覆蓋、不跟隨。
     /// `name` 必須是單一路徑區段（見 `valid_leaf`）。
     pub fn create_private_file(&self, name: &str) -> io::Result<File> {
@@ -568,7 +574,7 @@ mod imp {
 
     pub struct Dir {
         /// 不給 FILE_SHARE_DELETE 的資料夾 handle：持有期間資料夾與其上層都無法被改名或刪除。
-        _handle: File,
+        pub handle: File,
         path: PathBuf,
     }
 
@@ -764,7 +770,7 @@ mod imp {
         }
         Ok(SecureDir {
             inner: Dir {
-                _handle: handle,
+                handle,
                 path: dir.to_path_buf(),
             },
         })

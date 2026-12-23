@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Tauri 打包時會自動把這個檔案合併進 App 的 Info.plist；版本、名稱、識別碼由 tauri.conf.json 產生，不要寫在這裡。 -->
+<plist version="1.0">
+<dict>
+	<!-- 切換前以 osascript 請 RustDesk 自行結束，macOS 會用這段文字詢問使用者是否允許 -->
+	<key>NSAppleEventsUsageDescription</key>
+	<string>rdswitch asks RustDesk to quit before switching servers, so that the new settings take effect.</string>
+</dict>
+</plist>

@@ -309,7 +309,7 @@ fn user_config() -> PathBuf {
 /// 目前生效的四個欄位（沒有名稱）：已安裝服務且有權限時，向執行中的 RustDesk 詢問
 /// （設定檔可能與記憶體不一致）；任何一欄問不到就整組改用設定檔，不混用兩種來源。
 pub fn current() -> Profile {
-    if platform::service_installed() && platform::is_elevated() {
+    if platform::service_installed() && platform::elevation().allows_admin_operations() {
         if let Some(p) = Profile::from_options(|k| platform::rustdesk_get_option(k).ok()) {
             return p;
         }
@@ -325,14 +325,14 @@ fn config_in(text: &str) -> Profile {
     Profile::from_options(|k| Some(opts.get(k).cloned().unwrap_or_default())).unwrap_or_default()
 }
 
-/// 備份寫入器：備份資料夾位於使用者可寫的位置，以系統管理員/root 執行時採嚴格檢查。
+/// 備份寫入器：備份資料夾位於使用者可寫的位置，以系統管理員/root 執行（或無法確定）時採嚴格檢查。
 fn with_backup_writer<T>(
     f: impl FnOnce(&backup::Writer) -> Result<T, String>,
 ) -> Result<T, String> {
     let dir = platform::app_data_dir().join("backups");
     f(&backup::Writer {
         dir: &dir,
-        strict: platform::is_elevated(),
+        strict: platform::elevation().requires_strict_checks(),
         now_secs: &backup::unix_now,
         nonce: &backup::os_random_u64,
         keep: backup::MAX_BACKUPS,
@@ -341,7 +341,7 @@ fn with_backup_writer<T>(
 
 /// 讀取 RustDesk 設定檔（備份來源，也是改寫的基礎）；不存在回傳 None。
 /// 以管理員身分讀取使用者可控的連結，會把系統檔案內容複製到使用者看得到的位置，
-/// 因此最後一段是 symlink/junction 一律拒絕，`strict`（已提權）時整條路徑都不得有。
+/// 因此最後一段是 symlink/junction 一律拒絕，`strict`（已提權或無法確定）時整條路徑都不得有。
 fn read_source(cfg: &Path, strict: bool) -> std::io::Result<Option<Vec<u8>>> {
     match platform::securefs::read_no_follow(cfg, strict) {
         Ok(d) => Ok(Some(d)),
@@ -352,7 +352,7 @@ fn read_source(cfg: &Path, strict: bool) -> std::io::Result<Option<Vec<u8>>> {
 
 /// `tag` 區分來源（user/service）。來源不存在就略過。
 fn backup(cfg: &Path, tag: &str) -> Result<(), String> {
-    let data = read_source(cfg, platform::is_elevated())
+    let data = read_source(cfg, platform::elevation().requires_strict_checks())
         .map_err(|e| path_error("err.backup_failed", cfg, e))?;
     match data {
         Some(d) => write_backup(tag, &d),
@@ -392,7 +392,7 @@ impl OptionStore for ServiceOptions<'_> {
 fn apply_via_cli(p: &Profile) -> Result<(), String> {
     // 平台不支援（macOS）時直接說明原因，不論目前是否已是管理員，都不以管理員權限執行 RustDesk
     platform::ensure_service_switch_supported()?;
-    let elevated = platform::is_elevated();
+    let elevated = platform::elevation().allows_admin_operations();
     // 不是管理員時：Linux 可在切換當下跳出系統密碼視窗；Windows 則要求以管理員啟動
     if !elevated && !platform::can_elevate_on_demand() {
         return Err(tr("err.need_admin"));
@@ -423,21 +423,22 @@ fn apply_via_cli(p: &Profile) -> Result<(), String> {
     }
 }
 
-/// 離開作用域時一定會重新啟動先前關閉的 GUI（含失敗的提早返回），避免使用者的 RustDesk 被關掉就不再開。
+/// 保證先前關閉的 GUI 一定會重新啟動，避免使用者的 RustDesk 被關掉就不再開。
+/// 一般流程（不論切換成功或失敗）都呼叫 `restart` 並回報結果；離開作用域時的重啟只是 panic 時的保險。
 struct GuiRestart {
-    stopped: Vec<String>,
+    stopped: Vec<platform::GuiProcess>,
     armed: bool,
 }
 
 impl GuiRestart {
-    fn new(stopped: Vec<String>) -> Self {
+    fn new(stopped: Vec<platform::GuiProcess>) -> Self {
         Self {
             stopped,
             armed: true,
         }
     }
 
-    /// 正常流程：重啟並回報結果（呼叫端要讓使用者知道有沒有成功）。
+    /// 重啟並回報結果（呼叫端要讓使用者知道有沒有成功）。
     fn restart(mut self) -> Result<(), String> {
         self.armed = false;
         platform::start_gui(&self.stopped)
@@ -459,19 +460,34 @@ impl Drop for GuiRestart {
 fn apply_via_file(p: &Profile) -> Result<(), String> {
     let cfg = user_config();
     // RustDesk 結束時會回寫設定，必須先確實關閉
-    let stopped = match platform::stop_gui() {
-        Ok(s) => s,
-        Err(f) => {
-            drop(GuiRestart::new(f.stopped)); // 已被關掉的部分要還原
-            return Err(f.message);
+    let (gui, applied) = match platform::stop_gui() {
+        Ok(stopped) => {
+            let gui = GuiRestart::new(stopped);
+            let applied = write_config_file(&cfg, p, &AtomicWriter::system(), |d| {
+                write_backup("user", d)
+            });
+            (gui, applied)
         }
+        // 已被關掉的部分要還原
+        Err(f) => (GuiRestart::new(f.stopped), Err(f.message)),
     };
-    let gui = GuiRestart::new(stopped);
-    write_config_file(&cfg, p, &AtomicWriter::system(), |d| {
-        write_backup("user", d)
-    })?;
-    gui.restart()
-        .map_err(|e| trf("err.start_gui_failed", &[("err", &e)]))
+    with_restart_result(applied, gui.restart())
+}
+
+/// 合併「切換」與「重新啟動 GUI」的結果。任何一邊失敗都要讓使用者看到：
+/// 切換失敗時若 GUI 也開不回來，使用者必須知道要自行開啟。
+fn with_restart_result(
+    applied: Result<(), String>,
+    restarted: Result<(), String>,
+) -> Result<(), String> {
+    match (applied, restarted) {
+        (applied, Ok(())) => applied,
+        (Ok(()), Err(e)) => Err(trf("err.start_gui_failed", &[("err", &e)])),
+        (Err(e), Err(restart_err)) => Err(trf(
+            "err.failed_and_not_restarted",
+            &[("err", &e), ("restart_err", &restart_err)],
+        )),
+    }
 }
 
 /// 備份 -> 原子寫入 -> 讀回驗證，驗證不過就還原。只讀一次原檔，備份的內容就是被改寫的內容。
@@ -787,6 +803,17 @@ key = 'old'
         .unwrap();
         assert!(verify_written(&cfg, &p("lab", "h:1"), false).is_ok());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn restart_failure_is_never_hidden() {
+        let err = |s: &str| Err::<(), _>(s.to_string());
+        assert_eq!(with_restart_result(Ok(()), Ok(())), Ok(()));
+        assert_eq!(with_restart_result(err("寫入"), Ok(())), err("寫入"));
+        let e = with_restart_result(Ok(()), err("降權")).unwrap_err();
+        assert!(e.contains("降權"), "{e}");
+        let e = with_restart_result(err("寫入"), err("降權")).unwrap_err();
+        assert!(e.contains("寫入") && e.contains("降權"), "{e}");
     }
 
     #[test]

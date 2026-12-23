@@ -59,6 +59,8 @@ On macOS, switching is not supported yet when RustDesk is installed as a system 
 
 The Windows build carries a `requireAdministrator` manifest, so it asks for UAC at launch. For the same reason, "Start at login" uses a scheduled task with highest privileges (a plain `Run` registry entry cannot start an elevated program at logon).
 
+When switching a portable / no-service RustDesk on Windows, the app reopens RustDesk with the **desktop user's normal privileges**; it does not inherit administrator rights. If privileges cannot be lowered (for example Explorer is not running), the app shows an error instead of starting RustDesk as administrator, and you need to open RustDesk yourself. The only exception is a computer whose desktop has no normal privileges to begin with (UAC is turned off, or you are signed in as the built-in Administrator): RustDesk is then reopened as administrator, the same as when you double-click it yourself.
+
 Because that task runs the app with the highest privileges at every logon, the app only creates it when it is installed under `Program Files`, where regular users cannot replace the executable. The Windows installer therefore installs per machine (`Program Files`) in releases after 0.1.3. **If you installed 0.1.3 or earlier** (a per-user install under `%LOCALAPPDATA%`), "Start at login" is refused there: uninstall that version and install the new one; your profiles and settings in `%APPDATA%\rdswitch` are kept.
 
 The settings that are switched: `custom-rendezvous-server`, `relay-server`, `api-server` and `key`. A backup of the previous config is written to the app data folder before every change.
@@ -80,6 +82,7 @@ The app can check for a newer version and install it in place — no need to dow
 
 - A few seconds after start and then every 6 hours, the app asks the release feed whether a newer version exists. If so, a banner appears at the top of the window showing the new version and its release notes. **Nothing is installed without your click**: choose *Update now* (the update is downloaded, its signature verified, installed, and the app restarts) or *Later* (dismisses the banner until the next launch).
 - Every update is signed. The app only installs updates whose signature matches the public key embedded in the app; an update without a valid signature is rejected. The release feed itself (`latest.json`) is *not* signed, so the app also requires the signature to carry the version it was signed for (`requireSignedVersion`) and rejects the update if that differs from the version the feed announces. This blocks a forged feed from pairing a high version number with an older, genuinely signed (but outdated) build.
+- On Windows the verified installer is placed in `C:\Program Files\rdswitch-update`, which only administrators can write to, and started from there. If that is not possible the update stops with an error. The app removes the folder a few seconds after its next start.
 - Checks only contact the configured release feed (GitHub Releases) over HTTPS. There is no telemetry.
 - The updater only runs when both `plugins.updater.pubkey` and `plugins.updater.endpoints` are configured; this repository ships with both, so official builds check for updates. If either is missing (for example in a fork that has not set up its own key), the updater stays off and Settings shows "no update source is configured". See [Releasing](#releasing-and-enabling-updates).
 
@@ -115,7 +118,7 @@ npm run tauri build               # installers: nsis, dmg, deb/rpm/AppImage
 `cargo test` never touches a real RustDesk installation. The end-to-end checks below **temporarily change your real RustDesk settings** and need administrator/root:
 
 ```
-RDS_E2E_PROFILE=<name of an existing profile> cargo test -- --ignored --nocapture --test-threads=1
+RDS_E2E_PROFILE=<name of an existing profile> cargo test --manifest-path src-tauri/Cargo.toml --lib -- --ignored --nocapture --test-threads=1
 ```
 
 > **If you distribute your own build**, rewrite local paths so they are not embedded in the binary (they appear in panic messages):
@@ -130,11 +133,11 @@ Installers for all three platforms are built by `.github/workflows/release.yml` 
 2. Put the **public** key (`rdswitch.key.pub`) into `src-tauri/tauri.conf.json` → `plugins.updater.pubkey`. This repository already contains the public key of the official release key; a fork must use its own.
 3. `plugins.updater.endpoints` already points to `https://github.com/shen8909/rdswitch/releases/latest/download/latest.json`. If you fork the project, change it to your own repository.
 4. Add the repository secrets `TAURI_SIGNING_PRIVATE_KEY` (the key's contents) and, if you set one, `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`.
-5. Bump the version (`package.json`, `src-tauri/Cargo.toml`, `src-tauri/tauri.conf.json`), push a `v*` tag, and **publish** the draft release the workflow creates. Clients only see published, non-draft, non-prerelease releases.
+5. Bump the version in all five files (`package.json`, `package-lock.json`, `src-tauri/Cargo.toml`, `src-tauri/Cargo.lock`, `src-tauri/tauri.conf.json`; `node scripts/check-version.mjs` verifies them), push a `v*` tag, and **publish** the draft release the workflow creates. Clients only see published, non-draft, non-prerelease releases.
 
 Before announcing it, test the whole chain once on a real release: install version *N*, publish *N+1*, and confirm the banner appears and the update installs. (The automated tests below cover the signature checks, **not** the real feed or the installer/restart step.)
 
-**Signature tests (Windows x64).** `src-tauri/tests/updater_e2e.rs` runs the real updater plugin against a local fake feed and a real signed installer, without installing anything. It checks that a genuine update verifies and downloads byte-for-byte, and that a tampered file, a wrong key, and a forged higher version number are all rejected. It is skipped unless these variables are set:
+**Signature tests (Windows x64).** `src-tauri/tests/updater_e2e.rs` runs the real updater plugin against a local fake feed and a real signed installer, without installing anything. It checks that a genuine update verifies and downloads byte-for-byte, and that a tampered file, a wrong key, and a forged higher version number are all rejected. These tests are marked `#[ignore]`; set these variables and pass `--ignored` to run them:
 
 ```
 npx tauri signer generate --ci -w /tmp/test.key            # throw-away key, not your release key
@@ -144,7 +147,7 @@ npx tauri signer generate --ci -w /tmp/other.key           # an unrelated key
 RDS_UPDATER_TEST_EXE=<path to the signed *-setup.exe> \
 RDS_UPDATER_TEST_PUB=/tmp/test.key.pub \
 RDS_UPDATER_TEST_OTHER_PUB=/tmp/other.key.pub \
-cargo test --manifest-path src-tauri/Cargo.toml --test updater_e2e -- --nocapture
+cargo test --manifest-path src-tauri/Cargo.toml --test updater_e2e -- --ignored --nocapture
 ```
 
 Optionally set `RDS_UPDATER_TEST_UNVERSIONED_EXE` to a copy of the installer signed with `npx tauri signer sign` (which records no version) to also show what `requireSignedVersion` protects against.

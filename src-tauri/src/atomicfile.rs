@@ -15,7 +15,7 @@ use std::io::{self, Write};
 use std::path::Path;
 
 pub struct AtomicWriter<'a> {
-    /// 以系統管理員/root 執行時為 true。
+    /// 以系統管理員/root 執行（或無法確定）時為 true。
     pub strict: bool,
     pub nonce: &'a dyn Fn() -> Result<u64, String>,
 }
@@ -24,7 +24,7 @@ impl AtomicWriter<'static> {
     /// 正式環境：依目前行程的權限決定是否採嚴格檢查，亂數來自作業系統。
     pub fn system() -> Self {
         Self {
-            strict: platform::is_elevated(),
+            strict: platform::elevation().requires_strict_checks(),
             nonce: &crate::backup::os_random_u64,
         }
     }
