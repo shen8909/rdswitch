@@ -13,15 +13,16 @@
 //! root 完全不接觸使用者可控的路徑：
 //! - 腳本固定 `HOME`（root 的家目錄）、清除 `XDG_*`，並 `cd /`，root 的 rustdesk 只會讀寫
 //!   root 自己的設定（pkexec 本身也會清空環境並把 HOME 設成目標使用者的家目錄，這裡再明確固定一次）。
-//! - 腳本中沒有任何寫入、複製、chown 或刪除檔案的指令；唯一的檔案存取是讀取 `dumps`
+//! - 除了上述的空鎖檔，腳本中沒有任何寫入、複製、chown 或刪除檔案的指令；唯一讀取的是 `dumps`
 //!   （root 擁有的服務設定），以 base64 印到 stdout。
 //! - 多個使用者可能同時切換：腳本在讀取任何設定之前先鎖住 root 的家目錄（唯讀開啟，不建立檔案）。
-//!   一般使用者開不了這個資料夾，不能佔住鎖。
+//!   一般使用者開得了它的系統改鎖 `/run` 下只有 root 能存取的空檔案，這是腳本唯一會建立的檔案。
 //! - 使用者設定檔的備份由本程式在提權前以一般權限完成；服務設定的備份由本程式以一般權限
 //!   寫入（見 profiles.rs）。
 
 use crate::i18n::{tr, trf};
 use crate::logging;
+use crate::platform;
 use crate::switch;
 use std::time::Duration;
 
@@ -36,6 +37,8 @@ const DISABLED_NOTE: &str = "rdswitch: RustDesk settings are disabled";
 const TIMEOUT_NOTE: &str = "rdswitch: RustDesk did not respond in time";
 /// 其他人的切換一直沒做完時，腳本印到 stderr 的一行。
 const BUSY_NOTE: &str = "rdswitch: another switch is in progress";
+/// 找不到一般使用者開不了的鎖檔時，腳本印到 stderr 的一行；後面接路徑。
+const LOCK_UNUSABLE: &str = "rdswitch: unsafe lock file: ";
 /// 逾時送出 TERM 之後，再等幾秒仍不結束就強制結束。
 const KILL_AFTER_SECS: u64 = 5;
 
@@ -82,6 +85,8 @@ pub struct Plan<'a> {
     pub option_limit: Duration,
     /// 等其他使用者的切換做完的時限。
     pub lock_wait: Duration,
+    /// root 的家目錄可被其他人讀取時改用的鎖檔；所在的資料夾只有 root 可寫。
+    pub lock_file: &'a str,
 }
 
 /// 安全的 PATH：腳本內的 base64 等指令不受呼叫者環境影響。
@@ -102,14 +107,19 @@ fn prelude(root_home: &str) -> String {
     )
 }
 
-/// 鎖住 root 的家目錄直到腳本結束，與其他使用者的提權切換、直接以 root 執行的本程式
-/// （`platform::hold_operation_lock`）互斥。逐秒重試而不用 `-w`：BusyBox 的 flock 沒有它。
-/// 沒有 `flock` 指令（util-linux）的系統無法上鎖，照常執行。
-fn exclusive(wait: Duration) -> String {
+/// 上鎖直到腳本結束，與其他使用者的提權切換、直接以 root 執行的本程式（`filelock::open_shared`，
+/// 規則必須相同）互斥。鎖的是 root 的家目錄；別人能讀取它時（能讀取就能佔住鎖）改用 `lock_file`，
+/// 以 0600 建立，仍然不安全就中止。
+/// 逐秒重試而不用 `-w`：BusyBox 的 flock 沒有它。沒有 `flock` 指令（util-linux）的系統無法上鎖，照常執行。
+///
+/// `rds_private <路徑>`：不是 symlink、屬於執行者（root），而且群組與其他人都不能讀取。
+fn exclusive(wait: Duration, lock_file: &str) -> String {
     format!(
-        r#"if f=$(command -v flock); then exec 9<"$HOME"; n=0; until "$f" -n 9; do n=$((n+1)); if [ "$n" -gt {} ]; then echo {} >&2; exit 1; fi; sleep 1; done; fi"#,
-        wait.as_secs(),
-        sh_quote(BUSY_NOTE),
+        r#"rds_private() {{ [ ! -L "$1" ] || return 1; set -- $(ls -ldn "$1"); case "$1 $3" in ????-??-*" $(id -u)") return 0;; esac; return 1; }}; if f=$(command -v flock); then if rds_private "$HOME"; then exec 9<"$HOME"; else l={file}; if (umask 077; : 9<>"$l") && rds_private "$l"; then exec 9<>"$l"; else printf '%s\n' {unusable}"$l" >&2; exit 1; fi; fi; n=0; until "$f" -n 9; do n=$((n+1)); if [ "$n" -gt {wait} ]; then echo {busy} >&2; exit 1; fi; sleep 1; done; fi"#,
+        file = sh_quote(lock_file),
+        unusable = sh_quote(LOCK_UNUSABLE),
+        wait = wait.as_secs(),
+        busy = sh_quote(BUSY_NOTE),
     )
 }
 
@@ -126,11 +136,18 @@ fn exclusive(wait: Duration) -> String {
 /// 因此在輸出後面補一個 `x` 保留行尾，再自行檢查。
 pub fn build_script(plan: &Plan) -> Result<String, String> {
     let bad = || tr("err.elevate_bad_input");
-    if !valid_abs_path(plan.exe) || !valid_abs_path(plan.root_home) || plan.changes.is_empty() {
+    if !valid_abs_path(plan.exe)
+        || !valid_abs_path(plan.root_home)
+        || !valid_abs_path(plan.lock_file)
+        || plan.changes.is_empty()
+    {
         return Err(bad());
     }
     let exe = sh_quote(plan.exe);
-    let mut parts = vec![prelude(plan.root_home), exclusive(plan.lock_wait)];
+    let mut parts = vec![
+        prelude(plan.root_home),
+        exclusive(plan.lock_wait, plan.lock_file),
+    ];
     for (i, src) in plan.dumps.iter().enumerate() {
         if !valid_abs_path(src) {
             return Err(bad());
@@ -218,6 +235,11 @@ fn screen_only(stderr: &str) -> String {
     }
 }
 
+/// 腳本回報不能使用的鎖檔路徑。
+fn unusable_lock(stderr: &str) -> Option<&str> {
+    stderr.lines().find_map(|l| l.strip_prefix(LOCK_UNUSABLE))
+}
+
 /// 組出給使用者的錯誤：取消、執行失敗或讀回不符，並說明設定是否已還原（還原另留操作紀錄）。
 pub fn describe_failure(f: &Failure, changes: &[(&str, &str)]) -> String {
     let rollback = parse_rollback(f.stdout);
@@ -230,6 +252,10 @@ pub fn describe_failure(f: &Failure, changes: &[(&str, &str)]) -> String {
         None if f.stderr.lines().any(|l| l == DISABLED_NOTE) => tr("err.settings_disabled"),
         None if f.stderr.lines().any(|l| l == TIMEOUT_NOTE) => switch::timed_out(),
         None if f.stderr.lines().any(|l| l == BUSY_NOTE) => tr("err.operation_busy"),
+        None if unusable_lock(f.stderr).is_some() => platform::operation_lock_error(
+            unusable_lock(f.stderr).unwrap_or_default(),
+            "not restricted to root",
+        ),
         None => logging::hide_message(
             trf(
                 "err.elevate_failed",
@@ -277,6 +303,7 @@ mod tests {
     const ROOT_HOME: &str = "/root";
     const LIMIT: Duration = Duration::from_secs(15);
     const LOCK_WAIT: Duration = Duration::from_secs(2);
+    const LOCK_FILE: &str = "/run/rdswitch.lock";
 
     /// 沒有備份的最簡單計畫。
     fn script(exe: &str, changes: &[(&str, &str)]) -> Result<String, String> {
@@ -287,6 +314,7 @@ mod tests {
             root_home: ROOT_HOME,
             option_limit: LIMIT,
             lock_wait: LOCK_WAIT,
+            lock_file: LOCK_FILE,
         })
     }
 
@@ -298,6 +326,7 @@ mod tests {
             root_home,
             option_limit: LIMIT,
             lock_wait: LOCK_WAIT,
+            lock_file: LOCK_FILE,
         })
     }
 
@@ -389,8 +418,9 @@ mod tests {
         ] {
             assert!(!s.contains(forbidden), "不應出現 {forbidden:?}：{s}");
         }
-        // 唯一的「>」是把錯誤訊息導向 stderr；沒有任何寫入檔案的重導向
-        assert!(!s.replace(">&2", "").contains('>'), "{s}");
+        // 唯一的「>」是把錯誤訊息導向 stderr，以及開啟空的鎖檔；沒有任何寫入內容的重導向
+        let rest = s.replace(">&2", "").replace(r#"9<>"$l""#, "");
+        assert!(!rest.contains('>'), "{s}");
         // 計畫中沒有任何指向使用者家目錄的路徑
         assert!(!s.contains("/home/"), "{s}");
     }
@@ -500,6 +530,7 @@ mod tests {
             for d in [&home, &dir.join("state"), &dir.join("plan")] {
                 std::fs::create_dir_all(d).unwrap();
             }
+            std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o700)).unwrap();
             let fake = dir.join("fake rustdesk"); // 路徑含空白，同時驗證 exe 的跳脫
             let body = r#"#!/bin/sh
 D=@DIR@
@@ -574,6 +605,7 @@ printf '%s\n' "$3" > "$D/state/$2"
                 root_home: &self.home,
                 option_limit: self.option_limit,
                 lock_wait: LOCK_WAIT,
+                lock_file: &self.path("fallback.lock"),
             })
             .unwrap();
             let s = format!("echo $$ > {}; {s}", sh_quote(&self.path("plan/pid")));
@@ -768,6 +800,44 @@ printf '%s\n' "$3" > "$D/state/$2"
         });
         assert_eq!(sb.state(), values(&NEW));
         other.try_lock().expect("腳本結束後必須釋放");
+    }
+
+    /// 其他人能讀取 root 的家目錄時改用鎖檔，與直接以 root 執行的本程式鎖同一個對象；
+    /// 鎖檔也不安全就中止並指出路徑，不做任何變更。
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn real_shell_avoids_locks_that_other_users_can_hold() {
+        use crate::platform::filelock;
+        use std::os::unix::fs::PermissionsExt;
+        let sb = ShellSandbox::new("lockfile");
+        let mode = |p: &str, m| {
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(m)).unwrap();
+        };
+        let file = sb.path("fallback.lock");
+        mode(&sb.home, 0o755);
+        let other = std::fs::File::open(&sb.home).unwrap();
+        other.lock().unwrap(); // 一般使用者佔住家目錄也不影響
+        assert!(sb.run(&NEW, &[]).status.success());
+        let made = std::fs::metadata(&file).unwrap();
+        assert_eq!((made.permissions().mode() & 0o777, made.len()), (0o600, 0));
+
+        for home_mode in [0o700, 0o755] {
+            mode(&sb.home, home_mode);
+            other.unlock().unwrap();
+            let lock = filelock::open_shared(sb.home.as_ref(), file.as_ref()).unwrap();
+            let _held = filelock::hold(lock, Duration::ZERO).unwrap();
+            assert_eq!(sb.run_failing(), tr("err.operation_busy"), "{home_mode:o}");
+        }
+
+        std::fs::remove_file(&sb.ran).unwrap();
+        mode(&file, 0o644);
+        let msg = sb.run_failing();
+        assert!(msg.contains(&file), "{msg}");
+        assert_eq!(
+            msg,
+            platform::operation_lock_error(&file, "not restricted to root")
+        );
+        assert!(!sb.ran.exists());
     }
 
     /// RustDesk 留下背景行程時，鎖仍要在腳本結束後釋放。

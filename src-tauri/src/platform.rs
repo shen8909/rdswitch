@@ -159,29 +159,72 @@ pub fn log_dir() -> (PathBuf, bool) {
 /// 持有中的操作鎖；`None` 代表這個環境無法上鎖，且不影響其他使用者。
 pub type OperationLock = Option<filelock::Held<filelock::FileLock>>;
 
+/// Linux 上 root 的家目錄可被其他人讀取時，改用這個檔案上鎖（只有 root 能在 `/run` 建立檔案）。
+#[cfg_attr(any(windows, target_os = "macos"), allow(dead_code))]
+const ROOT_LOCK_FILE: &str = "/run/rdswitch.lock";
+
 /// 取得「變更設定」的跨行程鎖，在有限的時間內等待；丟棄回傳值時釋放。
 ///
-/// 影響全機的環境（Windows、以 root 執行）無法上鎖就拒絕操作；一般權限的 Unix 只會變更自己的
-/// 設定（服務設定由提權腳本另外上鎖），無法上鎖時（例如家目錄在不支援檔案鎖的網路磁碟）記錄後照常執行。
+/// 具有管理員權限時由全機共用，無法上鎖就拒絕操作。沒有權限時（一般的 Unix 使用者；停用 UAC 的
+/// Windows 一般帳號）只會變更自己的設定，改用自己的資料夾，無法上鎖時記錄後照常執行；
+/// Linux 的服務設定由提權腳本另外上鎖。
 pub fn hold_operation_lock() -> Result<OperationLock, String> {
     // 測試不可寫進真實的系統資料夾
     if cfg!(test) {
         return Ok(None);
     }
-    let (dir, strict) = log_dir();
-    operation_lock_result(filelock::hold_operation(&dir, strict, OTHERS_LIMIT), strict)
+    let strict = elevation().requires_strict_checks();
+    let (path, lock) = open_operation_lock(strict);
+    let held = lock
+        .map_err(filelock::LockError::from)
+        .and_then(|lock| filelock::hold(lock, OTHERS_LIMIT));
+    operation_lock_result(held, &path, strict)
+}
+
+/// 開啟操作鎖；路徑供錯誤訊息使用，是可以放心刪除重建的那一個。
+fn open_operation_lock(strict: bool) -> (PathBuf, std::io::Result<filelock::FileLock>) {
+    if !strict {
+        let dir = app_data_dir().join("lock");
+        let lock = filelock::open_own(&dir, false);
+        return (dir, lock);
+    }
+    #[cfg(windows)]
+    {
+        let dir = windows_dir().join("Logs").join("rdswitch-lock");
+        let lock = filelock::open_shared(&dir);
+        (dir, lock)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let (dir, strict) = log_dir();
+        let lock = filelock::open_own(&dir, strict);
+        (dir.join(filelock::OPERATION_LOCK), lock)
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let file = PathBuf::from(ROOT_LOCK_FILE);
+        let lock = filelock::open_shared(std::path::Path::new(LINUX_ROOT_HOME), &file);
+        (file, lock)
+    }
+}
+
+/// 無法使用全機的操作鎖時的錯誤：指出是哪個位置，以及如何修復。
+pub fn operation_lock_error(path: &str, reason: &str) -> String {
+    trf("err.operation_lock", &[("path", path), ("err", reason)])
 }
 
 fn operation_lock_result<T>(
     lock: Result<T, filelock::LockError>,
+    path: &std::path::Path,
     strict: bool,
 ) -> Result<Option<T>, String> {
     match lock {
         Ok(held) => Ok(Some(held)),
         Err(filelock::LockError::Busy) => Err(tr("err.operation_busy")),
-        Err(filelock::LockError::Io(e)) if strict => {
-            Err(trf("err.operation_lock", &[("err", &e.to_string())]))
-        }
+        Err(filelock::LockError::Io(e)) if strict => Err(operation_lock_error(
+            &path.display().to_string(),
+            &e.to_string(),
+        )),
         Err(filelock::LockError::Io(e)) => {
             crate::logging::warn("platform", &format!("無法取得操作鎖，照常執行：{e}"));
             Ok(None)
@@ -1030,6 +1073,7 @@ pub fn rustdesk_set_options_elevated(
         root_home: LINUX_ROOT_HOME,
         option_limit: RUSTDESK_LIMIT,
         lock_wait: OTHERS_LIMIT,
+        lock_file: ROOT_LOCK_FILE,
     })?;
     // 通過驗證之前 pkexec 仍屬於使用者，逾時可以結束它，此時腳本還沒開始；通過之後它屬於 root，
     // 結束不了，會等腳本做完（腳本內的每一步都另有時限），不會在變更途中放手
@@ -1801,18 +1845,18 @@ mod elevate_tests {
     fn an_unavailable_operation_lock_fails_closed_where_settings_are_shared() {
         use filelock::LockError::{Busy, Io};
         let broken = || Io(std::io::Error::other("no locks"));
+        let path = std::path::Path::new("the-lock");
+        let result = |lock, strict| operation_lock_result::<i32>(lock, path, strict);
         for strict in [true, false] {
-            assert_eq!(operation_lock_result(Ok(1), strict), Ok(Some(1)));
-            assert_eq!(
-                operation_lock_result::<()>(Err(Busy), strict),
-                Err(tr("err.operation_busy"))
-            );
+            assert_eq!(result(Ok(1), strict), Ok(Some(1)));
+            assert_eq!(result(Err(Busy), strict), Err(tr("err.operation_busy")));
         }
-        assert_eq!(
-            operation_lock_result::<()>(Err(broken()), true),
-            Err(trf("err.operation_lock", &[("err", "no locks")]))
+        let refused = result(Err(broken()), true).unwrap_err();
+        assert!(
+            refused.contains("the-lock") && refused.contains("no locks"),
+            "{refused}"
         );
-        assert_eq!(operation_lock_result::<()>(Err(broken()), false), Ok(None));
+        assert_eq!(result(Err(broken()), false), Ok(None));
     }
 
     /// 兩個問題的安全方向相反：查不到時，不可執行管理員操作，但要做嚴格檢查。
@@ -1901,6 +1945,7 @@ mod elevate_tests {
             root_home: LINUX_ROOT_HOME,
             option_limit: RUSTDESK_LIMIT,
             lock_wait: OTHERS_LIMIT,
+            lock_file: ROOT_LOCK_FILE,
         })
         .unwrap();
         assert!(script.contains("HOME='/root'; export HOME;"), "{script}");

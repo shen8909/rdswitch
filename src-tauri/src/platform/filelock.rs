@@ -5,6 +5,8 @@
 //! 同名的 mutex 並一直佔住；鎖檔放在一般使用者開不了的地方就沒有這個問題。
 
 use super::securefs::{self, SecureDir};
+#[cfg(windows)]
+use super::winadminfile;
 use std::borrow::Borrow;
 use std::fmt;
 use std::fs::{File, TryLockError};
@@ -77,31 +79,57 @@ pub fn hold<L: Borrow<FileLock>>(lock: L, limit: Duration) -> Result<Held<L>, Lo
     }
 }
 
-const OPERATION_LOCK: &str = "operation.lock";
+/// 「變更設定」的鎖檔名稱。
+pub const OPERATION_LOCK: &str = "operation.lock";
 
-/// 取得「變更設定」的鎖。`dir`、`strict` 見 `platform::log_dir`：嚴格模式下由全機共用，
-/// 否則只有同一個使用者的行程會用到。
-pub fn hold_operation(
-    dir: &Path,
-    strict: bool,
-    limit: Duration,
-) -> Result<Held<FileLock>, LockError> {
-    hold(open_operation(dir, strict)?, limit)
-}
-
-fn open_operation(dir: &Path, strict: bool) -> io::Result<FileLock> {
-    // Linux 的一般使用者以 pkexec 切換時，由 root 執行的腳本鎖住 root 的家目錄（見 elevate.rs），
-    // 直接以 root 執行的本程式必須鎖同一個對象
-    #[cfg(all(unix, not(target_os = "macos")))]
-    if strict {
-        let file = securefs::prepare_dir(Path::new(super::LINUX_ROOT_HOME), true)?.into_file();
-        return Ok(FileLock { file });
-    }
+/// 開啟只有同一個使用者（或同樣以 root 執行）的行程會用到的操作鎖。
+pub fn open_own(dir: &Path, strict: bool) -> io::Result<FileLock> {
     FileLock::open(
         &securefs::prepare_private_dir(dir, strict)?,
         OPERATION_LOCK,
         strict,
     )
+}
+
+/// 開啟全機共用的操作鎖。`dir` 由這裡建立，一般使用者連開啟它都不行：能以唯讀開啟資料夾的人
+/// 就能不給任何共用權限，讓其他人都開不了，所以不能放在可讀取的日誌資料夾。
+#[cfg(windows)]
+pub fn open_shared(dir: &Path) -> io::Result<FileLock> {
+    let _dir = winadminfile::prepare_dir(dir)?; // 開檔期間資料夾不可被換掉
+    let file = winadminfile::open_or_create(&dir.join(OPERATION_LOCK))?;
+    Ok(FileLock { file })
+}
+
+/// 開啟全機共用的操作鎖，規則與 root 執行的切換腳本相同（見 `elevate::exclusive`），
+/// 兩邊才會鎖到同一個對象：優先用 root 的家目錄；一般使用者開得了它時改用 `lock_file`。
+#[cfg(all(unix, not(target_os = "macos")))]
+pub fn open_shared(root_home: &Path, lock_file: &Path) -> io::Result<FileLock> {
+    let home = securefs::prepare_dir(root_home, true)?.into_file();
+    if is_private(&home)? {
+        return Ok(FileLock { file: home });
+    }
+    let (Some(dir), Some(name)) = (lock_file.parent(), lock_file.file_name()) else {
+        return Err(io::ErrorKind::InvalidInput.into());
+    };
+    let dir = securefs::prepare_dir(dir, true)?;
+    let file = dir.open_lock_file(&name.to_string_lossy(), true)?;
+    if is_private(&file)? {
+        Ok(FileLock { file })
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "readable by other users",
+        ))
+    }
+}
+
+/// 屬於自己，而且群組與其他人都不能讀取（能讀取就能佔住鎖）。有 ACL 時群組位元是它的上限，一併涵蓋。
+#[cfg(all(unix, not(target_os = "macos")))]
+fn is_private(file: &File) -> io::Result<bool> {
+    use std::os::unix::fs::MetadataExt;
+    let m = file.metadata()?;
+    // SAFETY: geteuid 不接受參數、不會失敗，也沒有副作用。
+    Ok(m.uid() == unsafe { libc::geteuid() } && m.mode() & 0o044 == 0)
 }
 
 #[cfg(test)]
@@ -115,7 +143,7 @@ mod tests {
     const HOLD_DIR: &str = "RDSWITCH_TEST_HOLD_DIR";
 
     fn try_hold(dir: &Path, limit: Duration) -> Result<Held<FileLock>, LockError> {
-        hold_operation(dir, false, limit)
+        hold(open_own(dir, false)?, limit)
     }
 
     #[test]
@@ -127,6 +155,34 @@ mod tests {
         assert!(started.elapsed() >= STEP && started.elapsed() < LONG);
         drop(first);
         assert!(try_hold(d.path(), Duration::ZERO).is_ok());
+    }
+
+    /// root 的家目錄可被其他人讀取時不能用它上鎖，改用另外的鎖檔；鎖檔本身也要通過同樣的檢查。
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn a_readable_root_home_is_not_used_as_the_lock() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let (home, lock) = (d.path().join("home"), d.path().join("run.lock"));
+        std::fs::create_dir(&home).unwrap();
+        let mode = |p: &Path, m| {
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(m)).unwrap();
+        };
+        for private in [0o700, 0o711] {
+            mode(&home, private);
+            open_shared(&home, &lock).unwrap();
+            assert!(!lock.exists(), "{private:o}");
+        }
+        for readable in [0o755, 0o750, 0o704] {
+            mode(&home, readable);
+            let _held = hold(open_shared(&home, &lock).unwrap(), Duration::ZERO).unwrap();
+            let made = std::fs::metadata(&lock).unwrap().permissions().mode();
+            assert_eq!(made & 0o777, 0o600);
+            let again = hold(open_shared(&home, &lock).unwrap(), Duration::ZERO);
+            assert!(matches!(again, Err(LockError::Busy)));
+        }
+        mode(&lock, 0o644);
+        assert!(open_shared(&home, &lock).is_err());
     }
 
     #[test]
