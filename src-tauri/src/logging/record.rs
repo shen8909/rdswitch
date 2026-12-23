@@ -31,6 +31,8 @@ pub enum Outcome {
     Started,
     Success,
     Failure,
+    /// 事後無法判定成敗。
+    Unknown,
 }
 
 /// 控制字元、行分隔字元與雙向文字控制碼：會偽造新行或讓檢視畫面誤導人。
@@ -121,7 +123,8 @@ struct AppRecord<'a> {
 }
 
 /// 操作紀錄中的「誰」。名稱由作業系統提供並已驗證格式。
-#[derive(Debug, Default)]
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct Actor {
     /// 執行本程式的作業系統帳號。
     pub account: String,
