@@ -115,7 +115,7 @@ npm run tauri build               # installers: nsis, dmg, deb/rpm/AppImage
 `cargo test` never touches a real RustDesk installation. The end-to-end checks below **temporarily change your real RustDesk settings** and need administrator/root:
 
 ```
-RDS_E2E_PROFILE=<name of an existing profile> cargo test -- --ignored --nocapture --test-threads=1
+RDS_E2E_PROFILE=<name of an existing profile> cargo test --manifest-path src-tauri/Cargo.toml --lib -- --ignored --nocapture --test-threads=1
 ```
 
 > **If you distribute your own build**, rewrite local paths so they are not embedded in the binary (they appear in panic messages):
@@ -130,7 +130,7 @@ Installers for all three platforms are built by `.github/workflows/release.yml` 
 2. Put the **public** key (`rdswitch.key.pub`) into `src-tauri/tauri.conf.json` → `plugins.updater.pubkey`. This repository already contains the public key of the official release key; a fork must use its own.
 3. `plugins.updater.endpoints` already points to `https://github.com/shen8909/rdswitch/releases/latest/download/latest.json`. If you fork the project, change it to your own repository.
 4. Add the repository secrets `TAURI_SIGNING_PRIVATE_KEY` (the key's contents) and, if you set one, `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`.
-5. Bump the version (`package.json`, `src-tauri/Cargo.toml`, `src-tauri/tauri.conf.json`), push a `v*` tag, and **publish** the draft release the workflow creates. Clients only see published, non-draft, non-prerelease releases.
+5. Bump the version in all five files (`package.json`, `package-lock.json`, `src-tauri/Cargo.toml`, `src-tauri/Cargo.lock`, `src-tauri/tauri.conf.json`; `node scripts/check-version.mjs` verifies them), push a `v*` tag, and **publish** the draft release the workflow creates. Clients only see published, non-draft, non-prerelease releases.
 
 Before announcing it, test the whole chain once on a real release: install version *N*, publish *N+1*, and confirm the banner appears and the update installs. (The automated tests below cover the signature checks, **not** the real feed or the installer/restart step.)
 

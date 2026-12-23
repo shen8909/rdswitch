@@ -115,7 +115,7 @@ npm run tauri build               # 產生安裝檔：nsis、dmg、deb/rpm/AppIm
 一般的 `cargo test` 不會碰真實的 RustDesk。下面的端到端驗證**會暫時改動真實的 RustDesk 設定**，且需要系統管理員／root：
 
 ```
-RDS_E2E_PROFILE=<已存在的 profile 名稱> cargo test -- --ignored --nocapture --test-threads=1
+RDS_E2E_PROFILE=<已存在的 profile 名稱> cargo test --manifest-path src-tauri/Cargo.toml --lib -- --ignored --nocapture --test-threads=1
 ```
 
 > **如果你要自行散佈編譯的版本**，請把本機路徑改寫掉，以免它們被內嵌進執行檔（會出現在錯誤訊息中）：
@@ -130,7 +130,7 @@ RDS_E2E_PROFILE=<已存在的 profile 名稱> cargo test -- --ignored --nocaptur
 2. 把**公鑰**（`rdswitch.key.pub`）填入 `src-tauri/tauri.conf.json` → `plugins.updater.pubkey`。本儲存庫已經填入官方發佈金鑰的公鑰；fork 的人必須用自己的。
 3. `plugins.updater.endpoints` 已經指向 `https://github.com/shen8909/rdswitch/releases/latest/download/latest.json`。如果你 fork 這個專案，請改成你自己的儲存庫。
 4. 在儲存庫新增 secrets：`TAURI_SIGNING_PRIVATE_KEY`（金鑰內容），若有設定密碼則加上 `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`。
-5. 更新版本號（`package.json`、`src-tauri/Cargo.toml`、`src-tauri/tauri.conf.json`），推送 `v*` tag，並**發佈**工作流程建立的草稿 release。用戶端只看得到已發佈、非草稿、非預先發行的 release。
+5. 五個檔案的版本號都要更新（`package.json`、`package-lock.json`、`src-tauri/Cargo.toml`、`src-tauri/Cargo.lock`、`src-tauri/tauri.conf.json`；用 `node scripts/check-version.mjs` 確認），推送 `v*` tag，並**發佈**工作流程建立的草稿 release。用戶端只看得到已發佈、非草稿、非預先發行的 release。
 
 正式宣布前，請用真實的 release 完整測試一次：安裝版本 *N*、發佈 *N+1*，確認橫幅出現且更新能順利安裝。（下面的自動化測試涵蓋簽章檢查，**不包含**真實的發佈來源，以及安裝與重新啟動這一步。）
 
