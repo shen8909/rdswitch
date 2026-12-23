@@ -335,6 +335,7 @@ fn with_backup_writer<T>(
         strict: platform::is_elevated(),
         now_secs: &backup::unix_now,
         nonce: &backup::os_random_u64,
+        keep: backup::MAX_BACKUPS,
     })
 }
 

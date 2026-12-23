@@ -47,6 +47,16 @@ impl SecureDir {
         self.inner.remove_file(name)
     }
 
+    /// 刪除這個資料夾內的一般檔案；不是一般檔案（symlink、junction、資料夾等）時不動它，
+    /// 回傳 false。
+    pub fn remove_regular_file(&self, name: &str) -> io::Result<bool> {
+        check_leaf(name)?;
+        if !self.inner.is_regular_file(name)? {
+            return Ok(false);
+        }
+        self.inner.remove_file(name).map(|()| true)
+    }
+
     /// 讓剛建立的檔案沿用同資料夾內 `name`（即將被取代的檔案）的權限與擁有者。
     /// `name` 不存在、或不是一般檔案（含 symlink）時維持新檔案的預設權限（Unix 0600）。
     /// Windows 的新檔案繼承資料夾的 ACL，不需要處理。
@@ -476,20 +486,29 @@ mod imp {
             }
         }
 
-        pub fn inherit_permissions(&self, name: &str, file: &File) -> io::Result<()> {
+        /// 資料夾內一般檔案的屬性；不存在、是 symlink 或其他種類時回傳 None。
+        fn regular_metadata(&self, name: &str) -> io::Result<Option<fs::Metadata>> {
             let name = cstring(name.as_bytes())?;
-            let old = match open_at(self.fd.as_raw_fd(), &name, READ_FLAGS, 0) {
-                Ok(fd) => File::from(fd),
-                // 不存在，或是 symlink（取代的是連結本身，不沿用目標的權限）
-                Err(e) if matches!(e.raw_os_error(), Some(libc::ENOENT | libc::ELOOP)) => {
-                    return Ok(())
+            match open_at(self.fd.as_raw_fd(), &name, READ_FLAGS, 0) {
+                Ok(fd) => {
+                    let m = File::from(fd).metadata()?;
+                    Ok(m.is_file().then_some(m))
                 }
-                Err(e) => return Err(e),
-            };
-            let (old, new) = (old.metadata()?, file.metadata()?);
-            if !old.is_file() {
-                return Ok(());
+                Err(e) if matches!(e.raw_os_error(), Some(libc::ENOENT | libc::ELOOP)) => Ok(None),
+                Err(e) => Err(e),
             }
+        }
+
+        pub fn is_regular_file(&self, name: &str) -> io::Result<bool> {
+            Ok(self.regular_metadata(name)?.is_some())
+        }
+
+        pub fn inherit_permissions(&self, name: &str, file: &File) -> io::Result<()> {
+            // 是 symlink 時取代的是連結本身，不沿用目標的權限
+            let Some(old) = self.regular_metadata(name)? else {
+                return Ok(());
+            };
+            let new = file.metadata()?;
             // 先改擁有者再放寬權限，避免中途讓不該有權限的人可讀
             if (old.uid(), old.gid()) != (new.uid(), new.gid()) {
                 std::os::unix::fs::fchown(file, Some(old.uid()), Some(old.gid()))?;
@@ -763,6 +782,11 @@ mod imp {
 
         pub fn remove_file(&self, name: &str) -> io::Result<()> {
             fs::remove_file(self.path.join(name))
+        }
+
+        pub fn is_regular_file(&self, name: &str) -> io::Result<bool> {
+            let m = fs::symlink_metadata(self.path.join(name))?;
+            Ok(m.is_file() && !is_link_or_reparse(&m))
         }
 
         pub fn inherit_permissions(&self, _name: &str, _file: &File) -> io::Result<()> {
