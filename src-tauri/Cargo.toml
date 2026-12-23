@@ -45,6 +45,8 @@ tiny_http = "0.12"
 flate2 = "1"
 # 驗證出貨設定裡的公鑰格式（更新外掛本來就依賴它，這裡只是在測試中直接使用）
 minisign-verify = "0.3"
+# 測試用的暫存資料夾（更新外掛本來就依賴它）
+tempfile = "3"
 
 # Windows 的開機自動啟動改用排程工作（見 platform.rs），其他平台才用 plugin
 [target.'cfg(not(windows))'.dependencies]
@@ -54,6 +56,12 @@ tauri-plugin-autostart = "2"
 # 這個版本原本就在相依樹中（tauri 等間接依賴），不增加新的來源；實際版本由 Cargo.lock 鎖定。
 [target.'cfg(unix)'.dependencies]
 libc = "0.2.190"
+# 更新時由 root 核對內容用的 SHA-256。這個版本原本就在相依樹中（wry 依賴它）。授權 MIT OR Apache-2.0。
+sha2 = "0.10"
+
+# macOS 更新的暫存資料夾：隨機名稱、只有自己可進入、結束時自動移除。更新外掛本來就依賴它。授權 MIT OR Apache-2.0。
+[target.'cfg(target_os = "macos")'.dependencies]
+tempfile = "3"
 
 # Windows：直接呼叫系統 API 查詢權杖、行程與登錄，不解析外部指令的輸出。只有 FFI 宣告（MIT OR Apache-2.0）。
 # 這個版本原本就在相依樹中（tauri 等間接依賴），不增加新的來源；實際版本由 Cargo.lock 鎖定。
