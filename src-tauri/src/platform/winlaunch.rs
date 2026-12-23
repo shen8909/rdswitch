@@ -356,6 +356,78 @@ mod tests {
         rights_of(&me.duplicate_primary_token().unwrap())
     }
 
+    /// 建立暫停的替身，權杖與測試行程相同（一般的 CreateProcessW，不需要管理員權限）。
+    fn suspended(s: &StandIn) -> (Suspended, Process) {
+        use windows_sys::Win32::System::Threading::{CreateProcessW, CREATE_NO_WINDOW};
+        let application = wide(&s.exe()).unwrap();
+        let mut line = command_line(&s.exe(), &["--tray"]).unwrap();
+        let startup = STARTUPINFOW {
+            cb: size_of::<STARTUPINFOW>() as u32,
+            ..Default::default()
+        };
+        let mut info = PROCESS_INFORMATION::default();
+        // SAFETY: 字串都以 NUL 結尾且 line 可寫入；可省略的參數都是 null；成功後代碼只交給 Suspended。
+        let child = unsafe {
+            let ok = CreateProcessW(
+                application.as_ptr(),
+                line.as_mut_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                0,
+                CREATE_SUSPENDED | CREATE_NO_WINDOW,
+                std::ptr::null(),
+                std::ptr::null(),
+                &startup,
+                &mut info,
+            );
+            assert_ne!(ok, 0, "{}", io::Error::last_os_error());
+            Suspended::from_info(&info)
+        };
+        let process = Process::open(info.dwProcessId).unwrap().unwrap();
+        assert!(!process.exited_within(Duration::ZERO).unwrap());
+        (child, process)
+    }
+
+    /// 二次確認不符時，子行程必須在執行任何程式碼之前就被結束，不能留下停住或已放行的行程。
+    #[test]
+    fn child_with_unexpected_rights_is_terminated() {
+        let s = StandIn::new("mismatch");
+        let (child, process) = suspended(&s);
+        let wrong = match own_rights() {
+            Ok(DesktopRights::Normal) => DesktopRights::Unseparated,
+            _ => DesktopRights::Normal,
+        };
+        let error = child.release_if(wrong).unwrap_err();
+        assert!(matches!(error, LaunchError::DesktopElevated), "{error:?}");
+        assert!(process.exited_within(Duration::from_secs(5)).unwrap());
+    }
+
+    /// 確認之前就因為其他錯誤提早返回時，同樣要結束子行程。
+    #[test]
+    fn child_dropped_before_release_is_terminated() {
+        let s = StandIn::new("dropped");
+        let (child, process) = suspended(&s);
+        drop(child);
+        assert!(process.exited_within(Duration::from_secs(5)).unwrap());
+    }
+
+    /// 對照組：確認相符時放行，不會被清理掉。
+    #[test]
+    fn child_with_expected_rights_keeps_running() {
+        let Ok(own) = own_rights() else {
+            eprintln!("略過：以 UAC 提權後的管理員執行，沒有可以接受的權限");
+            return;
+        };
+        let s = StandIn::new("released");
+        let (child, process) = suspended(&s);
+        let released = child.release_if(own);
+        let exited = process.exited_within(Duration::from_millis(500));
+        process.terminate().unwrap(); // 先收尾再檢查，失敗時也不留下行程
+        assert!(process.exited_within(Duration::from_secs(5)).unwrap());
+        released.unwrap();
+        assert!(!exited.unwrap());
+    }
+
     /// 不能降權時一定失敗，而且什麼都沒有啟動：
     /// - 以 UAC 提權後的管理員執行測試：來源權杖是管理員，直接拒絕；
     /// - 以一般權限執行測試（本機）：系統拒絕建立行程（沒有 SeImpersonatePrivilege）。
