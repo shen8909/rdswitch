@@ -3,20 +3,27 @@
 //!
 //! 跨日輪替不用 flexi_logger 的 `Age::Day`：它在 Windows 重新啟動後不會輪替前一天的檔案，
 //! 低流量的日誌會一直留在使用中的檔案裡，保留期限就失效。
+//!
+//! 同一個日誌資料夾可能有多個行程在寫（Windows 上同時登入的每個使用者各有一個 rdswitch）。
+//! 每次寫入都持有跨行程的鎖，並且不依賴記憶體中的狀態：使用中的檔案可能已被其他行程輪替，
+//! 所以重新開啟檔案，大小與最後寫入時間也以檔案為準。檔案由所有行程共用，總量上限因此是合計。
 
 use super::config::Policy;
 use super::retention;
+use crate::platform::filelock::{self, FileLock, Held};
 use flexi_logger::writers::{ArcFileLogWriter, FileLogWriter, FileLogWriterHandle};
 use flexi_logger::{Cleanup, Criterion, FileSpec, Naming};
 use std::fs::OpenOptions;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const SUFFIX: &str = "log";
 /// 壓縮檔的數量不在這裡限制（由 `retention` 依天數與總量刪除）。
 const UNLIMITED_FILES: usize = 1_000_000;
+/// 等其他行程寫完的時限；輪替時要壓縮一個檔案，正常遠低於此。
+const LOCK_LIMIT: Duration = Duration::from_secs(5);
 
 /// 寫入一行日誌的抽象。
 pub trait LineSink: Send + Sync {
@@ -28,6 +35,8 @@ pub type Clock = fn() -> SystemTime;
 
 pub struct RotatingSink<C: Fn() -> SystemTime + Send + Sync = Clock> {
     state: Mutex<State>,
+    /// 與其他行程互斥；`None` 代表這個環境無法上鎖。
+    shared: Option<FileLock>,
     clock: C,
 }
 
@@ -40,8 +49,8 @@ struct State {
     current: PathBuf,
     base: &'static str,
     policy: Policy,
-    last_write: Option<SystemTime>,
-    bytes_since_prune: u64,
+    /// 上次等不到鎖：對方可能卡住，之後不再等待，直到取得為止，避免拖慢每一個操作。
+    lock_stuck: bool,
 }
 
 fn utc_day(t: SystemTime) -> u64 {
@@ -51,8 +60,14 @@ fn utc_day(t: SystemTime) -> u64 {
 }
 
 impl<C: Fn() -> SystemTime + Send + Sync> RotatingSink<C> {
-    /// `dir` 必須已存在且通過安全檢查。
-    pub fn open(dir: &Path, base: &'static str, policy: Policy, clock: C) -> io::Result<Self> {
+    /// `dir` 必須已存在且通過安全檢查。`shared` 由寫入同一組日誌的所有行程共用。
+    pub fn open(
+        dir: &Path,
+        base: &'static str,
+        policy: Policy,
+        shared: Option<FileLock>,
+        clock: C,
+    ) -> io::Result<Self> {
         let cleanup = if policy.compress {
             Cleanup::KeepCompressedFiles(UNLIMITED_FILES)
         } else {
@@ -67,18 +82,14 @@ impl<C: Fn() -> SystemTime + Send + Sync> RotatingSink<C> {
             .append()
             .cleanup_in_background_thread(false)
             .rotate(
-                Criterion::Size(policy.max_file_bytes),
+                // 何時輪替由 `rotation_due` 決定：其他行程也會寫入，writer 自己累計的大小不準
+                Criterion::Size(u64::MAX),
                 Naming::Timestamps,
                 cleanup,
             )
             .try_build_with_handle()
             .map_err(io::Error::other)?;
         let current = dir.join(format!("{base}_rCURRENT.{SUFFIX}"));
-        let last_write = current
-            .metadata()
-            .ok()
-            .filter(|m| m.len() > 0)
-            .and_then(|m| m.modified().ok());
         let sink = RotatingSink {
             state: Mutex::new(State {
                 writer,
@@ -87,17 +98,36 @@ impl<C: Fn() -> SystemTime + Send + Sync> RotatingSink<C> {
                 current,
                 base,
                 policy,
-                last_write,
-                bytes_since_prune: 0,
+                lock_stuck: false,
             }),
+            shared,
             clock,
         };
         // 清理舊檔失敗不可讓整個日誌停用
-        let pruned = sink.lock().prune((sink.clock)());
+        let mut st = sink.lock();
+        let pruned = sink
+            .exclusive(&mut st)
+            .and_then(|_held| st.prune((sink.clock)()));
+        drop(st);
         if let Err(e) = pruned {
             super::warn_stderr(&format!("cleanup failed: {e}"));
         }
         Ok(sink)
+    }
+
+    /// 取得跨行程的鎖；回傳值持有期間沒有其他行程會寫入、輪替或清理。
+    fn exclusive(&self, st: &mut State) -> io::Result<Option<Held<&FileLock>>> {
+        let Some(lock) = &self.shared else {
+            return Ok(None);
+        };
+        let limit = if st.lock_stuck {
+            Duration::ZERO
+        } else {
+            LOCK_LIMIT
+        };
+        let held = filelock::hold(lock, limit);
+        st.lock_stuck = held.is_err();
+        held.map(Some).map_err(io::Error::other)
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, State> {
@@ -124,8 +154,7 @@ impl State {
         Ok(())
     }
 
-    fn prune(&mut self, now: SystemTime) -> io::Result<()> {
-        self.bytes_since_prune = 0;
+    fn prune(&self, now: SystemTime) -> io::Result<()> {
         let budget = self
             .policy
             .max_total_bytes
@@ -139,16 +168,26 @@ impl State {
         self.current.metadata().map(|m| m.len()).unwrap_or_default()
     }
 
+    /// 使用中的檔案是否該輪替（內容是前一天的，或超過單檔上限）；是的話回傳最後一筆紀錄的時間。
+    fn rotation_due(&self, now: SystemTime) -> Option<SystemTime> {
+        let meta = self.current.metadata().ok().filter(|m| m.len() > 0)?;
+        let last_write = meta.modified().ok()?;
+        (utc_day(last_write) < utc_day(now) || meta.len() > self.policy.max_file_bytes)
+            .then_some(last_write)
+    }
+
+    /// 寫到使用中的檔案。writer 開著的檔案可能已被其他行程輪替並刪除，繼續寫入會無聲遺失，
+    /// 因此一律重新開啟。
+    fn append(&mut self, record: &[u8]) -> io::Result<()> {
+        self.ensure_room()?;
+        self.writer.reopen_outputfile().map_err(io::Error::other)?;
+        self.writer.write_all(record)
+    }
+
     /// 輪替一直失敗時（例如檔案被其他程式鎖住），使用中的檔案不可無限長大：
-    /// 達到兩倍單檔上限就再試一次輪替，仍然太大便拒絕寫入並回報。
-    fn ensure_room(&mut self) -> io::Result<()> {
+    /// 達到兩倍單檔上限便拒絕寫入並回報。下次寫入會再試一次輪替。
+    fn ensure_room(&self) -> io::Result<()> {
         let hard_cap = self.policy.max_file_bytes.saturating_mul(2);
-        if self.current_len() < hard_cap {
-            return Ok(());
-        }
-        // 空的寫入只會讓 writer 開檔，之後 rotate 才有作用
-        let _ = self.writer.write(&[])?;
-        self.writer.rotate().map_err(io::Error::other)?;
         if self.current_len() < hard_cap {
             Ok(())
         } else {
@@ -160,26 +199,24 @@ impl State {
 }
 
 impl<C: Fn() -> SystemTime + Send + Sync> LineSink for RotatingSink<C> {
-    /// 輪替或清理失敗不會擋住寫入，但會回傳錯誤讓呼叫端警告。
+    /// 等不到鎖、輪替或清理失敗都不會擋住寫入，但會回傳錯誤讓呼叫端警告。
     fn write_line(&self, line: &str) -> io::Result<()> {
-        let now = (self.clock)();
-        let mut st = self.lock();
-        let stale = st.last_write.filter(|&t| utc_day(t) < utc_day(now));
-        let rolled = stale.map_or(Ok(()), |t| st.roll_over(t));
-
         let mut buf = Vec::with_capacity(line.len() + 1);
         buf.extend_from_slice(line.as_bytes());
         buf.push(b'\n');
-        st.ensure_room()?;
-        st.writer.write_all(&buf)?;
-        st.last_write = Some(now);
-        st.bytes_since_prune = st.bytes_since_prune.saturating_add(buf.len() as u64);
 
-        let pruned = if stale.is_some() || st.bytes_since_prune >= st.policy.max_file_bytes {
-            st.prune(now)
-        } else {
-            Ok(())
+        let now = (self.clock)();
+        let mut st = self.lock();
+        let _held = match self.exclusive(&mut st) {
+            Ok(held) => held,
+            // 沒有鎖就不輪替也不清理，只附加這一筆
+            Err(e) => return st.append(&buf).and(Err(e)),
         };
+        let due = st.rotation_due(now);
+        let rolled = due.map_or(Ok(()), |last_write| st.roll_over(last_write));
+        st.append(&buf)?;
+        // 只有輪替會讓總量超過預算，因此輪替之後才清理
+        let pruned = if due.is_some() { st.prune(now) } else { Ok(()) };
         rolled.and(pruned)
     }
 }
@@ -187,6 +224,7 @@ impl<C: Fn() -> SystemTime + Send + Sync> LineSink for RotatingSink<C> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::platform::securefs;
     use std::io::Read;
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::Arc;
@@ -225,7 +263,10 @@ mod tests {
         let s = secs.clone();
         let clock: Box<dyn Fn() -> SystemTime + Send + Sync> =
             Box::new(move || UNIX_EPOCH + Duration::from_secs(s.load(Ordering::SeqCst)));
-        (RotatingSink::open(dir, "app", p, clock).unwrap(), secs)
+        let guard = securefs::prepare_private_dir(dir, false).unwrap();
+        let lock = FileLock::open(&guard, "app.lock", false).unwrap();
+        let sink = RotatingSink::open(dir, "app", p, Some(lock), clock).unwrap();
+        (sink, secs)
     }
 
     fn contents(path: &Path) -> String {
@@ -362,6 +403,117 @@ mod tests {
         assert!(contents(&current).ends_with("after\n"));
         assert!(!rotated(&d).is_empty());
         drop(s);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// 所有紀錄：輪替檔加上使用中的檔案。
+    fn everything(dir: &Path) -> String {
+        let old: String = rotated(dir).iter().map(|p| contents(p)).collect();
+        old + &contents(&dir.join("app_rCURRENT.log"))
+    }
+
+    /// 兩個工作階段共用日誌：一方跨日輪替並壓縮之後，另一方開著的檔案已被刪除，
+    /// 它之後的紀錄必須寫進新的檔案，也不可把今天的檔案再當成昨天的輪替一次。
+    #[test]
+    fn records_survive_a_rotation_by_another_process() {
+        let d = temp_dir("sessions");
+        let p = policy(1 << 20, 1 << 22, true);
+        let ((a, clock_a), (b, clock_b)) = (sink(&d, p), sink(&d, p));
+        a.write_line("a-first").unwrap();
+        b.write_line("b-first").unwrap();
+        let yesterday = SystemTime::now() - Duration::from_secs(DAY);
+        OpenOptions::new()
+            .write(true)
+            .open(d.join("app_rCURRENT.log"))
+            .unwrap()
+            .set_modified(yesterday)
+            .unwrap();
+
+        a.write_line("a-second").unwrap();
+        b.write_line("b-second").unwrap();
+        let old = rotated(&d);
+        assert_eq!(old.len(), 1, "{old:?}");
+        assert_eq!(contents(&old[0]), "a-first\nb-first\n");
+        let current = contents(&d.join("app_rCURRENT.log"));
+        assert_eq!(current, "a-second\nb-second\n");
+        drop((a, b, clock_a, clock_b));
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// 多方同時寫入並頻繁輪替、壓縮：每一筆都恰好出現一次，單檔上限以合計的大小計算。
+    #[test]
+    fn concurrent_writers_lose_nothing_while_rotating() {
+        const WRITERS: usize = 4;
+        const LINES: usize = 30;
+        let d = temp_dir("concurrent");
+        std::thread::scope(|s| {
+            for w in 0..WRITERS {
+                let d = &d;
+                s.spawn(move || {
+                    let (sink, _) = sink(d, policy(400, 1 << 20, true));
+                    for i in 0..LINES {
+                        sink.write_line(&format!("w{w}-{i:03}-{}", "x".repeat(40)))
+                            .unwrap();
+                    }
+                });
+            }
+        });
+        let all = everything(&d);
+        assert_eq!(all.lines().count(), WRITERS * LINES);
+        for (w, i) in (0..WRITERS).flat_map(|w| (0..LINES).map(move |i| (w, i))) {
+            assert_eq!(all.matches(&format!("w{w}-{i:03}-")).count(), 1, "{w} {i}");
+        }
+        for f in rotated(&d) {
+            assert!(contents(&f).len() <= 400 + 49, "{f:?}");
+        }
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// 總量上限是所有行程合計，不是每個行程各一份。
+    #[test]
+    fn the_total_size_is_shared_by_all_writers() {
+        let d = temp_dir("sharedcap");
+        let sinks: Vec<_> = (0..3)
+            .map(|_| sink(&d, policy(100, 400, false)).0)
+            .collect();
+        for i in 0..90 {
+            sinks[i % 3]
+                .write_line(&format!("{i:02}{}", "y".repeat(48)))
+                .unwrap();
+        }
+        let total: u64 = std::fs::read_dir(&d)
+            .unwrap()
+            .map(|e| e.unwrap().metadata().unwrap().len())
+            .sum();
+        assert!(total <= 400 + 100, "{total}");
+        drop(sinks);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// 其他行程卡住而一直持有鎖：紀錄仍要寫入（不輪替），並回報；之後的寫入不再重複等待。
+    #[test]
+    fn a_stuck_lock_holder_does_not_lose_records() {
+        let d = temp_dir("stuck");
+        let (s, clock) = sink(&d, policy(1 << 20, 1 << 22, true));
+        s.write_line("before").unwrap();
+        let guard = securefs::prepare_private_dir(&d, false).unwrap();
+        let other = FileLock::open(&guard, "app.lock", false).unwrap();
+        let held = filelock::hold(other, Duration::ZERO).ok().unwrap();
+
+        clock.fetch_add(DAY, Ordering::SeqCst);
+        assert!(s.write_line("stuck-0").is_err());
+        let started = std::time::Instant::now();
+        assert!(s.write_line("stuck-1").is_err());
+        assert!(started.elapsed() < LOCK_LIMIT);
+        assert!(rotated(&d).is_empty());
+        let current = d.join("app_rCURRENT.log");
+        assert_eq!(contents(&current), "before\nstuck-0\nstuck-1\n");
+
+        drop(held);
+        s.write_line("after").unwrap();
+        assert_eq!(contents(&current), "after\n");
+        assert_eq!(rotated(&d).len(), 1);
+        drop((s, guard));
         std::fs::remove_dir_all(&d).unwrap();
     }
 

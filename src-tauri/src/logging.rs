@@ -5,6 +5,7 @@
 //! - 位置見 `platform::log_dir`：提權執行時放在只有管理員可寫的系統資料夾，
 //!   因為輪替與刪除是以路徑操作，放在使用者可寫處會被 symlink/junction 導向系統檔案。
 //!   資料夾另以 `platform::securefs` 檢查並在執行期間保持開啟。
+//! - 同時登入多人時，全機的 rdswitch 共用同一組日誌，以資料夾內的鎖檔互斥（見 `sink`）。
 
 mod config;
 mod hidden;
@@ -17,6 +18,7 @@ pub use hidden::{message as hide_message, secret};
 pub use record::sanitize;
 pub use record::{Level, Outcome};
 
+use crate::platform::filelock::FileLock;
 use crate::platform::{self, securefs};
 use sink::{Clock, LineSink, RotatingSink};
 use std::cell::{Cell, RefCell};
@@ -135,9 +137,19 @@ impl Logger {
                 Err(e) => (config::unusable(), Some(e.to_string())),
             };
         let clock: Clock = SystemTime::now;
+        // 無法上鎖不可讓日誌停用：操作紀錄比「多人同時寫入時的保證」重要
+        let mut lock_error = None;
+        let mut lock = |name: &str| {
+            FileLock::open(&guard, name, strict)
+                .map_err(|e| lock_error = Some(e))
+                .ok()
+        };
+        let (app_lock, audit_lock) = (lock("app.lock"), lock("audit.lock"));
         let logger = Logger {
-            app: Box::new(RotatingSink::open(&dir, "app", cfg.app, clock)?),
-            audit: Box::new(RotatingSink::open(&dir, "audit", cfg.audit, clock)?),
+            app: Box::new(RotatingSink::open(&dir, "app", cfg.app, app_lock, clock)?),
+            audit: Box::new(RotatingSink::open(
+                &dir, "audit", cfg.audit, audit_lock, clock,
+            )?),
             level: cfg.level,
             clock,
             session: new_correlation_id(),
@@ -147,6 +159,10 @@ impl Logger {
         if let Some(e) = config_error {
             let message =
                 format!("日誌設定檔無法使用，改用預設值（操作紀錄保留期限暫用上限）：{e}");
+            logger.log(Level::Warn, "logging", &message, None);
+        }
+        if let Some(e) = lock_error {
+            let message = format!("無法開啟日誌的鎖檔，同時執行多個 rdswitch 時可能遺失紀錄：{e}");
             logger.log(Level::Warn, "logging", &message, None);
         }
         Ok(logger)
