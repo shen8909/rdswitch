@@ -67,6 +67,8 @@ Windows 上切換免安裝／無服務的 RustDesk 時，本程式會以**桌面
 
 切換的設定：`custom-rendezvous-server`、`relay-server`、`api-server`、`key`。每次變更前都會把原本的設定備份到本程式的資料夾。
 
+每次呼叫 RustDesk 最多等 15 秒。RustDesk 沒有回應時，本程式會結束那次呼叫、還原成原本的設定，並顯示原因。Linux 的系統密碼視窗若 5 分鐘沒有回應，也會取消切換。
+
 ## 伺服器狀態
 
 對每個 profile 的 ID 伺服器，程式會並行做兩項檢查：

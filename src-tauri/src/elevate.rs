@@ -21,6 +21,7 @@
 use crate::i18n::{tr, trf};
 use crate::logging;
 use crate::switch;
+use std::time::Duration;
 
 /// 腳本輸出中的標記（各自獨立一行）。
 /// 還原已執行：後面接 `ok`（完全還原）或 `fail`（可能新舊混合）。沒有出現代表變更前就中止。
@@ -29,6 +30,10 @@ const ROLLBACK: &str = "__RDSWITCH_ROLLBACK__";
 const MISMATCH: &str = "__RDSWITCH_MISMATCH__";
 /// RustDesk 回報設定已停用時，腳本印到 stderr 的一行。
 const DISABLED_NOTE: &str = "rdswitch: RustDesk settings are disabled";
+/// RustDesk 沒有在時限內回應時，腳本印到 stderr 的一行。
+const TIMEOUT_NOTE: &str = "rdswitch: RustDesk did not respond in time";
+/// 逾時送出 TERM 之後，再等幾秒仍不結束就強制結束。
+const KILL_AFTER_SECS: u64 = 5;
 
 /// 以單引號包住字串給 POSIX shell；字串內的單引號寫成 `'\''`。
 pub fn sh_quote(s: &str) -> String {
@@ -69,6 +74,8 @@ pub struct Plan<'a> {
     /// root 的家目錄（Linux 為 `/root`）。腳本把 HOME 固定成它，root 的 rustdesk
     /// 因此只會使用 root 自己的設定檔，不會寫到使用者的家目錄。
     pub root_home: &'a str,
+    /// 每次執行 rustdesk 的時限。腳本以 root 執行，本程式無法從外部結束它，所以要由腳本自己限制。
+    pub option_limit: Duration,
 }
 
 /// 安全的 PATH：腳本內的 base64 等指令不受呼叫者環境影響。
@@ -93,6 +100,9 @@ fn prelude(root_home: &str) -> String {
 /// 最後逐項讀回比對。原值讀不到就中止（未做變更）；開始變更之後任何一步失敗，
 /// 由 EXIT trap 還原所有選項並讀回確認（讀不到也算還原失敗）；還原期間忽略中斷訊號。
 ///
+/// `rds_run <參數…>`：在時限內執行 rustdesk；逾時視為失敗，與其他失敗一樣會還原。
+/// 使用 coreutils 的 `timeout`（結束碼 124，或強制結束時的 137），沒有這個指令的系統則不限時。
+///
 /// `rds_get <名稱>`：讀取一個選項；原始輸出必須恰為一行，且不是「設定已停用」的訊息
 /// （規則同 `switch::parse_reading`），否則視為讀不到。`$(...)` 會去掉所有行尾，分不出「空值」「零輸出」與「雜訊加空值」，
 /// 因此在輸出後面補一個 `x` 保留行尾，再自行檢查。
@@ -110,7 +120,12 @@ pub fn build_script(plan: &Plan) -> Result<String, String> {
         parts.push(format!("rds_dump {i} {}", sh_quote(src)));
     }
     parts.push(format!(
-        r#"nl=$(printf '\nx'); nl=${{nl%x}}; rds_get() {{ v=$({exe} --option "$1" && printf x) || exit 1; case "$v" in *"${{nl}}x") v=${{v%"${{nl}}x"}};; *) v=$nl;; esac; case "$v" in *"$nl"*) echo "rdswitch: unexpected output for $1" >&2; exit 1;; esac; if [ "$v" = {disabled} ]; then echo {note} >&2; exit 1; fi; printf '%s\n' "$v"; }}"#,
+        r#"rds_run() {{ if t=$(command -v timeout); then "$t" -k {KILL_AFTER_SECS} {limit} {exe} "$@" || {{ c=$?; case $c in 124|137) echo {note} >&2;; esac; return $c; }}; else {exe} "$@"; fi; }}"#,
+        limit = plan.option_limit.as_secs().max(1), // 0 代表不限時
+        note = sh_quote(TIMEOUT_NOTE),
+    ));
+    parts.push(format!(
+        r#"nl=$(printf '\nx'); nl=${{nl%x}}; rds_get() {{ v=$(rds_run --option "$1" && printf x) || exit 1; case "$v" in *"${{nl}}x") v=${{v%"${{nl}}x"}};; *) v=$nl;; esac; case "$v" in *"$nl"*) echo "rdswitch: unexpected output for $1" >&2; exit 1;; esac; if [ "$v" = {disabled} ]; then echo {note} >&2; exit 1; fi; printf '%s\n' "$v"; }}"#,
         disabled = sh_quote(switch::SETTINGS_DISABLED),
         note = sh_quote(DISABLED_NOTE),
     ));
@@ -122,11 +137,11 @@ pub fn build_script(plan: &Plan) -> Result<String, String> {
         }
         let (key, value) = (sh_quote(key), sh_quote(value));
         snapshot.push(format!("o{i}=$(rds_get {key})"));
-        set.push(format!("{exe} --option {key} {value}"));
+        set.push(format!("rds_run --option {key} {value}"));
         check.push(format!(
             r#"r{i}=$(rds_get {key}); if [ "$r{i}" != {value} ]; then printf '%s\n' '{MISMATCH}{i}' "$r{i}"; exit 1; fi"#
         ));
-        undo.push(format!(r#"{exe} --option {key} "$o{i}" || rb=fail"#));
+        undo.push(format!(r#"rds_run --option {key} "$o{i}" || rb=fail"#));
         undo_check.push(format!(
             r#"if n=$(rds_get {key}) && [ "$n" = "$o{i}" ]; then :; else rb=fail; echo "rdswitch: could not restore" {key} >&2; fi"#
         ));
@@ -195,6 +210,7 @@ pub fn describe_failure(f: &Failure, changes: &[(&str, &str)]) -> String {
     let cause = match mismatch {
         Some(((key, expected), now)) => switch::mismatch(key, now, expected),
         None if f.stderr.lines().any(|l| l == DISABLED_NOTE) => tr("err.settings_disabled"),
+        None if f.stderr.lines().any(|l| l == TIMEOUT_NOTE) => switch::timed_out(),
         None => logging::hide_message(
             trf(
                 "err.elevate_failed",
@@ -240,6 +256,7 @@ mod tests {
     use super::*;
 
     const ROOT_HOME: &str = "/root";
+    const LIMIT: Duration = Duration::from_secs(15);
 
     /// 沒有備份的最簡單計畫。
     fn script(exe: &str, changes: &[(&str, &str)]) -> Result<String, String> {
@@ -248,6 +265,7 @@ mod tests {
             changes,
             dumps: &[],
             root_home: ROOT_HOME,
+            option_limit: LIMIT,
         })
     }
 
@@ -257,6 +275,7 @@ mod tests {
             changes: &[("relay-server", "x")],
             dumps,
             root_home,
+            option_limit: LIMIT,
         })
     }
 
@@ -435,6 +454,7 @@ mod tests {
         home: String,
         /// 假的 rustdesk 被執行過就會出現這個檔案（用來確認「中止時沒有做任何變更」）。
         ran: std::path::PathBuf,
+        option_limit: Duration,
     }
 
     #[cfg(unix)]
@@ -443,7 +463,8 @@ mod tests {
         /// XDG_CONFIG_HOME、PATH 與工作目錄。`plan/` 內的檔案控制失敗情境：
         /// `fail-<第幾次寫入>` 讓那次寫入失敗、`ignore` 列出寫了也不生效的「名稱=值」、
         /// `noisy` 列出讀取時會先多印一行的選項名稱、`mute` 列出讀取時完全沒有輸出的選項名稱
-        /// （寫入次數達到 `mute-after` 之後才生效）、`disabled` 內是寫入幾次之後設定被停用、`kill-<第幾次寫入>` 讓那次寫入時對腳本送出 TERM。
+        /// （寫入次數達到 `mute-after` 之後才生效）、`disabled` 內是寫入幾次之後設定被停用、`kill-<第幾次寫入>` 讓那次寫入時對腳本送出 TERM、
+        /// `hang-<第幾次寫入>` 讓那次寫入沒有回應（`hang-0`：讀取沒有回應）。
         fn new(tag: &str) -> Self {
             use std::os::unix::fs::PermissionsExt;
             let dir = std::env::temp_dir().join(format!("rds-elev-{tag}-{}", std::process::id()));
@@ -465,6 +486,7 @@ if [ -e "$D/plan/disabled" ]; then
   if [ "$n" -ge "$(cat "$D/plan/disabled")" ]; then echo "Settings are disabled!"; exit 0; fi
 fi
 if [ $# -eq 2 ]; then
+  if [ -e "$D/plan/hang-0" ]; then sleep 60; fi
   if grep -qxF "$2" "$D/plan/noisy" 2>/dev/null; then echo noise; fi
   if grep -qxF "$2" "$D/plan/mute" 2>/dev/null; then
     n=0; if [ -e "$D/plan/count" ]; then n=$(wc -l < "$D/plan/count"); fi
@@ -478,7 +500,8 @@ echo "ARGS:$*"
 echo "ENV:HOME=$HOME;XDG=${XDG_CONFIG_HOME-unset};PATH=$PATH;PWD=$(pwd)"
 echo x >> "$D/plan/count"
 n=$(wc -l < "$D/plan/count" | tr -d ' ')
-if [ -e "$D/plan/kill-$n" ]; then kill -TERM $PPID; fi
+if [ -e "$D/plan/kill-$n" ]; then kill -TERM "$(cat "$D/plan/pid")"; fi
+if [ -e "$D/plan/hang-$n" ]; then sleep 60; fi
 if [ -e "$D/plan/fail-$n" ]; then echo "write $n refused" >&2; exit 3; fi
 if grep -qxF "$2=$3" "$D/plan/ignore" 2>/dev/null; then exit 0; fi
 printf '%s\n' "$3" > "$D/state/$2"
@@ -491,6 +514,7 @@ printf '%s\n' "$3" > "$D/state/$2"
                 home: home.to_string_lossy().to_string(),
                 dir,
                 ran,
+                option_limit: LIMIT,
             };
             for (k, v) in OLD {
                 std::fs::write(sb.path(&format!("state/{k}")), format!("{v}\n")).unwrap();
@@ -524,8 +548,10 @@ printf '%s\n' "$3" > "$D/state/$2"
                 changes,
                 dumps,
                 root_home: &self.home,
+                option_limit: self.option_limit,
             })
             .unwrap();
+            let s = format!("echo $$ > {}; {s}", sh_quote(&self.path("plan/pid")));
             std::process::Command::new("/bin/sh")
                 .arg("-c")
                 .arg(&s)
@@ -673,6 +699,29 @@ printf '%s\n' "$3" > "$D/state/$2"
             assert!(msg.contains(&format!("write {n} refused")), "{msg}");
             assert!(msg.starts_with("切換失敗，已還原"), "{msg}");
         }
+    }
+
+    /// RustDesk 沒有回應：在時限內結束它。寫入時要還原，讀取原值時則不做任何變更。
+    /// macOS 沒有 `timeout` 指令，也不支援提權切換。
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn real_shell_stops_a_hung_rustdesk_and_restores() {
+        let started = std::time::Instant::now();
+        let mut sb = ShellSandbox::new("hangset");
+        sb.option_limit = Duration::from_secs(1);
+        sb.plan("hang-2", "");
+        assert_eq!(
+            sb.run_failing(),
+            switch::with_rollback(&switch::timed_out(), Ok(()))
+        );
+        assert_eq!(sb.state(), values(&OLD));
+
+        let mut sb = ShellSandbox::new("hangget");
+        sb.option_limit = Duration::from_secs(1);
+        sb.plan("hang-0", "");
+        assert_eq!(sb.run_failing(), switch::timed_out());
+        assert_eq!(sb.state(), values(&OLD));
+        assert!(started.elapsed() < Duration::from_secs(30));
     }
 
     /// 任何一個選項寫了卻沒生效都要發現，並還原。

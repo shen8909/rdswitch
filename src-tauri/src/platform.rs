@@ -1,6 +1,7 @@
 //! 平台設定適配層：所有「作業系統不同」的知識都集中在這個檔案，
 //! 其餘模組不得自行判斷作業系統。
 
+use self::bounded::RunError;
 use crate::elevate;
 use crate::i18n::{tr, trf};
 use crate::switch::{self, ReadError};
@@ -11,6 +12,7 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
+mod bounded;
 pub mod securefs;
 #[cfg(windows)]
 mod winacl;
@@ -26,6 +28,13 @@ mod winreg;
 mod winupdate;
 
 pub const CONFIG_NAME: &str = "RustDesk2.toml";
+
+/// 作業系統內建工具（查詢行程、排程工作等）的時限。
+const TOOL_LIMIT: Duration = Duration::from_secs(10);
+/// 單次 `rustdesk --option` 的時限。正常不到一秒；留時間給剛開機、防毒軟體掃描等較慢的情況。
+const RUSTDESK_LIMIT: Duration = Duration::from_secs(15);
+/// 等待使用者在系統密碼視窗回應的時限。
+const AUTHORIZATION_LIMIT: Duration = Duration::from_secs(5 * 60);
 
 /// 建立子行程指令；Windows 下不彈出主控台視窗。路徑原樣傳遞，不經過有損的文字轉換，
 /// 確保執行的就是先前檢查過的那個檔案。
@@ -169,10 +178,10 @@ pub fn system_locale() -> String {
     #[cfg(not(windows))]
     {
         #[cfg(target_os = "macos")]
-        if let Ok(o) = command("defaults")
-            .args(["read", "-g", "AppleLanguages"])
-            .output()
-        {
+        if let Ok(o) = bounded::output(
+            command("defaults").args(["read", "-g", "AppleLanguages"]),
+            TOOL_LIMIT,
+        ) {
             // 輸出形如 ( "zh-Hant-TW", "en-TW" )，取第一個引號內的字串
             let text = String::from_utf8_lossy(&o.stdout).to_string();
             if let Some(first) = text.split('"').nth(1) {
@@ -388,9 +397,7 @@ fn running_gui() -> Result<Vec<GuiProcess>, String> {
 #[cfg(not(windows))]
 fn running_gui() -> Result<Vec<GuiProcess>, String> {
     if cfg!(target_os = "macos") {
-        let out = command("ps")
-            .args(["-axo", "pid=,command="])
-            .output()
+        let out = bounded::output(command("ps").args(["-axo", "pid=,command="]), TOOL_LIMIT)
             .map_err(|e| e.to_string())?;
         if !out.status.success() {
             return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
@@ -403,9 +410,7 @@ fn running_gui() -> Result<Vec<GuiProcess>, String> {
         );
     }
     let name = "rustdesk";
-    let out = command("pgrep")
-        .args(["-xa", name])
-        .output()
+    let out = bounded::output(command("pgrep").args(["-xa", name]), TOOL_LIMIT)
         .map_err(|e| e.to_string())?;
     // pgrep 找不到行程時結束碼為 1（stdout 為空），屬於正常；其他結束碼才是查詢失敗
     if !out.status.success() && out.status.code() != Some(1) {
@@ -472,10 +477,12 @@ fn request_gui_stop() -> Result<Vec<GuiProcess>, (Vec<GuiProcess>, String)> {
     if running.is_empty() {
         return Ok(vec![]);
     }
-    let status = command(OSASCRIPT)
-        .args(["-e", "tell application \"RustDesk\" to quit"])
-        .status()
-        .map_err(|e| (vec![], e.to_string()))?;
+    let mut quit = command(OSASCRIPT);
+    quit.args(["-e", "tell application \"RustDesk\" to quit"]);
+    // 逾時的時候關閉要求可能已經送達：視為已關閉，讓呼叫端重新開啟（已開啟時 `open` 不會重複開啟）
+    let status = bounded::output(&mut quit, TOOL_LIMIT)
+        .map_err(|e| (running.clone(), e.to_string()))?
+        .status;
     if !status.success() {
         return Err((vec![], format!("osascript {status}")));
     }
@@ -484,9 +491,7 @@ fn request_gui_stop() -> Result<Vec<GuiProcess>, (Vec<GuiProcess>, String)> {
 
 #[cfg(all(not(windows), not(target_os = "macos")))]
 fn request_gui_stop() -> Result<Vec<GuiProcess>, (Vec<GuiProcess>, String)> {
-    let out = command("pgrep")
-        .args(["-xa", "rustdesk"])
-        .output()
+    let out = bounded::output(command("pgrep").args(["-xa", "rustdesk"]), TOOL_LIMIT)
         .map_err(|e| (vec![], e.to_string()))?;
     if !out.status.success() && out.status.code() != Some(1) {
         return Err((
@@ -496,16 +501,13 @@ fn request_gui_stop() -> Result<Vec<GuiProcess>, (Vec<GuiProcess>, String)> {
     }
     let mut stopped = vec![];
     for (pid, cmd) in parse_gui_processes(&String::from_utf8_lossy(&out.stdout)) {
-        let status = command("kill")
-            .arg(&pid)
-            .status()
-            .map_err(|e| (stopped.clone(), e.to_string()))?;
+        let status = bounded::output(command("kill").arg(&pid), TOOL_LIMIT)
+            .map_err(|e| (stopped.clone(), e.to_string()))?
+            .status;
         // kill 失敗時，若該行程其實已經不在了（查詢與關閉之間自行結束），視為成功
         let still_alive = || {
-            command("kill")
-                .args(["-0", &pid])
-                .status()
-                .is_ok_and(|s| s.success())
+            bounded::output(command("kill").args(["-0", &pid]), TOOL_LIMIT)
+                .is_ok_and(|o| o.status.success())
         };
         if !status.success() && still_alive() {
             return Err((stopped, format!("kill {pid}: {status}")));
@@ -573,10 +575,9 @@ pub fn start_gui(stopped: &[GuiProcess]) -> Result<(), String> {
 #[cfg(not(windows))]
 fn start_unix_gui(tray: bool) -> Result<(), String> {
     if cfg!(target_os = "macos") {
-        let status = command("open")
-            .args(["-a", "RustDesk"])
-            .status()
-            .map_err(|e| e.to_string())?;
+        let status = bounded::output(command("open").args(["-a", "RustDesk"]), TOOL_LIMIT)
+            .map_err(|e| e.to_string())?
+            .status;
         status
             .success()
             .then_some(())
@@ -766,9 +767,8 @@ pub fn service_installed() -> bool {
     {
         system_command(SystemTool::Reg)
             .and_then(|mut c| {
-                c.args(["query", r"HKLM\SYSTEM\CurrentControlSet\Services\RustDesk"])
-                    .output()
-                    .map_err(|e| e.to_string())
+                c.args(["query", r"HKLM\SYSTEM\CurrentControlSet\Services\RustDesk"]);
+                bounded::output(&mut c, TOOL_LIMIT).map_err(|e| e.to_string())
             })
             .map(|o| o.status.success())
             .unwrap_or(false)
@@ -823,11 +823,9 @@ fn system_search_path() -> Result<std::ffi::OsString, String> {
 /// 透過 `rustdesk --option <key> <value>` 設定執行中的 RustDesk（空字串 = 清除）。
 pub fn rustdesk_set_option(exe: &RustdeskExe, key: &str, value: &str) -> Result<(), String> {
     let run_failed = |e: String| trf("err.run_rustdesk", &[("err", &e)]);
-    let out = rustdesk_command(exe)
-        .map_err(run_failed)?
-        .args(["--option", key, value])
-        .output()
-        .map_err(|e| run_failed(e.to_string()))?;
+    let mut set = rustdesk_command(exe).map_err(run_failed)?;
+    set.args(["--option", key, value]);
+    let out = bounded::output(&mut set, RUSTDESK_LIMIT).map_err(|e| run_failed(e.to_string()))?;
     let text = format!(
         "{}{}",
         String::from_utf8_lossy(&out.stdout),
@@ -903,11 +901,16 @@ pub fn rustdesk_set_options_elevated(
         changes,
         dumps,
         root_home: LINUX_ROOT_HOME,
+        option_limit: RUSTDESK_LIMIT,
     })?;
-    let out = command(PKEXEC)
-        .args([SH, "-c", &script])
-        .output()
-        .map_err(|e| trf("err.run_rustdesk", &[("err", &e.to_string())]))?;
+    // 通過驗證之前 pkexec 仍屬於使用者，逾時可以結束它，此時腳本還沒開始；通過之後它屬於 root，
+    // 結束不了，會等腳本做完（腳本內的每一步都另有時限），不會在變更途中放手
+    let mut elevated = command(PKEXEC);
+    elevated.args([SH, "-c", &script]);
+    let out = bounded::output(&mut elevated, AUTHORIZATION_LIMIT).map_err(|e| match e {
+        RunError::TimedOut => tr("err.elevate_timeout"),
+        RunError::Io(e) => trf("err.run_rustdesk", &[("err", &e.to_string())]),
+    })?;
 
     let stdout = String::from_utf8_lossy(&out.stdout);
     if !out.status.success() {
@@ -926,11 +929,12 @@ pub fn rustdesk_set_options_elevated(
 
 /// 向執行中的 RustDesk 詢問某個 option 目前的值；讀不到（權限、輸出異常、設定已停用）回傳原因。
 pub fn rustdesk_get_option(exe: &RustdeskExe, key: &str) -> Result<String, ReadError> {
-    let out = rustdesk_command(exe)
-        .map_err(|_| ReadError::Unreadable)?
-        .args(["--option", key])
-        .output()
-        .map_err(|_| ReadError::Unreadable)?;
+    let mut get = rustdesk_command(exe).map_err(|_| ReadError::Unreadable)?;
+    get.args(["--option", key]);
+    let out = bounded::output(&mut get, RUSTDESK_LIMIT).map_err(|e| match e {
+        RunError::TimedOut => ReadError::TimedOut,
+        RunError::Io(_) => ReadError::Unreadable,
+    })?;
     if !out.status.success() {
         return Err(ReadError::Unreadable);
     }
@@ -952,9 +956,8 @@ const TASK_NAME: &str = "rdswitch";
 pub fn autostart_enabled() -> bool {
     system_command(SystemTool::Schtasks)
         .and_then(|mut c| {
-            c.args(["/Query", "/TN", TASK_NAME])
-                .output()
-                .map_err(|e| e.to_string())
+            c.args(["/Query", "/TN", TASK_NAME]);
+            bounded::output(&mut c, TOOL_LIMIT).map_err(|e| e.to_string())
         })
         .map(|o| o.status.success())
         .unwrap_or(false)
@@ -1137,32 +1140,29 @@ fn autostart_command_path() -> Result<String, String> {
 
 #[cfg(windows)]
 pub fn set_autostart(on: bool) -> Result<(), String> {
-    let out = if on {
+    let mut task = system_command(SystemTool::Schtasks)?;
+    if on {
         let exe = autostart_command_path()?;
         let user = current_account()?;
-        system_command(SystemTool::Schtasks)?
-            .args([
-                "/Create",
-                "/TN",
-                TASK_NAME,
-                "/TR",
-                &format!("\"{exe}\" --minimized"),
-                "/SC",
-                "ONLOGON",
-                "/RL",
-                "HIGHEST",
-                "/RU",
-                &user,
-                "/IT",
-                "/F",
-            ])
-            .output()
+        task.args([
+            "/Create",
+            "/TN",
+            TASK_NAME,
+            "/TR",
+            &format!("\"{exe}\" --minimized"),
+            "/SC",
+            "ONLOGON",
+            "/RL",
+            "HIGHEST",
+            "/RU",
+            &user,
+            "/IT",
+            "/F",
+        ]);
     } else {
-        system_command(SystemTool::Schtasks)?
-            .args(["/Delete", "/TN", TASK_NAME, "/F"])
-            .output()
+        task.args(["/Delete", "/TN", TASK_NAME, "/F"]);
     }
-    .map_err(|e| e.to_string())?;
+    let out = bounded::output(&mut task, TOOL_LIMIT).map_err(|e| e.to_string())?;
     if out.status.success() || (!on && !autostart_enabled()) {
         Ok(())
     } else {
@@ -1442,6 +1442,7 @@ mod elevate_tests {
             changes: &[("key", "")],
             dumps: &[],
             root_home: LINUX_ROOT_HOME,
+            option_limit: RUSTDESK_LIMIT,
         })
         .unwrap();
         assert!(script.contains("HOME='/root'; export HOME;"), "{script}");

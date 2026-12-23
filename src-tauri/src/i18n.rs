@@ -299,6 +299,10 @@ const TABLE: &[(&str, [&str; 4])] = &[
         ["已取消授權，未做任何變更", "Authorization was cancelled; nothing was changed", "已取消授权，未做任何更改", "認証がキャンセルされました。変更は行われていません"],
     ),
     (
+        "err.elevate_timeout",
+        ["等待授權逾時，已取消切換，未做任何變更", "Timed out waiting for authorization; the switch was cancelled and nothing was changed", "等待授权超时，已取消切换，未做任何更改", "認証の待機がタイムアウトしたため、切り替えを中止しました。変更は行われていません"],
+    ),
+    (
         "err.elevate_failed",
         [
             "提升權限執行失敗（{status}）：{err}",
@@ -401,6 +405,7 @@ const TABLE: &[(&str, [&str; 4])] = &[
             "切り替えに失敗し、以前の設定に完全には戻せませんでした。新旧の設定が混在している可能性があるため、もう一度切り替えてください：{err}（復元の失敗：{detail}）",
         ],
     ),
+    ("err.command_timeout", ["沒有在時限內完成", "it did not finish in time", "未在限定时间内完成", "時間内に完了しませんでした"]),
     ("err.run_rustdesk", ["無法執行 RustDesk：{err}", "Cannot run RustDesk: {err}", "无法运行 RustDesk：{err}", "RustDesk を実行できません：{err}"]),
     (
         "err.rustdesk_needs_admin",
@@ -518,6 +523,7 @@ mod tests {
             "err.unelevated_failed",
             "err.untrusted_exe",
             "err.unprotected_exe",
+            "err.elevate_timeout",
             "trust.not_local",
             "trust.redirected",
             "trust.wrong_type",

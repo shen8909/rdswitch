@@ -67,6 +67,8 @@ Because that task runs the app with the highest privileges at every logon, the a
 
 The settings that are switched: `custom-rendezvous-server`, `relay-server`, `api-server` and `key`. A backup of the previous config is written to the app data folder before every change.
 
+Each call to RustDesk may take at most 15 seconds. If RustDesk stops responding, the app ends that call, restores the previous settings and shows the reason. On Linux, an unanswered password prompt is cancelled after 5 minutes.
+
 ## Server status
 
 For each profile's ID server the app tries, in parallel:

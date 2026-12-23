@@ -45,14 +45,15 @@ impl Profile {
     }
 
     /// 由選項值組成（沒有名稱）；任何一個讀不到就回傳 None，不拿部分結果充數。
+    /// 第一個讀不到就停止：每一項都可能要等到逾時。
     fn from_options(get: impl Fn(&str) -> Option<String>) -> Option<Self> {
-        let [server, relay, api, key] = OPTION_KEYS.map(get);
+        let [server, relay, api, key] = OPTION_KEYS;
         Some(Self {
             name: String::new(),
-            server: server?,
-            relay: relay?,
-            api: api?,
-            key: key?,
+            server: get(server)?,
+            relay: get(relay)?,
+            api: get(api)?,
+            key: get(key)?,
         })
     }
 
