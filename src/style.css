@@ -61,6 +61,8 @@
 
 * { box-sizing: border-box; }
 [hidden] { display: none !important; }
+/* 只給螢幕閱讀器的內容 */
+.sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 html, body { height: 100%; }
 body {
   margin: 0;

@@ -1,0 +1,186 @@
+// 前端互動行為測試（不引入任何相依）。
+//
+//   node --test scripts/app-ux.test.mjs
+//
+// 作法同 test-favorites-banner.mjs：用 node:vm 執行 src/i18n.js 與 src/app.js，配上最小的假 DOM。
+// 這不是真實瀏覽器：版面、顏色對比、瀏覽器原生的焦點移動不在驗證範圍內。
+
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { test } from "node:test";
+import { fileURLToPath } from "node:url";
+import vm from "node:vm";
+
+const root = join(dirname(fileURLToPath(import.meta.url)), "..");
+const read = (rel) => readFileSync(join(root, rel), "utf8");
+const flush = async () => {
+  for (let i = 0; i < 10; i++) await new Promise((r) => setTimeout(r, 0));
+};
+
+/** 建立假 DOM；清單內的按鈕由寫入的 innerHTML 解析出來，每次重寫都是新物件。 */
+function fakeDom() {
+  const doc = { documentElement: {}, visibilityState: "visible", activeElement: null, listeners: {} };
+  const el = (dataset = {}) => {
+    let html = "";
+    let buttons = null;
+    const node = {
+      hidden: false,
+      textContent: "",
+      value: "",
+      checked: false,
+      disabled: false,
+      dataset,
+      style: {},
+      attrs: {},
+      listeners: {},
+      writes: 0,
+      offsetWidth: 0,
+      offsetHeight: 0,
+      classList: { add() {}, remove() {} },
+      get innerHTML() {
+        return html;
+      },
+      set innerHTML(v) {
+        html = v;
+        buttons = null;
+        node.writes++;
+      },
+      addEventListener: (type, fn) => (node.listeners[type] = fn),
+      setAttribute: (k, v) => (node.attrs[k] = String(v)),
+      removeAttribute: (k) => delete node.attrs[k],
+      getBoundingClientRect: () => ({ top: 0, bottom: 0, right: 0, left: 0 }),
+      focus: () => (doc.activeElement = node),
+      closest: () => null,
+      contains: (x) => (buttons ?? []).includes(x),
+      querySelector: () => el(),
+      querySelectorAll(selector) {
+        buttons ??= [...html.matchAll(/<li class="row [^"]*" data-n="([^"]*)">([\s\S]*?)<\/li>/g)].flatMap(([, name, body]) =>
+          [...body.matchAll(/<button [^>]*data-act="(\w+)"[^>]*>/g)].map(([, act]) => {
+            const b = el({ act });
+            b.closest = (sel) => (sel === ".row" ? { dataset: { n: name } } : b);
+            return b;
+          }),
+        );
+        const act = /data-act="(\w+)"/.exec(selector)?.[1];
+        return buttons.filter((b) => !act || b.dataset.act === act);
+      },
+    };
+    return node;
+  };
+  const els = new Map();
+  doc.getElementById = (id) => {
+    if (!els.has(id)) els.set(id, el());
+    return els.get(id);
+  };
+  doc.querySelectorAll = () => [];
+  doc.addEventListener = (type, fn) => (doc.listeners[type] = fn);
+  return { doc, $: doc.getElementById, el };
+}
+
+const profile = (name, server, extra) => ({ name, server, relay: "", api: "", key: "", builtin: false, favorite: false, ...extra });
+
+const baseState = (over) => ({
+  platform: "windows",
+  elevated: true,
+  needs_admin: false,
+  service_unsupported: false,
+  autostart: false,
+  lang: "zh-TW",
+  lang_setting: "auto",
+  version: "0.0.0",
+  update: null,
+  current: "a.example:21116",
+  profiles: [profile("a", "a.example:21116"), profile("b", "b.example:21116")],
+  favorites_error: null,
+  ...over,
+});
+
+const online = (server, ms = 10) => ({ server, ok: true, ms, udp_ok: true, udp_ms: ms });
+
+/** 載入前端。handlers 可覆寫任一後端指令。 */
+async function boot(handlers = {}) {
+  const dom = fakeDom();
+  const events = {};
+  const calls = [];
+  let tick;
+  let state = baseState();
+  const backend = {
+    get_state: () => state,
+    check_servers: ({ servers }) => servers.map((s) => online(s)),
+    ...handlers,
+  };
+  const ctx = {
+    navigator: { language: "zh-TW" },
+    document: dom.doc,
+    setInterval: (fn) => (tick = fn),
+    setTimeout,
+    clearTimeout,
+  };
+  ctx.window = ctx;
+  ctx.addEventListener = () => {};
+  ctx.__TAURI__ = {
+    core: {
+      invoke: async (cmd, args) => {
+        calls.push([cmd, args]);
+        return backend[cmd]?.(args);
+      },
+    },
+    event: { listen: (name, fn) => (events[name] = fn) },
+  };
+  vm.createContext(ctx);
+  vm.runInContext(read("src/i18n.js"), ctx);
+  vm.runInContext(read("src/app.js"), ctx);
+  await flush();
+  return {
+    ...dom,
+    calls,
+    events,
+    tick: async () => {
+      tick();
+      await flush();
+    },
+    setState: async (over) => {
+      state = baseState(over);
+      events.changed();
+      await flush();
+    },
+    button: (name, act) => dom.$("groups").querySelectorAll(`[data-act="${act}"]`).find((b) => b.closest(".row").dataset.n === name),
+    click: async (target) => {
+      await dom.$("groups").listeners.click({ target });
+      await flush();
+    },
+  };
+}
+
+test("定時重新檢查結果相同時不重寫畫面", async () => {
+  const app = await boot();
+  const before = [app.$("groups").writes, app.$("cur-info").writes];
+  await app.tick();
+  assert.deepEqual([app.$("groups").writes, app.$("cur-info").writes], before);
+});
+
+test("清單重寫後，焦點與開啟中的選單接到新按鈕", async () => {
+  let ms = 10;
+  const app = await boot({ check_servers: ({ servers }) => servers.map((s) => online(s, ms)) });
+  const old = app.button("b", "more");
+  await app.click(old);
+  old.focus();
+  ms = 20;
+  await app.tick();
+  const fresh = app.button("b", "more");
+  assert.notEqual(fresh, old);
+  assert.equal(app.doc.activeElement, fresh);
+  assert.equal(fresh.attrs["aria-expanded"], "true");
+});
+
+test("只有延遲數字改變時，不更新螢幕閱讀器播報", async () => {
+  let ms = 10;
+  const app = await boot({ check_servers: ({ servers }) => servers.map((s) => online(s, ms)) });
+  const spoken = app.$("cur-live").textContent;
+  assert.ok(spoken.includes("a") && !spoken.includes("ms"));
+  ms = 99;
+  await app.tick();
+  assert.ok(app.$("cur-info").innerHTML.includes("99 ms"));
+  assert.equal(app.$("cur-live").textContent, spoken);
+});

@@ -43,6 +43,19 @@ function toast(text, err) {
   if (!err) toastTimer = setTimeout(() => (el.hidden = true), 5000); // 錯誤訊息保留，直到下一次操作
 }
 
+// ---------- 內容沒變就不寫入 DOM ----------
+// 每 30 秒會重新渲染一次；重寫相同內容會讓鍵盤焦點遺失、選單指向已移除的元素、aria-live 重複播報。
+const written = new WeakMap();
+function setHtml(el, html) {
+  if (written.get(el) === html) return false;
+  written.set(el, html);
+  el.innerHTML = html;
+  return true;
+}
+function setText(el, text) {
+  if (el.textContent !== text) el.textContent = text;
+}
+
 // ---------- 伺服器連線狀態 ----------
 // 標籤只顯示一個速度（TCP 連線時間）；顏色反映 TCP 與 UDP 的綜合結果，詳細數據放在提示裡。
 //   都通 → 綠；TCP 通但 UDP 不通 → 黃；TCP 不通 → 紅
@@ -109,22 +122,57 @@ function group(title, list) {
   return list.length ? `<section><h2 class="group-title">${esc(title)}</h2><ul class="list">${list.map(row).join("")}</ul></section>` : "";
 }
 
+// 清單真的有變動時才重寫，並把鍵盤焦點與開啟中的選單接回新的元素上
+function renderGroups(html) {
+  const box = $("groups");
+  const active = document.activeElement;
+  const focused = active && box.contains(active) ? { name: active.closest(".row").dataset.n, act: active.dataset.act } : null;
+  if (!setHtml(box, html)) return;
+  const find = (name, act) => [...box.querySelectorAll(`[data-act="${act}"]`)].find((b) => b.closest(".row").dataset.n === name);
+  if (menuFor !== null) {
+    const btn = find(menuFor, "more");
+    if (btn) {
+      menuBtn = btn;
+      btn.setAttribute("aria-expanded", "true");
+    } else closeMenu(false);
+  }
+  if (!focused) return;
+  // 原本的按鈕不見了（例如「切換」變成「使用中」）時，退到同一列的星號
+  const target = find(focused.name, focused.act) || find(focused.name, "fav");
+  if (target) target.focus({ preventScroll: true });
+}
+
+// 螢幕閱讀器只在目前伺服器或連線狀態改變時播報；延遲毫秒數每次都不同，所以不放進來
+function liveText(name) {
+  const r = reach.get(state.current);
+  let status = "";
+  if (state.current) {
+    if (!r) status = t("st.checking");
+    else if (r.ok && r.udp_ok) status = t("st.online");
+    else if (r.ok) status = t("st.partial");
+    else status = t("st.offline");
+  }
+  return [t("cur.label"), name, status].filter(Boolean).join(" ");
+}
+
 function render() {
   const cur = state.profiles.find((p) => p.server === state.current);
   const curSrv = state.current || t("row.official");
-  $("cur-info").innerHTML = `
+  const curName = cur ? cur.name : t("cur.custom");
+  setText($("cur-live"), liveText(curName));
+  setHtml($("cur-info"), `
     <span class="dot" aria-hidden="true"></span>
     <span class="label">${esc(t("cur.label"))}</span>
-    <span class="cur-name">${esc(cur ? cur.name : t("cur.custom"))}</span>
+    <span class="cur-name">${esc(curName)}</span>
     <span class="cur-srv" title="${esc(curSrv)}">${esc(curSrv)}</span>
-    ${stHtml(state.current)}`;
+    ${stHtml(state.current)}`);
 
   const favs = state.profiles.filter((p) => p.favorite);
   const others = state.profiles.filter((p) => !p.favorite);
-  $("groups").innerHTML = group(t("grp.fav"), favs) + group(favs.length ? t("grp.other") : t("grp.all"), others);
+  renderGroups(group(t("grp.fav"), favs) + group(favs.length ? t("grp.other") : t("grp.all"), others));
 
   $("fav-warn").hidden = !state.favorites_error;
-  $("fav-warn-err").textContent = state.favorites_error || ""; // 後端字串只用 textContent，不當 HTML
+  setText($("fav-warn-err"), state.favorites_error || ""); // 後端字串只用 textContent，不當 HTML
   $("admin-warn").hidden = !state.needs_admin;
   $("service-warn").hidden = !state.service_unsupported;
   $("autostart").checked = state.autostart;
@@ -149,13 +197,13 @@ function renderUpdate() {
     return;
   }
   bar.hidden = false;
-  $("upd-text").textContent = updateError ? t("upd.failed", { err: updateError }) : t("upd.available", { version: info.version, current: info.current });
-  $("upd-install").textContent = updateError ? t("upd.retry") : t("upd.install");
+  setText($("upd-text"), updateError ? t("upd.failed", { err: updateError }) : t("upd.available", { version: info.version, current: info.current }));
+  setText($("upd-install"), updateError ? t("upd.retry") : t("upd.install"));
   $("upd-progress").hidden = true;
   setUpdateBusy(false);
   const notes = $("upd-notes");
   notes.hidden = !info.notes;
-  $("upd-notes-body").textContent = info.notes || "";
+  setText($("upd-notes-body"), info.notes || "");
 }
 
 $("upd-later").onclick = () => {
