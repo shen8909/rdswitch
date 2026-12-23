@@ -8,7 +8,7 @@
 //!
 //! 作業系統相依的部分在 `platform::securefs`；亂數由呼叫端注入，方便測試。
 
-use crate::i18n::trf;
+use crate::i18n::path_error as err;
 use crate::platform::{self, securefs};
 use std::fs::File;
 use std::io::{self, Write};
@@ -28,16 +28,6 @@ impl AtomicWriter<'static> {
             nonce: &crate::backup::os_random_u64,
         }
     }
-}
-
-fn err(key: &str, path: &Path, e: impl ToString) -> String {
-    trf(
-        key,
-        &[
-            ("path", &path.display().to_string()),
-            ("err", &e.to_string()),
-        ],
-    )
 }
 
 /// 寫入內容並確保到達磁碟；檔案在返回時關閉（Windows 取代前必須先關閉）。

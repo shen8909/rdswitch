@@ -4,6 +4,7 @@
 //! 新增語言：在 `Lang`、`ALL`、`code`、`from_locale` 與 `TABLE` 每個項目補一欄。
 
 use crate::platform;
+use std::path::Path;
 use std::sync::RwLock;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -94,6 +95,17 @@ fn fill(mut s: String, vars: &[(&str, &str)]) -> String {
         s = s.replace(&format!("{{{k}}}"), v);
     }
     s
+}
+
+/// 與檔案有關的錯誤訊息（`{path}` 與 `{err}`）。
+pub fn path_error(key: &str, path: &Path, e: impl ToString) -> String {
+    trf(
+        key,
+        &[
+            ("path", &path.display().to_string()),
+            ("err", &e.to_string()),
+        ],
+    )
 }
 
 /// 欄位順序必須與 `ALL` 相同：[zh-TW, en, zh-CN, ja]
@@ -215,6 +227,15 @@ const TABLE: &[(&str, [&str; 4])] = &[
     (
         "err.favorites_format",
         ["favorites.json 格式錯誤：{err}", "favorites.json is malformed: {err}", "favorites.json 格式错误：{err}", "favorites.json の形式が正しくありません：{err}"],
+    ),
+    (
+        "err.settings_format",
+        [
+            "{path} 格式錯誤，為避免遺失資料不會覆寫它，請修正或刪除該檔案：{err}",
+            "{path} is malformed and will not be overwritten to avoid losing data. Fix or delete the file: {err}",
+            "{path} 格式错误，为避免丢失数据不会覆盖它，请修正或删除该文件：{err}",
+            "{path} の形式が正しくありません。データの損失を防ぐため上書きしません。ファイルを修正または削除してください：{err}",
+        ],
     ),
     (
         "tray.load_error",

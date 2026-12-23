@@ -7,7 +7,7 @@
 
 use crate::atomicfile::AtomicWriter;
 use crate::backup;
-use crate::i18n::{tr, trf};
+use crate::i18n::{path_error, tr, trf};
 use crate::platform::{self, CONFIG_NAME};
 use crate::switch::{self, OptionStore};
 use crate::tomledit::{self, Change};
@@ -349,20 +349,10 @@ fn read_source(cfg: &Path, strict: bool) -> std::io::Result<Option<Vec<u8>>> {
     }
 }
 
-fn file_error(key: &str, path: &Path, e: impl ToString) -> String {
-    trf(
-        key,
-        &[
-            ("path", &path.display().to_string()),
-            ("err", &e.to_string()),
-        ],
-    )
-}
-
 /// `tag` 區分來源（user/service）。來源不存在就略過。
 fn backup(cfg: &Path, tag: &str) -> Result<(), String> {
     let data = read_source(cfg, platform::is_elevated())
-        .map_err(|e| file_error("err.backup_failed", cfg, e))?;
+        .map_err(|e| path_error("err.backup_failed", cfg, e))?;
     match data {
         Some(d) => write_backup(tag, &d),
         None => Ok(()),
@@ -491,10 +481,10 @@ fn write_config_file(
     writer: &AtomicWriter,
     backup_fn: impl FnOnce(&[u8]) -> Result<(), String>,
 ) -> Result<(), String> {
-    let read_err = |e: std::io::Error| file_error("err.read_failed", cfg, e);
+    let read_err = |e: std::io::Error| path_error("err.read_failed", cfg, e);
     let old = read_source(cfg, writer.strict).map_err(read_err)?;
     let text = match &old {
-        Some(d) => std::str::from_utf8(d).map_err(|e| file_error("err.read_failed", cfg, e))?,
+        Some(d) => std::str::from_utf8(d).map_err(|e| path_error("err.read_failed", cfg, e))?,
         None => "",
     };
     if let Some(d) = &old {
@@ -513,7 +503,7 @@ fn write_config_file(
 /// 寫入後讀回，確認四個選項真的都是預期的值（與 CLI 路徑的讀回驗證一致）。
 fn verify_written(cfg: &Path, p: &Profile, strict: bool) -> Result<(), String> {
     let data = read_source(cfg, strict)
-        .map_err(|e| file_error("err.read_failed", cfg, e))?
+        .map_err(|e| path_error("err.read_failed", cfg, e))?
         .unwrap_or_default();
     let now = tomledit::get_options(&String::from_utf8_lossy(&data));
     // 檔案中沒有這個選項 = 官方預設（空字串）

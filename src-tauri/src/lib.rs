@@ -137,6 +137,7 @@ fn build_menu(app: &AppHandle, current: &Profile) -> tauri::Result<Menu<Wry>> {
         load_errors.push(e);
         Vec::new()
     });
+    load_errors.extend(settings::load().err());
     let (favs, others): (Vec<&Profile>, Vec<&Profile>) =
         ps.iter().partition(|p| fav.contains(&p.name));
 
@@ -370,7 +371,8 @@ fn get_state(app: AppHandle) -> Result<State, String> {
         service_unsupported: warn == ServiceWarning::Unsupported,
         autostart: autostart_enabled(&app),
         lang: i18n::get().code(),
-        lang_setting: settings::load().language,
+        // 讀取失敗的原因顯示在系統匣選單；修改語言時也會回報
+        lang_setting: settings::load().unwrap_or_default().language,
         version: app.package_info().version.to_string(),
         update: updater::pending_info(&app),
         current: current.server,
@@ -474,7 +476,10 @@ fn set_autostart(app: AppHandle, enabled: bool) -> Result<(), String> {
 }
 
 pub fn run() {
-    i18n::set(i18n::resolve(&settings::load().language));
+    // 設定檔損毀時仍要能啟動：先跟隨系統語言，錯誤由系統匣選單顯示（見 build_menu）
+    i18n::set(i18n::resolve(
+        &settings::load().unwrap_or_default().language,
+    ));
     // single-instance 必須最先註冊：再次啟動時直接叫出既有視窗
     #[allow(unused_mut)] // Windows 不註冊 autostart plugin，不會重新指派
     let mut builder = tauri::Builder::default()
