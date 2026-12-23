@@ -8,10 +8,11 @@ use crate::trust;
 use std::env;
 use std::path::PathBuf;
 use std::process::Command;
-use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 pub mod securefs;
+#[cfg(windows)]
+mod winproc;
 
 pub const CONFIG_NAME: &str = "RustDesk2.toml";
 
@@ -141,24 +142,50 @@ pub fn system_locale() -> String {
     }
 }
 
-pub fn is_elevated() -> bool {
-    static CACHE: OnceLock<bool> = OnceLock::new();
-    *CACHE.get_or_init(|| {
-        #[cfg(windows)]
-        {
-            // 找不到 net.exe 時視為未提升（fail closed）
-            system_command(SystemTool::Net)
-                .and_then(|mut c| c.arg("session").output().map_err(|e| e.to_string()))
-                .map(|o| o.status.success())
-                .unwrap_or(false)
+/// 本行程是否具有系統管理員/root 權限。查不到時是 `Unknown`，刻意不折成 true 或 false：
+/// 「能不能執行需要管理員的操作」與「要不要做嚴格檢查」的安全方向相反，
+/// 呼叫端必須選用下面其中一個方法，各自往較嚴格的方向走。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Elevation {
+    Elevated,
+    Standard,
+    Unknown,
+}
+
+impl Elevation {
+    fn from_query(query: std::io::Result<bool>) -> Self {
+        match query {
+            Ok(true) => Self::Elevated,
+            Ok(false) => Self::Standard,
+            Err(e) => {
+                eprintln!("無法查詢本程式的權限狀態，改採較嚴格的處理：{e}");
+                Self::Unknown
+            }
         }
-        #[cfg(unix)]
-        {
-            // 直接問核心，不呼叫外部的 `id`（避免 PATH 被換成假的 id 而誤判權限）
-            // SAFETY: geteuid 不接受參數、不會失敗，也沒有副作用。
-            unsafe { libc::geteuid() == 0 }
-        }
-    })
+    }
+
+    /// 可否執行需要系統管理員/root 的操作：確定已提升才可以。
+    pub fn allows_admin_operations(self) -> bool {
+        self == Self::Elevated
+    }
+
+    /// 是否要以「可能握有高權限」的標準做嚴格檢查：除非確定未提升，否則一律要。
+    pub fn requires_strict_checks(self) -> bool {
+        self != Self::Standard
+    }
+}
+
+pub fn elevation() -> Elevation {
+    #[cfg(windows)]
+    {
+        Elevation::from_query(winproc::current_process_is_elevated())
+    }
+    #[cfg(unix)]
+    {
+        // 直接問核心，不呼叫外部的 `id`（避免 PATH 被換成假的 id 而誤判權限）
+        // SAFETY: geteuid 不接受參數、不會失敗，也沒有副作用。
+        Elevation::from_query(Ok(unsafe { libc::geteuid() } == 0))
+    }
 }
 
 /// RustDesk 在 Windows 的實際安裝路徑：優先讀服務登錄的 ImagePath（使用者可能裝在 D: 等非預設位置）。
@@ -786,7 +813,6 @@ enum SystemTool {
     Reg,
     Schtasks,
     PowerShell,
-    Net,
 }
 
 /// 系統工具相對於 System32 的路徑。純函式。
@@ -796,7 +822,6 @@ fn system_tool_relative(tool: SystemTool) -> &'static str {
         SystemTool::Reg => "reg.exe",
         SystemTool::Schtasks => "schtasks.exe",
         SystemTool::PowerShell => r"WindowsPowerShell\v1.0\powershell.exe",
-        SystemTool::Net => "net.exe",
     }
 }
 
@@ -965,8 +990,8 @@ mod autostart_tests {
             system_tool_in(dir, SystemTool::PowerShell).unwrap(),
             dir.join(r"WindowsPowerShell\v1.0\powershell.exe")
         );
-        assert!(system_tool_in(std::path::Path::new("System32"), SystemTool::Net).is_err());
-        assert!(system_tool_in(std::path::Path::new(""), SystemTool::Net).is_err());
+        assert!(system_tool_in(std::path::Path::new("System32"), SystemTool::Reg).is_err());
+        assert!(system_tool_in(std::path::Path::new(""), SystemTool::Reg).is_err());
     }
 
     /// 實際解析出的工具存在，且位於 Known Folder 的 System32 之下。
@@ -978,7 +1003,6 @@ mod autostart_tests {
             SystemTool::Reg,
             SystemTool::Schtasks,
             SystemTool::PowerShell,
-            SystemTool::Net,
         ] {
             let p = system_tool(t).unwrap();
             assert!(p.is_absolute() && p.is_file(), "{t:?}: {}", p.display());
@@ -1009,6 +1033,23 @@ mod autostart_tests {
 #[cfg(test)]
 mod elevate_tests {
     use super::*;
+
+    /// 兩個問題的安全方向相反：查不到時，不可執行管理員操作，但要做嚴格檢查。
+    #[test]
+    fn unknown_elevation_is_strict_in_both_directions() {
+        let unknown = Elevation::from_query(Err(std::io::Error::other("模擬查詢失敗")));
+        assert_eq!(unknown, Elevation::Unknown);
+        assert!(!unknown.allows_admin_operations());
+        assert!(unknown.requires_strict_checks());
+
+        let elevated = Elevation::from_query(Ok(true));
+        assert!(elevated.allows_admin_operations());
+        assert!(elevated.requires_strict_checks());
+
+        let standard = Elevation::from_query(Ok(false));
+        assert!(!standard.allows_admin_operations());
+        assert!(!standard.requires_strict_checks());
+    }
 
     /// 提權腳本固定的 HOME 必須通過 elevate 的驗證，且就是服務設定所在的家目錄。
     #[test]

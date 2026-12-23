@@ -308,7 +308,7 @@ fn user_config() -> PathBuf {
 
 /// 目前生效的 ID 伺服器：已安裝服務且有權限時，向執行中的 RustDesk 詢問（設定檔可能與記憶體不一致）。
 pub fn current_server() -> String {
-    if platform::service_installed() && platform::is_elevated() {
+    if platform::service_installed() && platform::elevation().allows_admin_operations() {
         if let Some(v) = platform::rustdesk_get_option("custom-rendezvous-server") {
             return v;
         }
@@ -320,14 +320,14 @@ pub fn current_server() -> String {
         .unwrap_or_default()
 }
 
-/// 備份寫入器：備份資料夾位於使用者可寫的位置，以系統管理員/root 執行時採嚴格檢查。
+/// 備份寫入器：備份資料夾位於使用者可寫的位置，以系統管理員/root 執行（或無法確定）時採嚴格檢查。
 fn with_backup_writer<T>(
     f: impl FnOnce(&backup::Writer) -> Result<T, String>,
 ) -> Result<T, String> {
     let dir = platform::app_data_dir().join("backups");
     f(&backup::Writer {
         dir: &dir,
-        strict: platform::is_elevated(),
+        strict: platform::elevation().requires_strict_checks(),
         now_secs: &backup::unix_now,
         nonce: &backup::os_random_u64,
     })
@@ -365,7 +365,7 @@ pub fn apply(p: &Profile) -> Result<(), String> {
 fn apply_via_cli(p: &Profile) -> Result<(), String> {
     // 平台不支援（macOS）時直接說明原因，不論目前是否已是管理員，都不以管理員權限執行 RustDesk
     platform::ensure_service_switch_supported()?;
-    let elevated = platform::is_elevated();
+    let elevated = platform::elevation().allows_admin_operations();
     // 不是管理員時：Linux 可在切換當下跳出系統密碼視窗；Windows 則要求以管理員啟動
     if !elevated && !platform::can_elevate_on_demand() {
         return Err(tr("err.need_admin"));

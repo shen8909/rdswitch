@@ -343,7 +343,7 @@ fn build_profile_views(
 
 #[tauri::command]
 fn get_state(app: AppHandle) -> Result<State, String> {
-    let elevated = platform::is_elevated();
+    let elevated = platform::elevation().allows_admin_operations();
     let warn = ServiceWarning::of(
         platform::service_installed(),
         platform::service_switch_supported(),
