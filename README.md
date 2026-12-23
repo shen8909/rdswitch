@@ -63,7 +63,7 @@ On Windows, the app runs the RustDesk registered as a service with administrator
 
 When switching a portable / no-service RustDesk on Windows, the app reopens RustDesk with the **desktop user's normal privileges**; it does not inherit administrator rights. If privileges cannot be lowered (for example Explorer is not running), the app shows an error instead of starting RustDesk as administrator, and you need to open RustDesk yourself. The only exception is a computer whose desktop has no normal privileges to begin with (UAC is turned off, or you are signed in as the built-in Administrator): RustDesk is then reopened as administrator, the same as when you double-click it yourself.
 
-Because that task runs the app with the highest privileges at every logon, the app only creates it when it is installed under `Program Files`, where regular users cannot replace the executable. The Windows installer therefore installs per machine (`Program Files`) in releases after 0.1.3. **If you installed 0.1.3 or earlier** (a per-user install under `%LOCALAPPDATA%`), "Start at login" is refused there: uninstall that version and install the new one; your profiles and settings in `%APPDATA%\rdswitch` are kept.
+Because that task runs the app with the highest privileges at every logon, the app only creates it when it is installed under `Program Files`, where regular users cannot replace the executable. The Windows installer therefore installs per machine (`Program Files`) in releases after 0.1.3. **If you installed 0.1.3 or earlier** (a per-user install under `%LOCALAPPDATA%`), "Start at login" is refused there: uninstall that version and install the new one; your profiles and settings in `%APPDATA%\rdswitch` are kept. A task left behind by the old version still points to the old location, so the new version shows "Start at login" as off, together with a warning and a button that removes the old task; turning the option on also replaces it. The task also runs on battery power and has no time limit; tasks created by 0.2.0 or earlier stop when the laptop is unplugged and after 72 hours, so turn the option off and on once to update them.
 
 The settings that are switched: `custom-rendezvous-server`, `relay-server`, `api-server` and `key`. A backup of the previous config is written to the app data folder before every change.
 
@@ -176,7 +176,7 @@ Before announcing it, test the whole chain once with a prerelease, as described 
 5. Run the installer from `src-tauri/target/release/bundle/nsis/` (it replaces the installed rdswitch; profiles are kept). A few seconds after start the banner should offer `0.3.0-rc.1`. Choose *Update now*, then confirm that the app restarts, reports the new version and still has your profiles.
 6. The installed prerelease uses the official feed again, so it updates to `0.3.0` once that is published. Remove the test folder with `git worktree remove ../rdswitch-old`.
 
-**Signature tests (Windows x64).** `src-tauri/tests/updater_e2e.rs` runs the real updater plugin against a local fake feed and a real signed installer, without installing anything. It checks that a genuine update verifies and downloads byte-for-byte, and that a tampered file, a wrong key, and a forged higher version number are all rejected. These tests are marked `#[ignore]`; set these variables and pass `--ignored` to run them:
+**Signature tests.** `src-tauri/tests/updater_e2e.rs` runs the real updater plugin against a local fake feed, without installing anything. It checks that a genuine update verifies and downloads byte-for-byte, that a tampered file, a wrong key, and a forged higher version number are all rejected, and what `requireSignedVersion` protects against. A plain `cargo test` (and CI) runs them with throwaway keys generated in memory. To run them against a real signed installer instead, set all three variables below:
 
 ```
 npx tauri signer generate --ci -w /tmp/test.key            # throw-away key, not your release key
@@ -186,10 +186,8 @@ npx tauri signer generate --ci -w /tmp/other.key           # an unrelated key
 RDS_UPDATER_TEST_EXE=<path to the signed *-setup.exe> \
 RDS_UPDATER_TEST_PUB=/tmp/test.key.pub \
 RDS_UPDATER_TEST_OTHER_PUB=/tmp/other.key.pub \
-cargo test --manifest-path src-tauri/Cargo.toml --test updater_e2e -- --ignored --nocapture
+cargo test --manifest-path src-tauri/Cargo.toml --test updater_e2e -- --nocapture
 ```
-
-Optionally set `RDS_UPDATER_TEST_UNVERSIONED_EXE` to a copy of the installer signed with `npx tauri signer sign` (which records no version) to also show what `requireSignedVersion` protects against.
 
 ## Architecture
 

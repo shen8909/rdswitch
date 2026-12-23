@@ -2,17 +2,23 @@
 //! 其餘模組不得自行判斷作業系統。
 
 use self::bounded::RunError;
+#[cfg(windows)]
+use crate::autostart::TaskStatus;
 use crate::elevate;
 use crate::i18n::{tr, trf};
 use crate::switch::{self, ReadError};
 #[cfg(unix)]
 use crate::trust;
+use std::collections::HashMap;
 use std::env;
 use std::path::PathBuf;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
 mod bounded;
+// 除了讀取 /proc 的部分，所有平台都編譯以便測試；實際只在 Linux 使用
+#[cfg_attr(any(windows, target_os = "macos"), allow(dead_code))]
+mod linuxgui;
 #[cfg(all(unix, not(target_os = "macos")))]
 mod linuxupdate;
 // Linux 也編譯它來測試由 root 執行的腳本；實際只在 macOS 使用
@@ -293,8 +299,9 @@ fn exe_from_service_image_path(value: &str) -> Option<&str> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GuiProcess {
     pid: String,
-    /// 作業系統回報的執行檔路徑，用來重新啟動同一個程式。只有 Windows 需要（其他平台的啟動方式固定）。
-    #[cfg_attr(not(windows), allow(dead_code))]
+    /// 用來重新啟動同一個程式的執行檔。Windows 是作業系統回報的路徑；Linux 由 /proc 查出
+    /// （AppImage 為映像檔本身），以 root 執行時不採信而為 `None`；macOS 的啟動方式固定，不需要。
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
     exe: Option<PathBuf>,
     /// 是否以 `--tray` 啟動
     tray: bool,
@@ -329,7 +336,7 @@ const STOP_TIMEOUT: Duration = Duration::from_secs(8);
 const STOP_POLL: Duration = Duration::from_millis(200);
 
 /// 解析 `pgrep -xa` 的輸出為 (pid, 命令列)，排除 --service / --server 背景行程。
-#[cfg_attr(windows, allow(dead_code))] // Windows 以系統 API 查詢，不經過這裡；保留讓所有平台都能測試
+#[cfg_attr(any(windows, target_os = "macos"), allow(dead_code))] // 只在 Linux 使用；保留讓所有平台都能測試
 fn parse_gui_processes(pgrep_output: &str) -> Vec<(String, String)> {
     pgrep_output
         .lines()
@@ -342,19 +349,73 @@ fn parse_gui_processes(pgrep_output: &str) -> Vec<(String, String)> {
         .collect()
 }
 
-/// 解析 macOS `ps -axo pid=,command=` 的輸出：只取執行檔名剛好是 `exe_name` 的行程，
-/// 並排除 --service / --server。macOS 的 `pgrep -a` 不會輸出命令列（意思是「含祖先行程」），
-/// 所以不能沿用 Linux 的 `pgrep -xa`。
-#[cfg_attr(windows, allow(dead_code))]
-fn parse_ps_gui_processes(ps_output: &str, exe_name: &str) -> Vec<(String, String)> {
-    ps_output
+/// 行程的使用者身分。有效與實際使用者都要比對：只看有效使用者的話，
+/// 一般使用者執行的 setuid 程式（有效使用者是 root）會被當成 root 自己的行程。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct UserIds {
+    effective: u32,
+    real: u32,
+}
+
+#[cfg(unix)]
+impl UserIds {
+    /// 本程式的身分；只有同一個使用者的 GUI 使用本程式要修改的設定檔。
+    fn current() -> Self {
+        // SAFETY: geteuid 與 getuid 不接受參數、不會失敗，也沒有副作用。
+        let (effective, real) = unsafe { (libc::geteuid(), libc::getuid()) };
+        Self { effective, real }
+    }
+}
+
+/// 本程式是否以 root 執行；此時不可執行一般使用者能左右的檔案。
+#[cfg(unix)]
+fn runs_as_root() -> bool {
+    UserIds::current().effective == 0
+}
+
+/// `pgrep` 的參數：名稱剛好是 rustdesk、且使用者身分是 `ids` 的行程（條件之間是「且」）。
+/// 不限制使用者的話，會把同一台機器上其他人的 RustDesk 當成要關閉的對象。
+#[cfg_attr(any(windows, target_os = "macos"), allow(dead_code))]
+fn pgrep_args(ids: UserIds) -> [String; 6] {
+    [
+        "-u".into(),
+        ids.effective.to_string(),
+        "-U".into(),
+        ids.real.to_string(),
+        "-xa".into(),
+        "rustdesk".into(),
+    ]
+}
+
+/// 取出一行的第一個欄位（以空白分隔）與其餘部分。
+fn split_field(line: &str) -> Option<(&str, &str)> {
+    let (field, rest) = line.trim().split_once(char::is_whitespace)?;
+    Some((field, rest.trim()))
+}
+
+/// 解析 macOS `ps` 的輸出：只取使用者身分是 `ids`、且執行檔名剛好是 `exe_name` 的行程，
+/// 並排除 --service / --server。`commands` 是 uid、ruid、pid、command 欄位，`executables` 是
+/// pid、comm 欄位：command 是以空白串接的參數，無法分辨路徑中的空白，執行檔必須另外取得。
+/// 只出現在其中一份的行程是在兩次查詢之間結束的，略過。
+/// macOS 的 `pgrep -a` 不會輸出命令列（意思是「含祖先行程」），所以不能沿用 Linux 的 `pgrep -xa`。
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn parse_ps_gui_processes(
+    commands: &str,
+    executables: &str,
+    exe_name: &str,
+    ids: UserIds,
+) -> Vec<(String, String)> {
+    let exe_by_pid: HashMap<&str, &str> = executables.lines().filter_map(split_field).collect();
+    commands
         .lines()
         .filter_map(|line| {
-            let line = line.trim();
-            let (pid, cmd) = line.split_once(char::is_whitespace)?;
-            let cmd = cmd.trim();
-            let exe = exe_from_command_line(cmd)?;
-            let is_target = std::path::Path::new(&exe)
+            let (effective, rest) = split_field(line)?;
+            let (real, rest) = split_field(rest)?;
+            if effective.parse() != Ok(ids.effective) || real.parse() != Ok(ids.real) {
+                return None;
+            }
+            let (pid, cmd) = split_field(rest)?;
+            let is_target = std::path::Path::new(exe_by_pid.get(pid)?)
                 .file_name()
                 .is_some_and(|n| n == exe_name);
             (is_target && !is_background_command(cmd)).then(|| (pid.to_string(), cmd.to_string()))
@@ -362,8 +423,9 @@ fn parse_ps_gui_processes(ps_output: &str, exe_name: &str) -> Vec<(String, Strin
         .collect()
 }
 
-/// 取出命令列的第一個詞；支援以雙引號包住含空白的路徑。只用來辨識 `ps` 輸出中的行程名稱，
-/// 不可用來決定要執行哪個檔案（命令列可由啟動者偽造）。
+/// 取出命令列的第一個詞；支援以雙引號包住含空白的路徑。命令列可由啟動者偽造：只在 Linux 上、
+/// 不以 root 執行時，用來取出同一個使用者的 RustDesk 執行檔（見 `gui_processes`）。
+#[cfg_attr(any(windows, target_os = "macos"), allow(dead_code))]
 fn exe_from_command_line(cmd: &str) -> Option<String> {
     let cmd = cmd.trim();
     let exe = if let Some(rest) = cmd.strip_prefix('"') {
@@ -419,29 +481,60 @@ fn running_gui() -> Result<Vec<GuiProcess>, String> {
 
 #[cfg(not(windows))]
 fn running_gui() -> Result<Vec<GuiProcess>, String> {
-    if cfg!(target_os = "macos") {
-        let out = bounded::output(command("ps").args(["-axo", "pid=,command="]), TOOL_LIMIT)
-            .map_err(|e| e.to_string())?;
-        if !out.status.success() {
-            return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
-        }
-        return Ok(
-            parse_ps_gui_processes(&String::from_utf8_lossy(&out.stdout), "RustDesk")
-                .into_iter()
-                .filter_map(|(pid, cmd)| GuiProcess::from_command_line(pid, None, &cmd))
-                .collect(),
-        );
+    gui_processes()
+}
+
+/// 以 `ps` 列出所有行程的指定欄位（不含標題列、不截斷）。
+/// 每個欄位各用一個 `-o`：BSD 的 ps 會把 `=` 之後的整串文字（含逗號）當成標題。
+#[cfg(target_os = "macos")]
+fn ps_columns(columns: &[&str]) -> Result<String, String> {
+    let mut c = command("ps");
+    c.arg("-axww");
+    for column in columns {
+        c.args(["-o", &format!("{column}=")]);
     }
-    let name = "rustdesk";
-    let out = bounded::output(command("pgrep").args(["-xa", name]), TOOL_LIMIT)
-        .map_err(|e| e.to_string())?;
+    let out = bounded::output(&mut c, TOOL_LIMIT).map_err(|e| e.to_string())?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// 執行中、屬於目前使用者的 GUI 行程。重新啟動時固定用 `open -a`，不需要執行檔路徑。
+#[cfg(target_os = "macos")]
+fn gui_processes() -> Result<Vec<GuiProcess>, String> {
+    let commands = ps_columns(&["uid", "ruid", "pid", "command"])?;
+    let executables = ps_columns(&["pid", "comm"])?;
+    Ok(
+        parse_ps_gui_processes(&commands, &executables, "RustDesk", UserIds::current())
+            .into_iter()
+            .filter_map(|(pid, cmd)| GuiProcess::from_command_line(pid, None, &cmd))
+            .collect(),
+    )
+}
+
+/// 執行中、屬於目前使用者的 GUI 行程，含可用來重新啟動的執行檔。
+#[cfg(all(not(windows), not(target_os = "macos")))]
+fn gui_processes() -> Result<Vec<GuiProcess>, String> {
+    let mut pgrep = command("pgrep");
+    pgrep.args(pgrep_args(UserIds::current()));
+    let out = bounded::output(&mut pgrep, TOOL_LIMIT).map_err(|e| e.to_string())?;
     // pgrep 找不到行程時結束碼為 1（stdout 為空），屬於正常；其他結束碼才是查詢失敗
     if !out.status.success() && out.status.code() != Some(1) {
         return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
     }
     Ok(parse_gui_processes(&String::from_utf8_lossy(&out.stdout))
         .into_iter()
-        .filter_map(|(pid, cmd)| GuiProcess::from_command_line(pid, None, &cmd))
+        .filter_map(|(pid, cmd)| {
+            // 以 root 執行時不採信行程自己的資料，重新啟動時也不會用到（見 linuxgui）
+            let exe = if runs_as_root() {
+                None
+            } else {
+                exe_from_command_line(&linuxgui::resolve_command_line(&pid, cmd.clone()))
+                    .map(PathBuf::from)
+            };
+            GuiProcess::from_command_line(pid, exe, &cmd)
+        })
         .collect())
 }
 
@@ -515,28 +608,23 @@ fn request_gui_stop() -> Result<Vec<GuiProcess>, (Vec<GuiProcess>, String)> {
 
 #[cfg(all(not(windows), not(target_os = "macos")))]
 fn request_gui_stop() -> Result<Vec<GuiProcess>, (Vec<GuiProcess>, String)> {
-    let out = bounded::output(command("pgrep").args(["-xa", "rustdesk"]), TOOL_LIMIT)
-        .map_err(|e| (vec![], e.to_string()))?;
-    if !out.status.success() && out.status.code() != Some(1) {
-        return Err((
-            vec![],
-            String::from_utf8_lossy(&out.stderr).trim().to_string(),
-        ));
-    }
+    // 啟動位置必須在關閉前查好：行程結束後 /proc 的資料與 AppImage 的掛載目錄都會消失
+    let running = gui_processes().map_err(|e| (vec![], e))?;
     let mut stopped = vec![];
-    for (pid, cmd) in parse_gui_processes(&String::from_utf8_lossy(&out.stdout)) {
-        let status = bounded::output(command("kill").arg(&pid), TOOL_LIMIT)
+    for gui in running {
+        let pid = &gui.pid;
+        let status = bounded::output(command("kill").arg(pid), TOOL_LIMIT)
             .map_err(|e| (stopped.clone(), e.to_string()))?
             .status;
         // kill 失敗時，若該行程其實已經不在了（查詢與關閉之間自行結束），視為成功
         let still_alive = || {
-            bounded::output(command("kill").args(["-0", &pid]), TOOL_LIMIT)
+            bounded::output(command("kill").args(["-0", pid]), TOOL_LIMIT)
                 .is_ok_and(|o| o.status.success())
         };
         if !status.success() && still_alive() {
             return Err((stopped, format!("kill {pid}: {status}")));
         }
-        stopped.extend(GuiProcess::from_command_line(pid, None, &cmd));
+        stopped.push(gui);
     }
     Ok(stopped)
 }
@@ -592,12 +680,12 @@ pub fn start_gui(stopped: &[GuiProcess]) -> Result<(), String> {
     }
     #[cfg(not(windows))]
     {
-        start_unix_gui(stopped.iter().any(|g| g.tray))
+        start_unix_gui(stopped)
     }
 }
 
 #[cfg(not(windows))]
-fn start_unix_gui(tray: bool) -> Result<(), String> {
+fn start_unix_gui(stopped: &[GuiProcess]) -> Result<(), String> {
     if cfg!(target_os = "macos") {
         let status = bounded::output(command("open").args(["-a", "RustDesk"]), TOOL_LIMIT)
             .map_err(|e| e.to_string())?
@@ -607,11 +695,16 @@ fn start_unix_gui(tray: bool) -> Result<(), String> {
             .then_some(())
             .ok_or_else(|| format!("open {status}"))
     } else {
-        let mut c = command("rustdesk");
-        if tray {
-            c.arg("--tray");
-        }
-        c.spawn().map(|_| ()).map_err(|e| e.to_string())
+        // 路徑只從通過信任檢查的 `RustdeskExe` 取出。這裡不會在 Windows 執行，取出後不需要
+        // 繼續持有它：Unix 版不鎖定檔案，靠的是整條路徑都只有 root 能更改
+        let trusted_exe = || rustdesk_exe().map(|exe| exe.path().to_path_buf());
+        linuxgui::start(
+            stopped
+                .iter()
+                .filter_map(|g| g.exe.as_deref()?.to_str().map(str::to_string)),
+            stopped.iter().any(|g| g.tray),
+            runs_as_root().then_some(&trusted_exe as &dyn Fn() -> _),
+        )
     }
 }
 
@@ -960,9 +1053,74 @@ pub fn rustdesk_get_option(exe: &RustdeskExe, key: &str) -> Result<String, ReadE
 #[cfg(windows)]
 const TASK_NAME: &str = "rdswitch";
 
-/// 是否已建立開機啟動的排程；查不到結果時回傳錯誤，不可當成「未啟用」。
+/// 同名的排程工作在登入時會執行什麼；工作存在但讀不到內容時為錯誤。
+#[cfg(windows)]
+fn autostart_status() -> Result<TaskStatus, String> {
+    // 取不到自己的路徑時為空字串，不會與任何工作相符
+    let current = env::current_exe()
+        .and_then(std::fs::canonicalize)
+        .ok()
+        .and_then(|p| crate::autostart::task_command_path(&p))
+        .unwrap_or_default();
+    Ok(match registered_task_xml()? {
+        Some(xml) => crate::autostart::task_status(&xml, &current),
+        None => TaskStatus::Inactive,
+    })
+}
+
+/// 開機排程是否會啟動「目前這個執行檔」。同名工作指向別處（例如舊版安裝在使用者可寫入的位置）、
+/// 或已停用時都視為未啟用；使用者重新啟用時會覆蓋掉舊的工作。讀不到內容時回傳錯誤，
+/// 不可當成「未啟用」。
 #[cfg(windows)]
 pub fn autostart_enabled() -> Result<bool, String> {
+    autostart_status().map(|s| s == TaskStatus::ThisExe)
+}
+
+/// 開機排程會以最高權限執行「別的程式」時，回傳要顯示給使用者看的路徑。
+/// 可用 `set_autostart(false)` 移除，不受本程式安裝位置的限制。
+#[cfg(windows)]
+pub fn foreign_autostart_task() -> Option<String> {
+    foreign_command(autostart_status())
+}
+
+/// 讀不到內容時視為「執行別的程式」：無法確認就要提醒使用者，不可當成沒有工作。
+#[cfg(windows)]
+fn foreign_command(status: Result<TaskStatus, String>) -> Option<String> {
+    match status {
+        Ok(TaskStatus::Inactive | TaskStatus::ThisExe) => None,
+        Ok(TaskStatus::OtherExe(Some(command))) => Some(command),
+        Ok(TaskStatus::OtherExe(None)) | Err(_) => Some(tr("autostart.unknown_command")),
+    }
+}
+
+/// 已登錄的工作定義；不存在時為 `Ok(None)`，存在但讀不到或格式不符時為 `Err`。
+/// 直接讀工作排程器儲存的檔案：`schtasks /Query /XML` 的輸出會轉成主控台字碼頁，
+/// 路徑中該字碼頁沒有的字元會遺失，無法正確比對。
+#[cfg(windows)]
+fn registered_task_xml() -> Result<Option<String>, String> {
+    use std::io::Read;
+    /// 本程式的工作定義只有數 KB；超過上限的部分不讀，避免異常的大檔耗盡記憶體。
+    const MAX_TASK_BYTES: u64 = 1024 * 1024;
+    let path = known_folder(&FOLDERID_SYSTEM)?
+        .join("Tasks")
+        .join(TASK_NAME);
+    let file = match std::fs::File::open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.to_string()),
+    };
+    let mut bytes = vec![];
+    file.take(MAX_TASK_BYTES)
+        .read_to_end(&mut bytes)
+        .map_err(|e| e.to_string())?;
+    crate::autostart::decode_task_xml(&bytes)
+        .map(Some)
+        .ok_or_else(|| "unexpected task file format".to_string())
+}
+
+/// 同名的排程工作是否存在（不論它指向哪個執行檔）。
+#[cfg(windows)]
+pub fn autostart_task_exists() -> Result<bool, String> {
     let mut query = system_command(SystemTool::Schtasks)?;
     query.args(["/Query", "/TN", TASK_NAME]);
     task_exists(bounded::output(&mut query, TOOL_LIMIT))
@@ -1153,32 +1311,70 @@ fn autostart_command_path() -> Result<String, String> {
     crate::autostart::task_command_path(&real).ok_or_else(|| unsafe_location("not a local path"))
 }
 
+/// 交給 `schtasks /Create /XML` 的暫存檔，離開作用範圍時刪除。
+#[cfg(windows)]
+struct TaskXmlFile(PathBuf);
+
+#[cfg(windows)]
+impl TaskXmlFile {
+    /// `dir` 必須是一般使用者無法寫入的資料夾：檔案在寫入後、schtasks 讀取前若能被替換
+    /// （例如放在 %TEMP%），就能讓任意程式以最高權限在登入時執行。
+    fn create(dir: &std::path::Path, xml: &str) -> Result<Self, String> {
+        use std::io::Write;
+        let nonce = crate::backup::os_random_u64()?;
+        let path = dir.join(format!("rdswitch-task-{nonce:016x}.xml"));
+        // create_new：絕不沿用或覆寫既有的檔案
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        let guard = Self(path);
+        file.write_all(&crate::autostart::encode_task_xml(xml))
+            .map_err(|e| format!("{}: {e}", guard.0.display()))?;
+        Ok(guard)
+    }
+}
+
+#[cfg(windows)]
+impl Drop for TaskXmlFile {
+    fn drop(&mut self) {
+        if let Err(e) = std::fs::remove_file(&self.0) {
+            crate::logging::warn(
+                "autostart",
+                &format!("無法刪除排程工作的暫存檔 {}：{e}", self.0.display()),
+            );
+        }
+    }
+}
+
 #[cfg(windows)]
 pub fn set_autostart(on: bool) -> Result<(), String> {
     let mut task = system_command(SystemTool::Schtasks)?;
-    if on {
+    // 暫存檔要保留到 schtasks 結束
+    let _xml = if on {
         let exe = autostart_command_path()?;
         let user = current_account()?;
-        task.args([
-            "/Create",
-            "/TN",
-            TASK_NAME,
-            "/TR",
-            &format!("\"{exe}\" --minimized"),
-            "/SC",
-            "ONLOGON",
-            "/RL",
-            "HIGHEST",
-            "/RU",
-            &user,
-            "/IT",
-            "/F",
-        ]);
+        let task_failed = |e: &str| trf("err.task_failed", &[("err", e)]);
+        // 放在執行檔旁：autostart_command_path 已確認它位於 Program Files 內，
+        // 能替換這個檔案的人本來就能替換執行檔。
+        let dir = std::path::Path::new(&exe)
+            .parent()
+            .ok_or_else(|| task_failed("no parent directory"))?;
+        let xml = TaskXmlFile::create(dir, &crate::autostart::task_xml(&exe, &user))
+            .map_err(|e| task_failed(&e))?;
+        task.args(["/Create", "/TN", TASK_NAME, "/XML"])
+            .arg(&xml.0)
+            .arg("/F");
+        Some(xml)
     } else {
         task.args(["/Delete", "/TN", TASK_NAME, "/F"]);
-    }
+        None
+    };
     let out = bounded::output(&mut task, TOOL_LIMIT).map_err(|e| e.to_string())?;
-    if out.status.success() || (!on && autostart_enabled() == Ok(false)) {
+    // 刪除失敗時，只有確定工作原本就不存在才算成功；不可用 autostart_enabled 判斷，
+    // 它對指向別處的工作也回傳 false，會把「刪不掉」誤報成成功。
+    if out.status.success() || (!on && autostart_task_exists() == Ok(false)) {
         Ok(())
     } else {
         Err(trf(
@@ -1376,6 +1572,75 @@ mod autostart_tests {
         }
     }
 
+    #[test]
+    fn task_xml_file_is_written_as_utf16_and_removed() {
+        let file = TaskXmlFile::create(&env::temp_dir(), "<Task>工具</Task>").unwrap();
+        let path = file.0.clone();
+        assert_eq!(
+            crate::autostart::decode_task_xml(&std::fs::read(&path).unwrap()).as_deref(),
+            Some("<Task>工具</Task>")
+        );
+        drop(file);
+        assert!(!path.exists());
+        assert!(TaskXmlFile::create(&path, "").is_err()); // 資料夾不存在
+    }
+
+    /// 由工作排程器自己的解析器驗證工作定義。只在記憶體中建立定義（NewTask），
+    /// 不呼叫 RegisterTaskDefinition，不會登錄任何排程工作。
+    #[test]
+    fn task_scheduler_accepts_the_definition() {
+        let exe = r"C:\Program Files\R&D 工具\rdswitch.exe";
+        let user = current_account().unwrap();
+        let file =
+            TaskXmlFile::create(&env::temp_dir(), &crate::autostart::task_xml(exe, &user)).unwrap();
+        let script = "$ErrorActionPreference = 'Stop'; \
+            [Console]::OutputEncoding = [Text.Encoding]::UTF8; \
+            $s = New-Object -ComObject Schedule.Service; $s.Connect(); $t = $s.NewTask(0); \
+            $t.XmlText = [IO.File]::ReadAllText($env:RDSWITCH_TEST_XML); \
+            $a = $t.Actions.Item(1); \
+            $t.Settings.DisallowStartIfOnBatteries; $t.Settings.StopIfGoingOnBatteries; \
+            $t.Settings.ExecutionTimeLimit; $t.Principal.RunLevel; $t.Principal.LogonType; \
+            $t.Triggers.Count; $t.Triggers.Item(1).Type; $t.Actions.Count; $a.Path; $a.Arguments";
+        let powershell = known_folder(&FOLDERID_SYSTEM)
+            .unwrap()
+            .join("WindowsPowerShell/v1.0/powershell.exe");
+        let out = command(&powershell)
+            .args(["-NoProfile", "-Command", script])
+            .env("RDSWITCH_TEST_XML", &file.0)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let text = String::from_utf8_lossy(&out.stdout);
+        let got: Vec<&str> = text.lines().map(str::trim).collect();
+        // RunLevel 1 = 最高權限、LogonType 3 = 互動式登入、觸發程序 9 = 登入時、PT0S = 不限時間
+        assert_eq!(
+            got,
+            [
+                "False",
+                "False",
+                "PT0S",
+                "1",
+                "3",
+                "1",
+                "9",
+                "1",
+                exe,
+                "--minimized"
+            ]
+        );
+    }
+
+    /// 測試執行檔從來不是排程的目標：不論這台機器有沒有同名工作（例如已安裝的正式版），
+    /// 都不可回報已啟用（以一般權限執行測試時，可能讀不到該工作而回傳錯誤）。
+    #[test]
+    fn task_for_another_exe_is_not_reported_as_enabled() {
+        assert_ne!(autostart_enabled(), Ok(true));
+    }
+
     /// 測試執行檔在 target 資料夾（一般使用者可寫入），必須拒絕建立排程。
     #[test]
     fn user_writable_location_is_refused() {
@@ -1523,10 +1788,22 @@ mod elevate_tests {
         );
     }
 
-    /// 查詢逾時或異常結束不代表沒有排程，否則按一下選單會做出相反的動作。
+    /// 讀不到排程內容時要提醒使用者，不可當成沒有排程。
     #[cfg(windows)]
     #[test]
-    fn a_failed_task_query_is_not_reported_as_disabled() {
+    fn an_unreadable_task_is_shown_as_foreign() {
+        assert_eq!(
+            foreign_command(Err("denied".into())),
+            Some(tr("autostart.unknown_command"))
+        );
+        assert_eq!(foreign_command(Ok(TaskStatus::ThisExe)), None);
+        assert_eq!(foreign_command(Ok(TaskStatus::Inactive)), None);
+    }
+
+    /// 查詢逾時或異常結束不代表沒有排程，否則會把「刪不掉」誤報成已刪除。
+    #[cfg(windows)]
+    #[test]
+    fn a_failed_task_query_is_not_reported_as_missing() {
         use std::os::windows::process::ExitStatusExt;
         let exited = |code| {
             Ok(std::process::Output {
@@ -1566,19 +1843,187 @@ mod elevate_tests {
     }
 }
 
+/// 以假的 rustdesk 行程驗證 Linux 的關閉與重新啟動。會關閉執行測試者自己的 RustDesk，
+/// 因此預設不執行；請在容器或沒有開著 RustDesk 的環境以 `--ignored` 執行。
+#[cfg(all(test, unix, not(target_os = "macos")))]
+mod linux_gui_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::Path;
+
+    /// 名稱為 rustdesk、會一直執行的假行程；由獨立的執行緒回收，不會變成殭屍行程。
+    fn spawn_fake(dir: &Path, configure: impl FnOnce(&mut Command)) -> u32 {
+        std::fs::create_dir_all(dir).unwrap();
+        let exe = dir.join("rustdesk");
+        std::fs::copy("/bin/sleep", &exe).unwrap();
+        let mut c = Command::new(exe);
+        c.arg("60");
+        configure(&mut c);
+        let mut child = c.spawn().unwrap();
+        let pid = child.id();
+        std::thread::spawn(move || child.wait());
+        pid
+    }
+
+    fn wait_until(what: &str, done: impl Fn() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !done() {
+            assert!(Instant::now() < deadline, "逾時：{what}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// 假的 AppImage：執行中的假行程帶有 APPDIR 與 APPIMAGE，AppImage 本身被執行時留下記號。
+    struct FakeAppImage {
+        root: PathBuf,
+        mount: PathBuf,
+        marker: PathBuf,
+    }
+
+    impl FakeAppImage {
+        fn launch(tag: &str) -> Self {
+            let root = env::temp_dir().join(format!("rdswitch-{tag}-{}", std::process::id()));
+            let mount = root.join("mount");
+            let image = root.join("My Apps").join("rustdesk.AppImage");
+            let marker = root.join("started");
+            std::fs::create_dir_all(image.parent().unwrap()).unwrap();
+            std::fs::write(
+                &image,
+                format!("#!/bin/sh\necho \"run $*\" >> '{}'\n", marker.display()),
+            )
+            .unwrap();
+            std::fs::set_permissions(&image, std::fs::Permissions::from_mode(0o755)).unwrap();
+            spawn_fake(&mount.join("usr/bin"), |c| {
+                c.env("APPDIR", &mount).env("APPIMAGE", &image);
+            });
+            wait_until("假的 GUI 啟動", || running_gui().unwrap().len() == 1);
+            Self {
+                root,
+                mount,
+                marker,
+            }
+        }
+    }
+
+    impl Drop for FakeAppImage {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    /// 不是目前使用者啟動的行程：不可列入、不可關閉。需以 root 執行。
+    fn assert_left_running(tag: &str, configure: impl FnOnce(&mut Command)) {
+        assert!(runs_as_root(), "這個測試需要 root");
+        let dir = env::temp_dir().join(format!("rdswitch-{tag}-{}", std::process::id()));
+        let pid = spawn_fake(&dir, configure);
+        let alive = || Path::new("/proc").join(pid.to_string()).exists();
+        wait_until("假的 GUI 啟動", || {
+            std::fs::read_to_string(format!("/proc/{pid}/comm")).is_ok_and(|c| c == "rustdesk\n")
+        });
+
+        assert!(running_gui().unwrap().is_empty());
+        assert!(stop_gui().unwrap().is_empty());
+        assert!(alive());
+
+        // SAFETY: pid 是上面啟動、尚未結束的假行程。
+        unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
+        wait_until("假的 GUI 結束", || !alive());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    #[ignore]
+    fn as_root_other_users_gui_is_left_running() {
+        use std::os::unix::process::CommandExt;
+        assert_left_running("other", |c| {
+            c.uid(65534);
+        });
+    }
+
+    /// 一般使用者執行名為 rustdesk 的 setuid root 程式：有效使用者是 root，實際使用者不是。
+    #[test]
+    #[ignore]
+    fn as_root_setuid_process_of_another_user_is_ignored() {
+        use std::os::unix::process::CommandExt;
+        assert_left_running("setuid", |c| {
+            // SAFETY: 只呼叫 async-signal-safe 的 setresuid，不配置記憶體。
+            unsafe {
+                c.pre_exec(|| match libc::setresuid(65534, 0, 0) {
+                    0 => Ok(()),
+                    _ => Err(std::io::Error::last_os_error()),
+                })
+            };
+        });
+    }
+
+    /// 以 root 執行時，即使行程身分相符也不執行它宣稱的 AppImage。
+    /// 環境中不可安裝 RustDesk：找不到可信的執行檔時必須回報，不退回其他來源。
+    #[test]
+    #[ignore]
+    fn as_root_appimage_variable_is_never_executed() {
+        assert!(runs_as_root(), "這個測試需要 root");
+        let fake = FakeAppImage::launch("root");
+        let stopped = stop_gui().unwrap();
+        assert_eq!(stopped.len(), 1);
+        assert_eq!(stopped[0].exe, None);
+        assert_eq!(start_gui(&stopped), Err(tr("err.no_exe")));
+        // 就算清單中混入偽造的路徑也一樣
+        let image = fake.root.join("My Apps").join("rustdesk.AppImage");
+        let forged = GuiProcess {
+            exe: Some(image),
+            ..stopped[0].clone()
+        };
+        assert!(start_gui(&[forged]).is_err());
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!fake.marker.exists());
+    }
+
+    /// 需以一般使用者執行（root 不採信 AppImage 的位置）。
+    #[test]
+    #[ignore]
+    fn as_user_appimage_is_restarted_and_can_be_switched_again() {
+        assert!(!runs_as_root(), "這個測試需要一般使用者");
+        let fake = FakeAppImage::launch("user");
+        let stopped = stop_gui().unwrap();
+        std::fs::remove_dir_all(&fake.mount).unwrap(); // AppImage 結束後掛載目錄就消失
+        start_gui(&stopped).unwrap();
+        wait_until("由 AppImage 重新啟動", || {
+            std::fs::read_to_string(&fake.marker).is_ok_and(|s| s == "run \n")
+        });
+        // 重新啟動的行程結束後不可留下殭屍行程，否則下次切換會逾時
+        wait_until("重新啟動的行程被回收", || {
+            running_gui().unwrap().is_empty()
+        });
+        assert!(stop_gui().unwrap().is_empty());
+    }
+}
+
 #[cfg(test)]
 mod gui_tests {
     use super::*;
 
+    fn user(id: u32) -> UserIds {
+        UserIds {
+            effective: id,
+            real: id,
+        }
+    }
+
     #[test]
     fn parse_ps_output_matches_exe_name_and_skips_background() {
-        let out = "  1 /sbin/launchd\n\
- 501 /Applications/RustDesk.app/Contents/MacOS/RustDesk --tray\n\
- 502 /Applications/RustDesk.app/Contents/MacOS/RustDesk --server\n\
- 503 /Applications/RustDesk.app/Contents/MacOS/service --service\n\
- 504 /usr/bin/vim RustDesk\n\
- 505 /Applications/RustDesk.app/Contents/MacOS/RustDesk\n";
-        let got = parse_ps_gui_processes(out, "RustDesk");
+        let out = "    0     0     1 /sbin/launchd\n\
+  501   501   501 /Applications/RustDesk.app/Contents/MacOS/RustDesk --tray\n\
+  501   501   502 /Applications/RustDesk.app/Contents/MacOS/RustDesk --server\n\
+  501   501   503 /Applications/RustDesk.app/Contents/MacOS/service --service\n\
+  501   501   504 /usr/bin/vim RustDesk\n\
+  501   501   505 /Applications/RustDesk.app/Contents/MacOS/RustDesk\n";
+        let executables = "    1 /sbin/launchd\n\
+  501 /Applications/RustDesk.app/Contents/MacOS/RustDesk\n\
+  502 /Applications/RustDesk.app/Contents/MacOS/RustDesk\n\
+  503 /Applications/RustDesk.app/Contents/MacOS/service\n\
+  504 /usr/bin/vim\n\
+  505 /Applications/RustDesk.app/Contents/MacOS/RustDesk\n";
+        let got = parse_ps_gui_processes(out, executables, "RustDesk", user(501));
         assert_eq!(
             got,
             [
@@ -1592,7 +2037,105 @@ mod gui_tests {
                 ),
             ]
         );
-        assert!(parse_ps_gui_processes("", "RustDesk").is_empty());
+        assert!(parse_ps_gui_processes("", "", "RustDesk", user(501)).is_empty());
+        assert!(parse_ps_gui_processes(out, "", "RustDesk", user(501)).is_empty());
+    }
+
+    #[test]
+    fn parse_ps_output_handles_spaces_in_the_exe_path() {
+        let commands = "501 501 20 /Users/a/My Apps/RustDesk.app/Contents/MacOS/RustDesk --tray\n\
+501 501 21 /Users/a/My Apps/RustDesk.app/Contents/MacOS/RustDesk --server\n\
+501 501 22 /Users/a/Rust Desk/RustDesk Helper --x\n\
+501 501 23 /Volumes/RustDesk - Beta/RustDesk.app/Contents/MacOS/RustDesk\n";
+        let executables = "20 /Users/a/My Apps/RustDesk.app/Contents/MacOS/RustDesk\n\
+21 /Users/a/My Apps/RustDesk.app/Contents/MacOS/RustDesk\n\
+22 /Users/a/Rust Desk/RustDesk Helper\n\
+23 /Volumes/RustDesk - Beta/RustDesk.app/Contents/MacOS/RustDesk\n";
+        assert_eq!(
+            parse_ps_gui_processes(commands, executables, "RustDesk", user(501)),
+            [
+                (
+                    "20".to_string(),
+                    "/Users/a/My Apps/RustDesk.app/Contents/MacOS/RustDesk --tray".to_string()
+                ),
+                (
+                    "23".to_string(),
+                    "/Volumes/RustDesk - Beta/RustDesk.app/Contents/MacOS/RustDesk".to_string()
+                ),
+            ]
+        );
+    }
+
+    /// 快速切換使用者時，其他人的 RustDesk 也會出現在 ps 的輸出中。
+    #[test]
+    fn parse_ps_output_skips_other_users_and_malformed_lines() {
+        let out = "501 501 10 /Applications/RustDesk.app/Contents/MacOS/RustDesk\n\
+502 502 11 /Applications/RustDesk.app/Contents/MacOS/RustDesk\n\
+  0   0 12 /Applications/RustDesk.app/Contents/MacOS/RustDesk\n\
+ -2  -2 13 /Applications/RustDesk.app/Contents/MacOS/RustDesk\n\
+  x   x 14 /Applications/RustDesk.app/Contents/MacOS/RustDesk\n\
+  0 502 15 /Applications/RustDesk.app/Contents/MacOS/RustDesk\n\
+502   0 16 /Applications/RustDesk.app/Contents/MacOS/RustDesk\n\
+502\n502 502 17\n\n";
+        let executables: String = (10..=17)
+            .map(|pid| format!("{pid} /Applications/RustDesk.app/Contents/MacOS/RustDesk\n"))
+            .collect();
+        let pids: Vec<String> = parse_ps_gui_processes(out, &executables, "RustDesk", user(502))
+            .into_iter()
+            .map(|(pid, _)| pid)
+            .collect();
+        assert_eq!(pids, ["11"]);
+    }
+
+    #[test]
+    fn pgrep_is_limited_to_the_given_user() {
+        let ids = UserIds {
+            effective: 0,
+            real: 1000,
+        };
+        assert_eq!(
+            pgrep_args(ids),
+            ["-u", "0", "-U", "1000", "-xa", "rustdesk"]
+        );
+    }
+
+    /// 以真的 ps 驗證欄位格式：找得到路徑含空白的行程，且只屬於目前的使用者。
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn real_ps_output_finds_a_process_in_a_path_with_spaces() {
+        let dir = env::temp_dir().join(format!("rdswitch ps {}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("rdswitch-fake-gui");
+        std::os::unix::fs::symlink("/bin/sleep", &exe).unwrap();
+        let mut child = Command::new(&exe).arg("60").spawn().unwrap();
+        let pid = child.id().to_string();
+
+        let commands = ps_columns(&["uid", "ruid", "pid", "command"]);
+        let executables = ps_columns(&["pid", "comm"]);
+        child.kill().unwrap();
+        child.wait().unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        let (commands, executables) = (commands.unwrap(), executables.unwrap());
+        let found = |ids| {
+            parse_ps_gui_processes(&commands, &executables, "rdswitch-fake-gui", ids)
+                .iter()
+                .any(|(p, _)| *p == pid)
+        };
+        let me = UserIds::current();
+        assert!(found(me));
+        for other in [
+            UserIds {
+                effective: me.effective + 1,
+                ..me
+            },
+            UserIds {
+                real: me.real + 1,
+                ..me
+            },
+        ] {
+            assert!(!found(other));
+        }
     }
 
     #[test]
