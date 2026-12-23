@@ -172,6 +172,8 @@ Before announcing it, test the whole chain once with a prerelease, as described 
 5. Run the installer from `src-tauri/target/release/bundle/nsis/` (it replaces the installed rdswitch; profiles are kept). A few seconds after start the banner should offer `0.3.0-rc.1`. Choose *Update now*, then confirm that the app restarts, reports the new version and still has your profiles.
 6. The installed prerelease uses the official feed again, so it updates to `0.3.0` once that is published. Remove the test folder with `git worktree remove ../rdswitch-old`.
 
+For Linux and macOS, follow sections 5 and 6 of [docs/release-checklist.md](docs/release-checklist.md) (in Chinese).
+
 **Signature tests.** `src-tauri/tests/updater_e2e.rs` runs the real updater plugin against a local fake feed, without installing anything. It checks that a genuine update verifies and downloads byte-for-byte, that a tampered file, a wrong key, and a forged higher version number are all rejected, and what `requireSignedVersion` protects against. A plain `cargo test` (and CI) runs them with throwaway keys generated in memory. To run them against a real signed installer instead, set all three variables below:
 
 ```
