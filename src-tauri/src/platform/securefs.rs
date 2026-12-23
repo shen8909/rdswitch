@@ -17,7 +17,8 @@
 //!     GetFinalPathNameByHandleW 取得 handle 的實際路徑，與預期路徑（長檔名、根目錄以同一個
 //!     API 解析以處理 subst）正規化後比較，不一致就失敗（`same_win_path`）。
 //! - 檔案：一律 create_new（不覆蓋）且不跟隨最後一段的 symlink；Unix 權限 0600。
-//! - 讀取：不跟隨最後一段的 symlink，且必須是一般檔案（避免 FIFO 讓程式卡住）。
+//! - 讀取：不跟隨最後一段的 symlink，且必須是一般檔案（避免 FIFO 讓程式卡住）。strict 模式下
+//!   上層也不得有 symlink/reparse point：Unix 逐層開啟；Windows 開啟後確認 handle 的實際路徑。
 //!
 //! 判斷邏輯盡量抽成純函式（`walk_segments`、`dir_check`、`create_checked_chain`、`valid_leaf`、
 //! `split_win_path`、`same_win_path`、`fill_wide`），
@@ -50,6 +51,32 @@ impl SecureDir {
     pub fn remove_file(&self, name: &str) -> io::Result<()> {
         check_leaf(name)?;
         self.inner.remove_file(name)
+    }
+
+    /// 刪除這個資料夾內的一般檔案；不是一般檔案（symlink、junction、資料夾等）時不動它，
+    /// 回傳 false。
+    pub fn remove_regular_file(&self, name: &str) -> io::Result<bool> {
+        check_leaf(name)?;
+        if !self.inner.is_regular_file(name)? {
+            return Ok(false);
+        }
+        self.inner.remove_file(name).map(|()| true)
+    }
+
+    /// 讓剛建立的檔案沿用同資料夾內 `name`（即將被取代的檔案）的權限與擁有者。
+    /// `name` 不存在、或不是一般檔案（含 symlink）時維持新檔案的預設權限（Unix 0600）。
+    /// Windows 的新檔案繼承資料夾的 ACL，不需要處理。
+    pub fn inherit_permissions(&self, name: &str, file: &File) -> io::Result<()> {
+        check_leaf(name)?;
+        self.inner.inherit_permissions(name, file)
+    }
+
+    /// 以資料夾內的 `from` 原子取代同資料夾的 `to`（不存在就建立）。
+    /// `to` 若是 symlink，取代的是連結本身，不會寫進它指向的檔案。
+    pub fn replace_file(&self, from: &str, to: &str) -> io::Result<()> {
+        check_leaf(from)?;
+        check_leaf(to)?;
+        self.inner.replace_file(from, to)
     }
 }
 
@@ -315,6 +342,11 @@ mod imp {
     /// 新檔案的權限。openat 是 C 可變參數函式，mode 必須以 c_uint 傳遞
     /// （macOS 的 mode_t 是 u16，不能直接傳）。
     const FILE_MODE: libc::c_uint = 0o600;
+    /// 讀取既有檔案屬性用的旗標：不跟隨 symlink；O_NONBLOCK 避免 FIFO 讓開啟卡住。
+    const READ_FLAGS: libc::c_int =
+        libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC;
+    /// 沿用既有檔案權限時只保留 rwx 位元（不沿用 setuid/setgid/sticky）。
+    const PERM_MASK: u32 = 0o777;
     /// 資料夾權限：mkdirat 用 mode_t（Linux u32、macOS u16），std 的 API 用 u32。
     /// 分開宣告，避免在不同平台出現多餘或縮窄的型別轉換。
     const DIR_MODE: libc::mode_t = 0o700;
@@ -360,9 +392,10 @@ mod imp {
         }
     }
 
-    /// strict：從 `/` 逐層以 O_NOFOLLOW|O_DIRECTORY 開啟；缺少的層級以 mkdirat 0700 建立。
+    /// strict：從 `/` 逐層以 O_NOFOLLOW|O_DIRECTORY 開啟；缺少的層級在 `create` 時以
+    /// mkdirat 0700 建立，否則回傳 NotFound（讀取時不可有建立資料夾的副作用）。
     /// 每一層都相對於上一層已開啟的 fd 操作，中途被換成 symlink 也只會讓開啟失敗。
-    fn walk_strict(dir: &Path) -> io::Result<OwnedFd> {
+    fn walk_strict(dir: &Path, create: bool) -> io::Result<OwnedFd> {
         let segs = walk_segments(dir.as_os_str().as_bytes()).map_err(|r| unsafe_path(dir, r))?;
         let mut cur = open_at(libc::AT_FDCWD, c"/", DIR_FLAGS, 0)?;
         for seg in segs {
@@ -371,6 +404,9 @@ mod imp {
             let next = match open_at(parent, &name, DIR_FLAGS, 0) {
                 Ok(fd) => fd,
                 Err(e) if e.raw_os_error() == Some(libc::ENOENT) => {
+                    if !create {
+                        return Err(e);
+                    }
                     mkdir_at(parent, &name)?;
                     open_at(parent, &name, DIR_FLAGS, 0)
                         .map_err(|e| unsafe_path(dir, &e.to_string()))?
@@ -398,9 +434,28 @@ mod imp {
         Ok(OwnedFd::from(f))
     }
 
+    /// 見 `super::prepare_dir`。一般權限時跟隨 symlink（沒有跨越權限邊界，
+    /// 使用者可能刻意把設定資料夾連結到別處）。
+    pub fn prepare_dir(dir: &Path, strict: bool) -> io::Result<SecureDir> {
+        let fd = if strict {
+            walk_strict(dir, true)?
+        } else {
+            fs::DirBuilder::new()
+                .recursive(true)
+                .mode(DIR_PERM)
+                .create(dir)?;
+            let f = fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_DIRECTORY)
+                .open(dir)?;
+            OwnedFd::from(f)
+        };
+        Ok(SecureDir { inner: Dir { fd } })
+    }
+
     pub fn prepare_private_dir(dir: &Path, strict: bool) -> io::Result<SecureDir> {
         let fd = if strict {
-            walk_strict(dir)?
+            walk_strict(dir, true)?
         } else {
             open_relaxed(dir)?
         };
@@ -436,6 +491,47 @@ mod imp {
                 Err(io::Error::last_os_error())
             }
         }
+
+        /// 資料夾內一般檔案的屬性；不存在、是 symlink 或其他種類時回傳 None。
+        fn regular_metadata(&self, name: &str) -> io::Result<Option<fs::Metadata>> {
+            let name = cstring(name.as_bytes())?;
+            match open_at(self.fd.as_raw_fd(), &name, READ_FLAGS, 0) {
+                Ok(fd) => {
+                    let m = File::from(fd).metadata()?;
+                    Ok(m.is_file().then_some(m))
+                }
+                Err(e) if matches!(e.raw_os_error(), Some(libc::ENOENT | libc::ELOOP)) => Ok(None),
+                Err(e) => Err(e),
+            }
+        }
+
+        pub fn is_regular_file(&self, name: &str) -> io::Result<bool> {
+            Ok(self.regular_metadata(name)?.is_some())
+        }
+
+        pub fn inherit_permissions(&self, name: &str, file: &File) -> io::Result<()> {
+            // 是 symlink 時取代的是連結本身，不沿用目標的權限
+            let Some(old) = self.regular_metadata(name)? else {
+                return Ok(());
+            };
+            let new = file.metadata()?;
+            // 先改擁有者再放寬權限，避免中途讓不該有權限的人可讀
+            if (old.uid(), old.gid()) != (new.uid(), new.gid()) {
+                std::os::unix::fs::fchown(file, Some(old.uid()), Some(old.gid()))?;
+            }
+            file.set_permissions(fs::Permissions::from_mode(old.mode() & PERM_MASK))
+        }
+
+        pub fn replace_file(&self, from: &str, to: &str) -> io::Result<()> {
+            let (from, to) = (cstring(from.as_bytes())?, cstring(to.as_bytes())?);
+            let fd = self.fd.as_raw_fd();
+            // SAFETY: from、to 是以 NUL 結尾的有效 C 字串；fd 由 self 持有，在呼叫期間有效。
+            if unsafe { libc::renameat(fd, from.as_ptr(), fd, to.as_ptr()) } == 0 {
+                Ok(())
+            } else {
+                Err(io::Error::last_os_error())
+            }
+        }
     }
 
     pub fn open_no_follow(path: &Path) -> io::Result<File> {
@@ -444,6 +540,16 @@ mod imp {
             .read(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
             .open(path)
+    }
+
+    /// strict 模式的讀取：上層逐層以 O_NOFOLLOW 開啟，檔案相對於已開啟的資料夾開啟。
+    pub fn open_strict(path: &Path) -> io::Result<File> {
+        let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
+            return Err(unsafe_path(path, "not a file path"));
+        };
+        let dir = walk_strict(dir, false)?;
+        let name = cstring(name.as_bytes())?;
+        open_at(dir.as_raw_fd(), &name, READ_FLAGS, 0).map(File::from)
     }
 
     pub fn is_link_or_reparse(_m: &fs::Metadata) -> bool {
@@ -612,7 +718,7 @@ mod imp {
             Err(unsafe_path(
                 dir,
                 &format!(
-                    "opened directory resolves to {} instead of {}",
+                    "opened path resolves to {} instead of {}",
                     String::from_utf16_lossy(&actual),
                     String::from_utf16_lossy(&expected)
                 ),
@@ -622,6 +728,11 @@ mod imp {
 
     pub fn prepare_private_dir(dir: &Path, strict: bool) -> io::Result<SecureDir> {
         prepare_private_dir_with(dir, strict, &Win32Paths)
+    }
+
+    /// Windows 不調整資料夾權限，兩者的檢查相同。
+    pub fn prepare_dir(dir: &Path, strict: bool) -> io::Result<SecureDir> {
+        prepare_private_dir(dir, strict)
     }
 
     /// `prepare_private_dir` 的本體；路徑查詢由呼叫端注入（測試用）。
@@ -678,6 +789,20 @@ mod imp {
         pub fn remove_file(&self, name: &str) -> io::Result<()> {
             fs::remove_file(self.path.join(name))
         }
+
+        pub fn is_regular_file(&self, name: &str) -> io::Result<bool> {
+            let m = fs::symlink_metadata(self.path.join(name))?;
+            Ok(m.is_file() && !is_link_or_reparse(&m))
+        }
+
+        pub fn inherit_permissions(&self, _name: &str, _file: &File) -> io::Result<()> {
+            Ok(())
+        }
+
+        pub fn replace_file(&self, from: &str, to: &str) -> io::Result<()> {
+            // 資料夾 handle 仍被持有，兩個路徑都還是同一個資料夾
+            fs::rename(self.path.join(from), self.path.join(to))
+        }
     }
 
     pub fn open_no_follow(path: &Path) -> io::Result<File> {
@@ -686,6 +811,14 @@ mod imp {
             .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
             .open(path)
     }
+
+    /// strict 模式的讀取：開啟後確認 handle 的實際路徑就是預期的路徑。上層若是 junction/symlink，
+    /// 實際路徑會不同而被拒絕；檢查的是之後要讀的同一個 handle，沒有「檢查後被換掉」的空窗。
+    pub fn open_strict(path: &Path) -> io::Result<File> {
+        let f = open_no_follow(path)?;
+        verify_opened_path(path, &f, &Win32Paths)?;
+        Ok(f)
+    }
 }
 
 /// 確保私有資料夾存在且安全；見模組說明。回傳值必須持有到檔案寫完為止。
@@ -693,9 +826,22 @@ pub fn prepare_private_dir(dir: &Path, strict: bool) -> io::Result<SecureDir> {
     imp::prepare_private_dir(dir, strict)
 }
 
-/// 讀取一般檔案，不跟隨最後一段的 symlink/junction。不存在時回傳 NotFound。
-pub fn read_no_follow(path: &Path) -> io::Result<Vec<u8>> {
-    let mut f = imp::open_no_follow(path).map_err(|e| {
+/// 開啟（必要時建立）要在其中取代檔案的資料夾，例如 RustDesk 自己的設定資料夾。
+/// 與 `prepare_private_dir` 的差別：不收緊既有資料夾的權限，也不要求擁有者
+/// （資料夾可能屬於其他程式）。`strict` 時同樣拒絕路徑上任何一層的 symlink/junction。
+pub fn prepare_dir(dir: &Path, strict: bool) -> io::Result<SecureDir> {
+    imp::prepare_dir(dir, strict)
+}
+
+/// 讀取一般檔案，不跟隨最後一段的 symlink/junction；`strict`（以提升權限執行時）另要求
+/// 整條路徑都沒有 symlink/junction。不存在時回傳 NotFound，不會建立任何東西。
+pub fn read_no_follow(path: &Path, strict: bool) -> io::Result<Vec<u8>> {
+    let opened = if strict {
+        imp::open_strict(path)
+    } else {
+        imp::open_no_follow(path)
+    };
+    let mut f = opened.map_err(|e| {
         if e.kind() == io::ErrorKind::NotFound {
             e
         } else {
@@ -1099,10 +1245,16 @@ mod tests {
         let base = temp_dir("read");
         let f = base.join("cfg.toml");
         fs::write(&f, "data").unwrap();
-        assert_eq!(read_no_follow(&f).unwrap(), b"data");
-        let e = read_no_follow(&base.join("missing")).unwrap_err();
-        assert_eq!(e.kind(), io::ErrorKind::NotFound);
-        assert!(read_no_follow(&base).is_err(), "資料夾不是一般檔案");
+        for strict in [false, true] {
+            assert_eq!(read_no_follow(&f, strict).unwrap(), b"data");
+            for missing in [base.join("missing"), base.join("no-dir").join("x")] {
+                let e = read_no_follow(&missing, strict).unwrap_err();
+                assert_eq!(e.kind(), io::ErrorKind::NotFound, "{e}");
+            }
+            assert!(!base.join("no-dir").exists(), "讀取不可建立資料夾");
+            assert!(read_no_follow(&base, strict).is_err(), "資料夾不是一般檔案");
+        }
+        assert!(read_no_follow(Path::new("relative.toml"), true).is_err());
         let _ = fs::remove_dir_all(&base);
     }
 
@@ -1129,7 +1281,15 @@ mod tests {
         assert!(d.create_private_file("x.toml").is_err());
         assert_eq!(fs::read_to_string(victim.join("secret")).unwrap(), "s");
         // 讀取來源是 symlink：拒絕
-        assert!(read_no_follow(&real.join("x.toml")).is_err());
+        for strict in [false, true] {
+            assert!(read_no_follow(&real.join("x.toml"), strict).is_err());
+        }
+        // 上層是 symlink：strict 拒絕；一般權限沒有跨越權限邊界，可以讀
+        assert!(read_no_follow(&link_dir.join("secret"), true).is_err());
+        assert_eq!(
+            read_no_follow(&link_dir.join("secret"), false).unwrap(),
+            b"s"
+        );
         drop(d);
         let _ = fs::remove_dir_all(&base);
     }
@@ -1198,7 +1358,15 @@ mod tests {
         assert!(prepare_private_dir(&junction.join("sub").join("deeper"), true).is_err());
         assert!(!victim.join("sub").exists());
         // 讀取來源經過 junction 的最後一段：資料夾不是一般檔案，拒絕
-        assert!(read_no_follow(&junction).is_err());
+        assert!(read_no_follow(&junction, false).is_err());
+        assert!(read_no_follow(&junction, true).is_err());
+        // 上層是 junction：strict 拒絕讀取，不論中間隔了幾層；經由真正的路徑則可以讀
+        fs::create_dir_all(victim.join("config")).unwrap();
+        let secret = victim.join("config").join("RustDesk2.toml");
+        fs::write(&secret, "secret").unwrap();
+        let e = read_no_follow(&junction.join("config").join("RustDesk2.toml"), true).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::PermissionDenied, "{e}");
+        assert_eq!(read_no_follow(&secret, true).unwrap(), b"secret");
         let _ = fs::remove_dir(&junction);
         let _ = fs::remove_dir_all(&base);
     }

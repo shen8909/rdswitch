@@ -82,7 +82,7 @@ function fakeDom() {
   return { doc, $: doc.getElementById, el };
 }
 
-const profile = (name, server, extra) => ({ name, server, relay: "", api: "", key: "", builtin: false, favorite: false, ...extra });
+const profile = (name, server, extra) => ({ name, server, relay: "", api: "", key: "", builtin: false, favorite: false, active: false, ...extra });
 
 const baseState = (over) => ({
   platform: "windows",
@@ -95,7 +95,7 @@ const baseState = (over) => ({
   version: "0.0.0",
   update: null,
   current: "a.example:21116",
-  profiles: [profile("a", "a.example:21116"), profile("b", "b.example:21116")],
+  profiles: [profile("a", "a.example:21116", { active: true }), profile("b", "b.example:21116")],
   favorites_error: null,
   ...over,
 });
@@ -195,7 +195,7 @@ test("檢查進行中新增的伺服器，結束後會補查", async () => {
     check_servers: ({ servers }) =>
       release ? servers.map((s) => online(s)) : new Promise((resolve) => (release = () => resolve(servers.map((s) => online(s))))),
   });
-  await app.setState({ profiles: [profile("a", "a.example:21116"), profile("c", "c.example:21116")] });
+  await app.setState({ profiles: [profile("a", "a.example:21116", { active: true }), profile("c", "c.example:21116")] });
   release();
   await flush();
   const checked = app.calls.filter(([c]) => c === "check_servers").map(([, a]) => [...a.servers]);

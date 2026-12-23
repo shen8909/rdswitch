@@ -1,4 +1,4 @@
-// 「最愛檔損毀」橫幅與星號停用的前端測試（不引入任何相依）。
+// 「最愛檔損毀」橫幅、星號停用與「使用中」標示的前端測試（不引入任何相依）。
 //
 //   node --test scripts/test-favorites-banner.mjs
 //
@@ -93,8 +93,8 @@ const baseState = (over) => ({
   update: null,
   current: "",
   profiles: [
-    { name: "Default", server: "", relay: "", api: "", key: "", builtin: true, favorite: false },
-    { name: "a", server: "a.example:21116", relay: "", api: "", key: "", builtin: false, favorite: false },
+    { name: "Default", server: "", relay: "", api: "", key: "", builtin: true, favorite: false, active: true },
+    { name: "a", server: "a.example:21116", relay: "", api: "", key: "", builtin: false, favorite: false, active: false },
   ],
   favorites_error: null,
   ...over,
@@ -123,6 +123,25 @@ test("最愛損毀：顯示橫幅與錯誤訊息，所有星號停用並說明�
   // 切換與更多選單不受影響
   assert.ok(html.includes('data-act="use"'));
   assert.ok(html.includes('data-act="more"'));
+});
+
+test("伺服器相同、公鑰不同的 profile：只有後端標為使用中的那一個顯示使用中", async () => {
+  const same = { server: "a.example:21116", relay: "", api: "", builtin: false, favorite: false };
+  const profiles = [
+    { ...same, name: "old", key: "OLD", active: false },
+    { ...same, name: "new", key: "NEW", active: true },
+  ];
+  const { getEl } = await boot(baseState({ current: same.server, profiles }));
+  const [oldRow, newRow] = getEl("groups").innerHTML.match(/<li [\s\S]*?<\/li>/g);
+  assert.ok(oldRow.includes('data-act="use"') && !oldRow.includes("使用中"));
+  assert.ok(newRow.includes("使用中") && !newRow.includes('data-act="use"'));
+  assert.ok(getEl("cur-info").innerHTML.includes(">new<"));
+
+  // 都不相符：目前的設定顯示為自訂，每一列都可以切換
+  const none = profiles.map((p) => ({ ...p, active: false }));
+  const second = await boot(baseState({ current: same.server, profiles: none }));
+  assert.ok(second.getEl("cur-info").innerHTML.includes("自訂伺服器"));
+  assert.equal(second.getEl("groups").innerHTML.match(/data-act="use"/g).length, 2);
 });
 
 test("後端錯誤訊息只以 textContent 輸出，不會變成 HTML", async () => {
