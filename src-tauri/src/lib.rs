@@ -5,6 +5,7 @@ mod autostart;
 mod backup;
 mod cache;
 mod elevate;
+mod gate;
 mod i18n;
 mod logging;
 mod parse;
@@ -21,6 +22,7 @@ mod updater;
 mod validate;
 
 use cache::Cache;
+use gate::OPERATIONS;
 use i18n::{tr, trf};
 use profiles::Profile;
 use serde::Serialize;
@@ -31,20 +33,13 @@ use tauri::menu::{
     SubmenuBuilder,
 };
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Emitter, Manager, WindowEvent, Wry};
+use tauri::{AppHandle, Emitter, Manager, RunEvent, WindowEvent, Wry};
 #[cfg(not(windows))]
 use tauri_plugin_autostart::ManagerExt as _;
 
 const TRAY_ID: &str = "main";
-/// 同一時間只允許一個會動到設定的操作（切換，以及 profile、最愛、語言設定的「讀出-修改-寫回」）。
-static OP_LOCK: Mutex<()> = Mutex::new(());
-
-/// 持有 `OP_LOCK` 執行 `f`。切換可能持續數秒以上（例如等待使用者輸入密碼），
-/// 因此會用到它的前端命令都要標成 `async`，在背景執行緒等待，不可卡住主執行緒。
-fn exclusive<T>(f: impl FnOnce() -> T) -> T {
-    let _g = OP_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    f()
-}
+/// 作業系統直接要求結束（例如 macOS 的 Cmd+Q）時，最多等進行中的操作多久。
+const EXIT_WAIT: Duration = Duration::from_secs(90);
 
 /// 要啟動外部程式才能得知的狀態。查詢可能要數秒，不可在主執行緒進行。
 #[derive(Clone)]
@@ -286,7 +281,7 @@ fn refresh_tray(app: &AppHandle) {
 }
 
 fn do_switch(name: &str) -> Result<(), String> {
-    exclusive(|| {
+    OPERATIONS.run(|| {
         let result = logging::audited("profile.switch", name, || {
             // 切換途中行程可能被結束，先留下「已開始」
             logging::audit("profile.switch", name, logging::Outcome::Started);
@@ -308,17 +303,33 @@ fn switch_async(app: AppHandle, name: String) {
     });
 }
 
+/// 等進行中的操作做完再結束，避免留下只改了一半的設定，或 RustDesk 被關閉後沒有重新開啟。
+fn quit(app: &AppHandle) {
+    logging::info("app", "使用者結束程式");
+    if OPERATIONS.is_busy() {
+        show_window(app);
+        toast(app, true, tr("toast.quit_waiting"));
+    }
+    let app = app.clone();
+    std::thread::spawn(move || {
+        if OPERATIONS.close() {
+            app.exit(0);
+        } else {
+            logging::warn("app", "等待期間有操作失敗，取消結束以顯示錯誤");
+        }
+    });
+}
+
 fn handle_menu(app: &AppHandle, id: &str) {
     match id {
-        "quit" => {
-            logging::info("app", "使用者結束程式");
-            app.exit(0)
-        }
+        "quit" => quit(app),
         "manage" | "update" => show_window(app),
         "autostart" => {
             let app = app.clone();
             std::thread::spawn(move || {
-                if let Err(e) = exclusive(|| set_autostart_inner(&app, !autostart_enabled(&app))) {
+                if let Err(e) =
+                    OPERATIONS.run(|| set_autostart_inner(&app, !autostart_enabled(&app)))
+                {
                     toast(&app, false, e);
                 }
                 refresh_tray(&app);
@@ -460,7 +471,7 @@ fn save_profile(
         Some(old) if old == profile.name => ("profile.update", profile.name.clone()),
         Some(old) => ("profile.update", format!("{old} -> {}", profile.name)),
     };
-    exclusive(|| {
+    OPERATIONS.run(|| {
         logging::audited(action, &target, || {
             profiles::save_as(old_name.as_deref(), profile)
         })
@@ -471,7 +482,7 @@ fn save_profile(
 
 #[tauri::command(async)]
 fn delete_profile(app: AppHandle, name: String) -> Result<(), String> {
-    exclusive(|| logging::audited("profile.delete", &name, || profiles::delete(&name)))?;
+    OPERATIONS.run(|| logging::audited("profile.delete", &name, || profiles::delete(&name)))?;
     refresh_tray(&app);
     Ok(())
 }
@@ -483,7 +494,8 @@ fn set_favorite(app: AppHandle, name: String, favorite: bool) -> Result<(), Stri
     } else {
         "profile.unfavorite"
     };
-    exclusive(|| logging::audited(action, &name, || profiles::set_favorite(&name, favorite)))?;
+    OPERATIONS
+        .run(|| logging::audited(action, &name, || profiles::set_favorite(&name, favorite)))?;
     refresh_tray(&app);
     Ok(())
 }
@@ -520,7 +532,7 @@ fn set_language(app: AppHandle, lang: String) -> Result<(), String> {
     if lang != "auto" && i18n::Lang::from_code(&lang).is_none() {
         return Err(format!("unsupported language: {lang}"));
     }
-    exclusive(|| {
+    OPERATIONS.run(|| {
         logging::audited("settings.language", &lang, || {
             settings::save(&settings::Settings {
                 language: lang.clone(),
@@ -563,7 +575,7 @@ async fn install_update(app: AppHandle) -> Result<(), String> {
 
 #[tauri::command(async)]
 fn set_autostart(app: AppHandle, enabled: bool) -> Result<(), String> {
-    exclusive(|| set_autostart_inner(&app, enabled))?;
+    OPERATIONS.run(|| set_autostart_inner(&app, enabled))?;
     refresh_tray(&app);
     Ok(())
 }
@@ -643,13 +655,19 @@ pub fn run() {
             }
             Ok(())
         })
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while running tauri application")
+        .run(|_, event| {
+            // 不經過選單的結束方式無法取消，只能在離開前等待；從選單結束時閘門已經關閉，不會等待
+            if matches!(event, RunEvent::Exit) && !OPERATIONS.close_within(EXIT_WAIT) {
+                logging::error("app", "程式結束時仍有操作在進行，設定可能不完整");
+            }
+        });
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{build_profile_views, current_label, exclusive, ServiceWarning as W};
+    use super::{build_profile_views, current_label, ServiceWarning as W};
     use crate::i18n::tr;
     use crate::profiles::Profile;
 
@@ -674,28 +692,6 @@ mod tests {
         // Linux 可用 pkexec、或已是 root
         assert_eq!(W::of(true, true, false, true), W::None);
         assert_eq!(W::of(true, true, true, false), W::None);
-    }
-
-    /// 同時進行的「讀出-修改-寫回」必須依序執行，否則後寫的會蓋掉先寫的變更。
-    #[test]
-    fn exclusive_serializes_read_modify_write() {
-        use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
-        static VALUE: AtomicU32 = AtomicU32::new(0);
-        let threads: Vec<_> = (0..8)
-            .map(|_| {
-                std::thread::spawn(|| {
-                    exclusive(|| {
-                        let v = VALUE.load(SeqCst);
-                        std::thread::sleep(std::time::Duration::from_millis(5));
-                        VALUE.store(v + 1, SeqCst);
-                    })
-                })
-            })
-            .collect();
-        for t in threads {
-            t.join().unwrap();
-        }
-        assert_eq!(VALUE.load(SeqCst), 8);
     }
 
     #[test]

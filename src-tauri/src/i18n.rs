@@ -123,6 +123,9 @@ const TABLE: &[(&str, [&str; 4])] = &[
     ("tray.update", ["有新版本 {version}（點此開啟）", "Update available: {version} (click to open)", "有新版本 {version}（点此打开）", "新しいバージョン {version} があります（クリックで開く）"]),
     ("tray.tooltip", ["RustDesk：{name}", "RustDesk: {name}", "RustDesk：{name}", "RustDesk：{name}"]),
     ("toast.switched", ["已切換到「{name}」", "Switched to “{name}”", "已切换到“{name}”", "「{name}」に切り替えました"]),
+    ("toast.quit_waiting", ["正在等進行中的操作完成，之後會自動結束", "Waiting for the current operation to finish; the app will then quit", "正在等待进行中的操作完成，之后会自动退出", "実行中の処理が終わるのを待っています。完了後に自動的に終了します"]),
+    ("err.closing", ["程式正在結束，沒有執行這個操作", "The app is closing, so this was not done", "程序正在退出，未执行此操作", "アプリを終了しているため、この操作は行われませんでした"]),
+    ("err.previous_failed", ["前一個操作失敗，因此沒有繼續。請先確認錯誤，再試一次", "The previous operation failed, so this was not done. Check that error first, then try again.", "前一个操作失败，因此没有继续。请先确认错误，再试一次", "前の処理が失敗したため、続行しませんでした。先にエラーを確認してから、もう一度お試しください"]),
     ("err.name_required", ["請輸入名稱", "Please enter a name", "请输入名称", "名前を入力してください"]),
     (
         "err.default_reserved",

@@ -4,6 +4,7 @@
 //! 簽章驗證由外掛使用內嵌公鑰（tauri.conf.json 的 plugins.updater.pubkey）完成；簽章不符一律拒絕。
 //! 維護者尚未設定公鑰與更新來源時，整個功能視為停用（不會對外連線）。
 
+use crate::gate::OPERATIONS;
 use crate::i18n::trf;
 use serde::Serialize;
 use std::sync::Mutex;
@@ -115,6 +116,7 @@ pub async fn check(app: &AppHandle) -> Result<UpdateCheck, String> {
 }
 
 /// 下載、驗證簽章並安裝先前找到的更新，然後重新啟動。Windows 的安裝程式會自行結束並重新啟動本程式。
+/// 下載期間仍可切換；安裝會結束本程式，因此要等進行中的操作做完，之後也不再開始新的操作。
 pub async fn install(app: &AppHandle) -> Result<(), String> {
     let update = app
         .state::<Pending>()
@@ -125,7 +127,7 @@ pub async fn install(app: &AppHandle) -> Result<(), String> {
         .ok_or_else(|| crate::i18n::tr("err.update_missing"))?;
     let mut downloaded: u64 = 0;
     let (a, b) = (app.clone(), app.clone());
-    let res = update
+    let downloading = update
         .download(
             move |chunk, total| {
                 downloaded += chunk as u64;
@@ -137,8 +139,20 @@ pub async fn install(app: &AppHandle) -> Result<(), String> {
             },
         )
         .await
-        .map_err(|e| e.to_string())
-        .and_then(|installer| apply(app, &update, &installer));
+        .map_err(|e| e.to_string());
+    let (update, res) = match downloading {
+        Ok(installer) => {
+            let app = app.clone();
+            // 等待與安裝都可能很久，不可占用非同步執行緒
+            tauri::async_runtime::spawn_blocking(move || {
+                let res = OPERATIONS.finish(|| apply(&app, &update, &installer));
+                (update, res)
+            })
+            .await
+            .map_err(|e| trf("err.update_install", &[("err", &e.to_string())]))?
+        }
+        Err(e) => (update, Err(e)),
+    };
     if let Err(e) = res {
         // 失敗時把更新放回去，讓使用者可以重試
         match app.state::<Pending>().0.lock() {
