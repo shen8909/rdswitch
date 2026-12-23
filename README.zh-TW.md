@@ -55,6 +55,8 @@ RustDesk 若已安裝為**系統服務**，執行中的服務行程把設定放�
 | 已安裝為系統服務 | 以 `rustdesk --option <key> <value>` 通知執行中的服務，並讀回驗證 | 系統管理員／root。Windows：以管理員身分啟動本程式。Linux：切換時跳出系統密碼視窗（`pkexec`），每次切換只問一次。**macOS：暫不支援**（見下方說明） |
 | 免安裝／無服務 | 關閉 GUI → 備份 → 原子寫入 `RustDesk2.toml` → 重啟 GUI | 一般使用者 |
 
+RustDesk 安裝為系統服務時，服務必須**正在執行**才能切換。服務停止時 `rustdesk --option` 不會失敗，而是寫進執行者自己的設定，再從同一處讀回相同的值，看起來成功，服務卻沒有收到。因此本程式會先確認服務的狀態，沒有執行或無法確認時拒絕切換，不做任何變更，主視窗的目前伺服器會顯示「無法得知」。請啟動服務後再試一次（Windows：「服務」中的 RustDesk Service；Linux：`sudo systemctl start rustdesk`）。Linux 在輸入密碼之後，每次寫入前還會再確認一次。
+
 macOS 上若 RustDesk 已安裝為系統服務，本程式暫不支援切換，會在主視窗顯示說明，切換時也會回報原因。以管理員權限執行 RustDesk 之前，必須確認它不會被一般使用者替換；但 `/Applications` 是 `root:admin 0775`、App 通常屬於使用者本人，這項檢查無法通過，放寬檢查又會留下「檢查後、執行前被換掉」的空窗，因此本程式在 macOS 上完全不以管理員權限執行 RustDesk。請改用未安裝系統服務的 RustDesk（照常支援），或直接在 RustDesk 的設定中修改伺服器。
 
 Windows 版本帶有 `requireAdministrator` manifest，啟動時會跳 UAC。同樣的原因，「開機自動啟動」使用最高權限的排程工作（一般的 `Run` 登錄項目無法在登入時啟動需提升權限的程式）。
@@ -66,6 +68,16 @@ Windows 上每次啟動時，本程式也會以相同的規則檢查**自己的�
 Windows 上切換免安裝／無服務的 RustDesk 時，本程式會以**桌面使用者的一般權限**重新開啟 RustDesk，不會讓它繼承管理員權限。無法降低權限時（例如檔案總管沒有執行），本程式會顯示錯誤，不會改以管理員身分啟動，請自行開啟 RustDesk。唯一的例外是整個桌面本來就沒有一般權限可用的電腦（停用了 UAC，或以內建的 Administrator 帳號登入）：RustDesk 會以管理員權限重新開啟，與你自己點兩下開啟時相同。
 
 這個排程會在每次登入時以最高權限執行本程式，因此只有當本程式安裝在 `Program Files`（一般使用者無法替換執行檔）時才會建立。Windows 安裝檔在 0.1.3 之後的版本改為安裝到 `Program Files`（perMachine）。**若你安裝的是 0.1.3 或更早的版本**（每位使用者各自安裝在 `%LOCALAPPDATA%`），在那個位置會被拒絕開啟「開機自動啟動」：請先解除安裝舊版，再安裝新版；`%APPDATA%\rdswitch` 內的 profile 與設定會保留。舊版留下的排程仍指向舊位置，因此新版會顯示「開機自動啟動」未啟用，並在主視窗顯示警告與移除按鈕；重新開啟也會覆蓋舊的排程。排程在使用電池時也會啟動，且沒有執行時間上限；0.2.0 或更早版本建立的排程會在拔掉電源時或執行 72 小時後結束程式，請將此選項關閉再開啟一次以更新。
+
+如果你以某個帳號登入 Windows，卻在 UAC 輸入**另一個系統管理員的帳號**，本程式會以那個管理員的身分執行，改到的會是他的 RustDesk 設定與開機排程，不是你的。因此本程式會比對兩個帳號（以 SID），不同時，或以提升的權限執行但查不到登入的帳號時，會在主視窗說明原因，並停用會改到別的帳號的功能：
+
+- 免安裝／無服務的 RustDesk：拒絕切換，不做任何變更。請直接在 RustDesk 的設定中修改伺服器，或將 RustDesk 安裝為系統服務。
+- RustDesk 已安裝為系統服務：照常切換，因為這些設定屬於整台電腦，不屬於某個帳號。
+- 「開機自動啟動」無法開啟；已經存在的排程仍可移除。
+
+本程式的 profile 與設定是每個帳號各自一份，因此這時看到的是那個管理員的。
+
+開啟 Windows 11 的[系統管理員保護](https://learn.microsoft.com/zh-tw/windows/security/application-security/application-control/administrator-protection/)（Administrator protection，預設關閉）時，即使在提示中同意的是你自己，也會受到相同的限制：Windows 會改用另一個由系統管理、設定檔分開的帳號執行提升權限的程式。在這種電腦上，請將 RustDesk 安裝為系統服務再用本程式切換。
 
 切換的設定：`custom-rendezvous-server`、`relay-server`、`api-server`、`key`。每次變更前都會把原本的設定備份到本程式的資料夾。
 
@@ -121,7 +133,7 @@ Windows 上切換免安裝／無服務的 RustDesk 時，本程式會以**桌面
 | macOS／Linux | 資料資料夾下的 `logs/` |
 | 以 root 執行 | `/Library/Logs/rdswitch`（macOS）、`/var/log/rdswitch`（Linux） |
 
-`app_*.log` 是應用程式與錯誤日誌，`audit_*.log` 是操作紀錄（切換、Profile 增刪改、我的最愛、語言、開機自動啟動、更新，以及切換失敗後的還原與舊備份的清理）。格式為 JSON Lines、時間為 UTC；會記 Profile 名稱，操作紀錄另記作業系統帳號（Windows 為 `DOMAIN\user`，其他為 uid）；不記伺服器欄位值或金鑰。Windows 上這台電腦的所有使用者都能讀取。
+`app_*.log` 是應用程式與錯誤日誌，`audit_*.log` 是操作紀錄（切換、Profile 增刪改、我的最愛、語言、開機自動啟動、更新，以及切換失敗後的還原與舊備份的清理）。格式為 JSON Lines、時間為 UTC；會記 Profile 名稱，操作紀錄另記執行本程式的作業系統帳號（`account`：Windows 為 `DOMAIN\user`，其他為 uid），Windows 上再加上登入工作階段的帳號（`session_account`）；不記伺服器欄位值或金鑰。Windows 上這台電腦的所有使用者都能讀取。
 
 多人同時登入同一台 Windows 電腦時，各自的 rdswitch 寫入同一組日誌，下面的容量上限是所有人合計。日誌資料夾裡的 `*.lock` 用來協調寫入，只有系統管理員能開啟。除了我的最愛與語言，變更設定的操作也是全機一次進行一個：等 15 秒後另一個 rdswitch 仍在變更設定，就顯示原因並拒絕，不做任何變更。Linux 上需要輸入系統密碼的切換也一樣。這個鎖放在只有系統管理員能開啟的地方：Windows 為 `C:\Windows\Logs\rdswitch-lock`；Linux 為 root 的家目錄，其他使用者能讀取它時改用 `/run/rdswitch.lock`。
 
@@ -227,6 +239,7 @@ src-tauri/windows-admin.manifest   Windows 以系統管理員執行
 
 - 目前只在 Windows 驗證過。macOS／Linux 的設定路徑、`--option`、服務偵測，以及關閉與啟動 RustDesk 的方式都沒在實機測過；已安裝服務時切換需要 root；Linux 會在切換當下以 `pkexec` 跳出系統密碼視窗要求授權。這條路徑已實作，指令組裝有單元測試（含注入攻擊的案例），但密碼視窗本身尚未在實體 Linux 上試過。macOS 上以系統服務型態安裝的 RustDesk 暫不支援切換（見[切換如何生效](#切換如何生效)）。
 - macOS 更新時要求管理員授權的步驟尚未在實體 Mac 試過；其中由 root 執行的腳本有自動化測試（以一般權限執行）。
+- 「UAC 輸入另一個管理員帳號」的檢查以模擬的帳號做自動化測試，尚未以兩個真實帳號試過。Windows「系統管理員保護」的影響是依 Microsoft 文件判斷，也還沒有實際試過。
 - 安裝檔沒有程式碼簽章（Windows Authenticode／macOS 公證），作業系統會顯示安全警告。
 - RustDesk 以服務執行時，每次切換都需要系統管理員權限（Windows 為啟動時的 UAC）；目前沒有獨立的特權輔助程式。
 - UDP、中繼與 API 的連線檢查只做了一部分，見[伺服器狀態](#伺服器狀態)。

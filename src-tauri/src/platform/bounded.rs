@@ -154,6 +154,20 @@ fn wait_until(process: &mut dyn Supervised, deadline: Instant) -> io::Result<Opt
     }
 }
 
+/// 呼叫可能卡住、又不能中止的系統函式，但最多等待 `limit`。逾時後那個執行緒會留到函式返回為止，
+/// 結果會被丟棄，因此只可用於沒有副作用的查詢。
+#[cfg(any(windows, test))]
+pub fn call<T: Send + 'static>(
+    limit: Duration,
+    f: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, RunError> {
+    let (sender, receiver) = channel();
+    thread::Builder::new().spawn(move || {
+        let _ = sender.send(f()); // 逾時後已沒有接收端
+    })?;
+    receiver.recv_timeout(limit).map_err(|_| RunError::TimedOut)
+}
+
 /// 在另一個執行緒讀完管線。沒有人等待時，它會在管線關閉後自行結束。
 fn drain(pipe: Option<impl Read + Send + 'static>) -> Receiver<io::Result<Vec<u8>>> {
     let (sender, receiver) = channel();
@@ -180,6 +194,17 @@ mod tests {
 
     const LONG: Duration = Duration::from_secs(30);
     const SHORT: Duration = Duration::from_millis(300);
+
+    #[test]
+    fn a_stuck_call_is_abandoned_at_the_limit() {
+        assert_eq!(call(LONG, || 7).unwrap(), 7);
+        let (release, wait) = channel::<()>();
+        let started = Instant::now();
+        let stuck = call(SHORT, move || wait.recv());
+        assert!(matches!(stuck, Err(RunError::TimedOut)), "{stuck:?}");
+        assert!(started.elapsed() < LONG / 2);
+        drop(release); // 讓留下的執行緒結束
+    }
 
     /// 以系統內建的 shell 執行一行指令。
     fn shell(line: &str) -> Command {

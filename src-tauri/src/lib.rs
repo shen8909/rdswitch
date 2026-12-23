@@ -1,5 +1,8 @@
-// 純函式，所有平台都編譯以便測試；實際只在 Windows 的開機排程使用
+// 帳號的比對規則為純函式，所有平台都編譯以便測試；實際只有 Windows 會換成另一個帳號
+#[cfg_attr(not(windows), allow(dead_code))]
+mod account;
 mod atomicfile;
+// 純函式，所有平台都編譯以便測試；實際只在 Windows 的開機排程使用
 #[cfg_attr(not(windows), allow(dead_code))]
 mod autostart;
 mod backup;
@@ -22,6 +25,7 @@ mod trust;
 mod updater;
 mod validate;
 
+use account::Restrictions;
 use cache::Cache;
 use gate::{Closing, OPERATIONS};
 use i18n::{tr, trf};
@@ -48,7 +52,10 @@ const INSTALL_WAIT: Duration = Duration::from_secs(7 * 60);
 /// 要啟動外部程式才能得知的狀態。查詢可能要數秒，不可在主執行緒進行。
 #[derive(Clone)]
 struct Observed {
-    current: Profile,
+    /// 執行本程式的帳號是不是登入者。
+    account: account::Status,
+    /// 見 `profiles::current`。
+    current: Option<Profile>,
     autostart: bool,
     /// 見 `foreign_autostart_task`。
     autostart_foreign: Option<String>,
@@ -58,11 +65,15 @@ struct Observed {
 static OBSERVED: Cache<Observed> = Cache::new(Duration::from_secs(10));
 
 fn observe(app: &AppHandle) -> Observed {
-    OBSERVED.get(|| Observed {
-        current: profiles::current(),
-        // 只供顯示；查不到時顯示為未啟用（原因已寫入日誌）
-        autostart: autostart_enabled(app).unwrap_or(false),
-        autostart_foreign: foreign_autostart_task(),
+    OBSERVED.get(|| {
+        let account = platform::account_status();
+        Observed {
+            account,
+            current: profiles::current(account),
+            // 只供顯示；查不到時顯示為未啟用（原因已寫入日誌）
+            autostart: autostart_enabled(app).unwrap_or(false),
+            autostart_foreign: foreign_autostart_task(),
+        }
     })
 }
 
@@ -102,8 +113,11 @@ fn toast_for(app: &AppHandle, op: Option<u32>, ok: bool, msg: impl Into<String>)
 }
 
 /// 目前生效的設定在畫面上的名稱：相符的 profile 名稱；都不相符時顯示伺服器位址。
-/// `current` 由呼叫端查詢一次後傳入（已安裝服務時每次查詢都要啟動 RustDesk）。
-fn current_label(ps: &[Profile], current: &Profile) -> String {
+/// `current` 由呼叫端查詢一次後傳入（已安裝服務時每次查詢都要啟動 RustDesk）；`None` 代表無法得知。
+fn current_label(ps: &[Profile], current: Option<&Profile>) -> String {
+    let Some(current) = current else {
+        return tr("tray.unknown");
+    };
     // Default 的四個欄位都是空的，所以目前沒有任何自訂時會比對到 Default
     if let Some(p) = ps.iter().find(|p| p.same_config(current)) {
         p.name.clone()
@@ -135,12 +149,29 @@ fn autostart_enabled(app: &AppHandle) -> Result<bool, String> {
     query.map_err(|e| trf("err.autostart_query", &[("err", &e)]))
 }
 
-/// 切換成與目前相反的狀態；不知道目前的狀態就不變更，否則可能做出相反的動作。
-fn toggle(
+const AUTOSTART_ON: &str = "autostart:on";
+const AUTOSTART_OFF: &str = "autostart:off";
+
+/// 選單項目的 ID 帶著「點了之後要變成什麼」，由使用者看到的狀態決定。執行時才看目前狀態的話，
+/// 等待期間連點兩下，第二下會把第一下的結果又改回去。
+fn autostart_item_id(shown: bool) -> &'static str {
+    if shown {
+        AUTOSTART_OFF
+    } else {
+        AUTOSTART_ON
+    }
+}
+
+/// 變更成 `target`；已經是這個狀態就不做事。不知道目前的狀態時不變更並回報原因。
+fn change_to(
+    target: bool,
     current: Result<bool, String>,
     set: impl FnOnce(bool) -> Result<(), String>,
 ) -> Result<(), String> {
-    set(!current?)
+    if current? == target {
+        return Ok(());
+    }
+    set(target)
 }
 
 /// 開機時會以最高權限執行「別的程式」的排程（例如舊版留下的），回傳它的路徑。
@@ -187,10 +218,16 @@ fn apply_autostart(app: &AppHandle, enabled: bool) -> Result<(), String> {
     }
 }
 
+/// 是不是目前生效的設定；無法得知目前設定時，沒有任何一個是。
+fn is_active(p: &Profile, current: Option<&Profile>) -> bool {
+    current.is_some_and(|c| p.same_config(c))
+}
+
 fn profile_item(
     app: &AppHandle,
     p: &Profile,
-    current: &Profile,
+    current: Option<&Profile>,
+    enabled: bool,
 ) -> tauri::Result<CheckMenuItem<Wry>> {
     let label = if profiles::is_default_name(&p.name) {
         trf("tray.default_item", &[("name", &p.name)])
@@ -198,12 +235,19 @@ fn profile_item(
         p.name.clone()
     };
     CheckMenuItemBuilder::with_id(format!("use:{}", p.name), label)
-        .checked(p.same_config(current))
+        .checked(is_active(p, current))
+        .enabled(enabled)
         .build(app)
 }
 
+/// 執行本程式的帳號不是登入者時的限制；沒有這個問題時不會查詢是否安裝服務。
+fn account_restrictions(observed: &Observed) -> Restrictions {
+    Restrictions::of(observed.account.issue(), platform::service_installed)
+}
+
 fn build_menu(app: &AppHandle, observed: &Observed) -> tauri::Result<Menu<Wry>> {
-    let current = &observed.current;
+    let current = observed.current.as_ref();
+    let restricted = account_restrictions(observed);
     // 讀取失敗時不能讓選單默默變空：退回內建 Default，並在選單最上方顯示錯誤
     let mut load_errors: Vec<String> = Vec::new();
     let ps = profiles::all().unwrap_or_else(|e| {
@@ -223,11 +267,11 @@ fn build_menu(app: &AppHandle, observed: &Observed) -> tauri::Result<Menu<Wry>> 
 
     let fav_items = favs
         .iter()
-        .map(|p| profile_item(app, p, current))
+        .map(|p| profile_item(app, p, current, !restricted.switch))
         .collect::<tauri::Result<Vec<_>>>()?;
     let other_items = others
         .iter()
-        .map(|p| profile_item(app, p, current))
+        .map(|p| profile_item(app, p, current, !restricted.switch))
         .collect::<tauri::Result<Vec<_>>>()?;
 
     let update_item = match updater::pending_info(app) {
@@ -265,7 +309,15 @@ fn build_menu(app: &AppHandle, observed: &Observed) -> tauri::Result<Menu<Wry>> 
     if let Some(it) = &update_item {
         mb = mb.item(it).separator();
     }
-    let mut mb = mb.item(&header).separator();
+    let mut mb = mb.item(&header);
+    if restricted.switch {
+        // 選單放不下完整說明，只指出要到主視窗看
+        let notice = MenuItemBuilder::with_id("switch-blocked", tr("tray.switch_blocked"))
+            .enabled(false)
+            .build(app)?;
+        mb = mb.item(&notice);
+    }
+    let mut mb = mb.separator();
     if fav_items.is_empty() {
         // 還沒有最愛：全部直接列出
         for it in &other_items {
@@ -288,9 +340,11 @@ fn build_menu(app: &AppHandle, observed: &Observed) -> tauri::Result<Menu<Wry>> 
         }
     }
 
-    let autostart = CheckMenuItemBuilder::with_id("autostart", tr("tray.autostart"))
-        .checked(observed.autostart)
-        .build(app)?;
+    let autostart =
+        CheckMenuItemBuilder::with_id(autostart_item_id(observed.autostart), tr("tray.autostart"))
+            .checked(observed.autostart)
+            .enabled(observed.autostart || !restricted.autostart)
+            .build(app)?;
 
     mb.separator()
         .text("manage", tr("tray.open"))
@@ -326,7 +380,7 @@ fn refresh_tray(app: &AppHandle) {
             Err(e) => logging::error("tray", &format!("建立系統匣選單失敗：{e}")),
         }
         let ps = profiles::all().unwrap_or_else(|_| vec![profiles::default_profile()]);
-        let what = current_label(&ps, &observed.current);
+        let what = current_label(&ps, observed.current.as_ref());
         let _ = tray.set_tooltip(Some(trf("tray.tooltip", &[("name", &what)])));
     }
     let _ = app.emit("changed", ());
@@ -377,14 +431,19 @@ fn handle_menu(app: &AppHandle, id: &str) {
     match id {
         "quit" => quit(app),
         "manage" | "update" => show_window(app),
-        "autostart" => {
+        AUTOSTART_ON | AUTOSTART_OFF => {
             let app = app.clone();
+            let target = id == AUTOSTART_ON;
             std::thread::spawn(move || {
-                if let Err(e) = OPERATIONS
-                    .run(|| toggle(autostart_enabled(&app), |on| set_autostart_inner(&app, on)))
-                {
+                let changed = OPERATIONS.run(|| {
+                    change_to(target, autostart_enabled(&app), |on| {
+                        set_autostart_inner(&app, on)
+                    })
+                });
+                if let Err(e) = changed {
                     toast(&app, false, e);
                 }
+                OBSERVED.invalidate(); // 沒有變更時，選單顯示的可能就是過時的狀態
                 refresh_tray(&app);
             });
         }
@@ -406,6 +465,11 @@ struct State {
     needs_admin: bool,
     /// RustDesk 已安裝為系統服務，但這個平台不支援切換（macOS）；提升權限也無效。
     service_unsupported: bool,
+    /// 執行本程式的帳號不是（或無法確認是）登入者時，已翻譯的說明；前端據此顯示警告。
+    account_warning: Option<String>,
+    /// 因為上述原因停用切換，以及停用「開啟」開機自動啟動（仍可關閉）。
+    switch_blocked: bool,
+    autostart_blocked: bool,
     autostart: bool,
     /// 同名的開機排程會以最高權限執行別的程式：它的路徑。前端據此顯示警告與移除按鈕。
     autostart_foreign: Option<String>,
@@ -417,6 +481,8 @@ struct State {
     update: Option<updater::UpdateInfo>,
     /// 目前生效的 ID 伺服器位址（空字串 = 官方預設）；哪個 profile 使用中見 `ProfileView::active`。
     current: String,
+    /// 無法得知目前的設定（見 `profiles::current`）；此時 `current` 是空字串，不代表官方預設。
+    current_unknown: bool,
     profiles: Vec<ProfileView>,
     /// 最愛檔損毀（或無法讀取）時的已翻譯錯誤訊息；此時 `profiles` 的最愛一律視為空，
     /// 原檔不會被修改。前端據此顯示警告並停用星號。
@@ -460,7 +526,7 @@ struct ProfileView {
 fn build_profile_views(
     favorites: Result<Vec<String>, String>,
     profiles: Vec<Profile>,
-    current: &Profile,
+    current: Option<&Profile>,
 ) -> (Vec<ProfileView>, Option<String>) {
     let (fav, favorites_error) = match favorites {
         Ok(f) => (f, None),
@@ -471,7 +537,7 @@ fn build_profile_views(
         .map(|p| ProfileView {
             builtin: profiles::is_default_name(&p.name),
             favorite: fav.contains(&p.name),
-            active: p.same_config(current),
+            active: is_active(&p, current),
             profile: p,
         })
         .collect();
@@ -482,8 +548,10 @@ fn build_profile_views(
 fn get_state(app: AppHandle) -> Result<State, String> {
     let observed = observe(&app);
     let elevated = platform::elevation().allows_admin_operations();
+    let service = platform::service_installed();
+    let restricted = Restrictions::of(observed.account.issue(), || service);
     let warn = ServiceWarning::of(
-        platform::service_installed(),
+        service,
         platform::service_switch_supported(),
         elevated,
         platform::can_elevate_on_demand(),
@@ -491,13 +559,16 @@ fn get_state(app: AppHandle) -> Result<State, String> {
     let (profiles, favorites_error) = build_profile_views(
         profiles::load_favorites(),
         profiles::all().inspect_err(|e| logging::error("command", e))?,
-        &observed.current,
+        observed.current.as_ref(),
     );
     Ok(State {
         platform: std::env::consts::OS,
         elevated,
         needs_admin: warn == ServiceWarning::NeedsAdmin,
         service_unsupported: warn == ServiceWarning::Unsupported,
+        account_warning: restricted.warning,
+        switch_blocked: restricted.switch,
+        autostart_blocked: restricted.autostart,
         autostart: observed.autostart,
         autostart_foreign: observed.autostart_foreign,
         lang: i18n::get().code(),
@@ -505,7 +576,8 @@ fn get_state(app: AppHandle) -> Result<State, String> {
         lang_setting: settings::load().unwrap_or_default().language,
         version: app.package_info().version.to_string(),
         update: updater::pending_info(&app),
-        current: observed.current.server,
+        current_unknown: observed.current.is_none(),
+        current: observed.current.map(|c| c.server).unwrap_or_default(),
         profiles,
         favorites_error,
     })
@@ -691,6 +763,12 @@ pub fn run() {
                 "app",
                 &format!("程式啟動，版本 {}", app.package_info().version),
             );
+            // 帳號的查詢太慢時畫面先顯示「無法得知」，查到之後在這裡更新
+            let watcher = handle.clone();
+            platform::watch_account(move || {
+                OBSERVED.invalidate();
+                refresh_tray(&watcher);
+            });
             let menu = initial_menu(&handle)?;
             TrayIconBuilder::with_id(TRAY_ID)
                 .icon(app.default_window_icon().expect("missing app icon").clone())
@@ -730,25 +808,43 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::{
-        autostart_audit_target, build_profile_views, current_label, toggle, ServiceWarning as W,
+        autostart_audit_target, autostart_item_id, build_profile_views, change_to, current_label,
+        ServiceWarning as W, AUTOSTART_OFF, AUTOSTART_ON,
     };
     use crate::i18n::tr;
     use crate::profiles::Profile;
 
     /// 查詢失敗時不可當成「未啟用」而反過來啟用。
     #[test]
-    fn an_unknown_state_is_never_toggled() {
-        let refused = toggle(Err("timeout".into()), |_| panic!("不應該變更"));
-        assert_eq!(refused, Err("timeout".into()));
-        for current in [true, false] {
-            let mut set = None;
-            toggle(Ok(current), |on| {
-                set = Some(on);
-                Ok(())
-            })
-            .unwrap();
-            assert_eq!(set, Some(!current));
+    fn an_unknown_state_is_never_changed() {
+        for target in [true, false] {
+            let refused = change_to(target, Err("timeout".into()), |_| panic!("不應該變更"));
+            assert_eq!(refused, Err("timeout".into()));
         }
+    }
+
+    /// 同一個選單項目連點幾次，結果都是第一次點擊時要的狀態，而且只變更一次。
+    #[test]
+    fn repeated_clicks_do_not_undo_each_other() {
+        assert_eq!(autostart_item_id(false), AUTOSTART_ON);
+        assert_eq!(autostart_item_id(true), AUTOSTART_OFF);
+        for shown in [true, false] {
+            let target = autostart_item_id(shown) == AUTOSTART_ON;
+            let (mut state, mut changes) = (shown, 0);
+            for _ in 0..3 {
+                change_to(target, Ok(state), |on| {
+                    state = on;
+                    changes += 1;
+                    Ok(())
+                })
+                .unwrap();
+            }
+            assert_eq!((state, changes), (!shown, 1));
+        }
+        assert_eq!(
+            change_to(true, Ok(false), |_| Err("x".into())),
+            Err("x".into())
+        );
     }
 
     fn prof(name: &str) -> Profile {
@@ -791,7 +887,7 @@ mod tests {
         let (views, err) = build_profile_views(
             Ok(vec!["b".into()]),
             vec![prof("a"), prof("b")],
-            &Profile::default(),
+            Some(&Profile::default()),
         );
         assert_eq!(err, None);
         assert_eq!(
@@ -817,12 +913,13 @@ mod tests {
             with_key("new", "h:1", "NEW"),
         ];
         let active = |current: &Profile| -> Vec<bool> {
-            build_profile_views(Ok(vec![]), ps.clone(), current)
+            build_profile_views(Ok(vec![]), ps.clone(), Some(current))
                 .0
                 .iter()
                 .map(|v| v.active)
                 .collect()
         };
+        let current_label = |ps: &[Profile], current| current_label(ps, Some(current));
         let current = with_key("", "h:1", "NEW");
         assert_eq!(active(&current), [false, false, true]);
         assert_eq!(current_label(&ps, &current), "new");
@@ -838,12 +935,21 @@ mod tests {
         assert_eq!(current_label(&[], &Profile::default()), tr("tray.official"));
     }
 
+    /// 不知道目前的設定時不可猜：空白的設定檔會比對到 Default，看起來就像已經是官方預設。
+    #[test]
+    fn unknown_current_config_marks_nothing_as_active() {
+        let ps = vec![prof("Default"), with_key("lab", "h:1", "K")];
+        let (views, _) = build_profile_views(Ok(vec![]), ps.clone(), None);
+        assert!(views.iter().all(|v| !v.active));
+        assert_eq!(current_label(&ps, None), tr("tray.unknown"));
+    }
+
     #[test]
     fn corrupt_favorites_fall_back_to_empty_and_report_error() {
         let (views, err) = build_profile_views(
             Err("favorites.json 格式錯誤".into()),
             vec![prof("a"), prof("b")],
-            &Profile::default(),
+            Some(&Profile::default()),
         );
         assert_eq!(err.as_deref(), Some("favorites.json 格式錯誤"));
         assert_eq!(views.len(), 2, "profiles 仍要完整回傳");
