@@ -52,7 +52,7 @@ fn clean(s: &str) -> bool {
 
 /// 正規化的絕對路徑：以 `/` 開頭、不是根目錄本身、不以 `/` 結尾、
 /// 沒有空的區段（`//`）、沒有 `.`/`..`，且不含控制字元。
-fn valid_abs_path(p: &str) -> bool {
+pub fn valid_abs_path(p: &str) -> bool {
     let Some(rest) = p.strip_prefix('/') else {
         return false;
     };
