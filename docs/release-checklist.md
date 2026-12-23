@@ -112,6 +112,8 @@ README 註明尚未在實體機器上測試。
 
    `.AppImage` 用 `--bundles appimage` 再做一次，預期不跳出密碼視窗。
 
+   裝了預發行版 `.deb` 的電腦，之後手動改裝正式版時，`apt` 會當成降版（Debian 把 `0.3.0-rc.1` 排在 `0.3.0` 之後），要用 `sudo apt install --allow-downgrades ./<檔名>.deb`。程式內更新使用 `dpkg -i`，只會有警告；`.rpm` 沒有這個問題。
+
 ## 6. macOS
 
 README 註明尚未在實體 Mac 上測試。
