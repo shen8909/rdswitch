@@ -51,6 +51,7 @@ function fakeDom() {
       removeAttribute: (k) => delete node.attrs[k],
       getBoundingClientRect: () => ({ top: 0, bottom: 0, right: 0, left: 0 }),
       focus: () => (doc.activeElement = node),
+      scrollIntoView() {},
       closest: () => null,
       contains: (x) => (buttons ?? []).includes(x),
       children: new Map(),
@@ -326,6 +327,41 @@ test("帳號不同但 RustDesk 是系統服務：只停用開機自動啟動，�
   await app.setState();
   assert.equal(app.$("autostart").disabled, false);
   assert.equal(app.$("autostart-blocked").hidden, true);
+});
+
+test("變更開機自動啟動時停用核取方塊，完成後回到實際的狀態", async () => {
+  let finish;
+  const app = await boot({ set_autostart: () => new Promise((resolve, reject) => (finish = { resolve, reject })) });
+  const box = app.$("autostart");
+  const change = (checked) => {
+    box.checked = checked;
+    box.listeners.change({ target: box });
+  };
+  const requests = () => app.calls.filter(([c]) => c === "set_autostart").map(([, a]) => a.enabled);
+
+  change(true);
+  await flush();
+  assert.equal(box.disabled, true);
+  // 等待期間的更新還是舊狀態：不可重新啟用，也不可把使用者剛勾選的改回去
+  await app.setState({ autostart: false });
+  assert.equal(box.disabled, true);
+  assert.equal(box.checked, true);
+  await app.setState({ autostart: true });
+  finish.resolve();
+  await flush();
+  assert.equal(box.disabled, false);
+  assert.equal(box.checked, true);
+  assert.deepEqual(requests(), [true]);
+
+  // 失敗：說明原因，並回到實際的狀態
+  change(false);
+  await flush();
+  finish.reject(new Error("denied"));
+  await flush();
+  assert.equal(box.disabled, false);
+  assert.equal(box.checked, true);
+  assert.ok(app.$("set-err").textContent.includes("denied"));
+  assert.equal(app.$("set-err").hidden, false);
 });
 
 /** 開啟指定列的「更多」選單並按下其中一項。 */

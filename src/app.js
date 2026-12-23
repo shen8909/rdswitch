@@ -194,15 +194,21 @@ function render() {
   setText($("account-warn"), state.account_warning || ""); // 後端字串只用 textContent，不當 HTML
   renderTaskWarning();
   $("apply-btn").disabled = switching !== null || !!state.switch_blocked;
-  $("autostart").checked = state.autostart;
-  // 已經開啟的仍可關閉，才能移除綁到另一個帳號的排程
-  $("autostart").disabled = !!state.autostart_blocked && !state.autostart;
-  $("autostart-blocked").hidden = !state.autostart_blocked;
+  renderAutostart();
   $("lang").value = state.lang_setting;
   $("platform-desc").textContent = { windows: "Windows", macos: "macOS", linux: "Linux" }[state.platform] || state.platform;
   $("version-desc").textContent = "v" + state.version;
   renderDeleteItem();
   renderUpdate();
+}
+
+let settingAutostart = false; // 正在變更開機自動啟動：可能要等待帳號的查詢，完成前不可再點
+function renderAutostart() {
+  const box = $("autostart");
+  if (!settingAutostart) box.checked = state.autostart; // 變更途中的狀態可能還是舊的，先保留使用者的選擇
+  // 已經開啟的仍可關閉，才能移除綁到另一個帳號的排程
+  box.disabled = settingAutostart || (!!state.autostart_blocked && !state.autostart);
+  $("autostart-blocked").hidden = !state.autostart_blocked;
 }
 
 // 開機排程指向其他程式時的警告與移除按鈕
@@ -500,13 +506,19 @@ function settingsError(er) {
 }
 
 $("autostart").addEventListener("change", async (e) => {
+  const enabled = e.target.checked;
+  settingAutostart = true;
+  renderAutostart();
   try {
-    await invoke("set_autostart", { enabled: e.target.checked });
+    await invoke("set_autostart", { enabled });
     $("set-err").hidden = true;
   } catch (er) {
     settingsError(er);
   }
-  load();
+  await load();
+  settingAutostart = false;
+  renderAutostart(); // 失敗時回到實際的狀態
+  restoreFocus($("autostart"));
 });
 
 $("lang").addEventListener("change", async (e) => {

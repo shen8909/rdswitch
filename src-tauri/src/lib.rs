@@ -149,12 +149,29 @@ fn autostart_enabled(app: &AppHandle) -> Result<bool, String> {
     query.map_err(|e| trf("err.autostart_query", &[("err", &e)]))
 }
 
-/// 切換成與目前相反的狀態；不知道目前的狀態就不變更，否則可能做出相反的動作。
-fn toggle(
+const AUTOSTART_ON: &str = "autostart:on";
+const AUTOSTART_OFF: &str = "autostart:off";
+
+/// 選單項目的 ID 帶著「點了之後要變成什麼」，由使用者看到的狀態決定。執行時才看目前狀態的話，
+/// 等待期間連點兩下，第二下會把第一下的結果又改回去。
+fn autostart_item_id(shown: bool) -> &'static str {
+    if shown {
+        AUTOSTART_OFF
+    } else {
+        AUTOSTART_ON
+    }
+}
+
+/// 變更成 `target`；已經是這個狀態就不做事。不知道目前的狀態時不變更並回報原因。
+fn change_to(
+    target: bool,
     current: Result<bool, String>,
     set: impl FnOnce(bool) -> Result<(), String>,
 ) -> Result<(), String> {
-    set(!current?)
+    if current? == target {
+        return Ok(());
+    }
+    set(target)
 }
 
 /// 開機時會以最高權限執行「別的程式」的排程（例如舊版留下的），回傳它的路徑。
@@ -323,10 +340,11 @@ fn build_menu(app: &AppHandle, observed: &Observed) -> tauri::Result<Menu<Wry>> 
         }
     }
 
-    let autostart = CheckMenuItemBuilder::with_id("autostart", tr("tray.autostart"))
-        .checked(observed.autostart)
-        .enabled(observed.autostart || !restricted.autostart)
-        .build(app)?;
+    let autostart =
+        CheckMenuItemBuilder::with_id(autostart_item_id(observed.autostart), tr("tray.autostart"))
+            .checked(observed.autostart)
+            .enabled(observed.autostart || !restricted.autostart)
+            .build(app)?;
 
     mb.separator()
         .text("manage", tr("tray.open"))
@@ -413,14 +431,19 @@ fn handle_menu(app: &AppHandle, id: &str) {
     match id {
         "quit" => quit(app),
         "manage" | "update" => show_window(app),
-        "autostart" => {
+        AUTOSTART_ON | AUTOSTART_OFF => {
             let app = app.clone();
+            let target = id == AUTOSTART_ON;
             std::thread::spawn(move || {
-                if let Err(e) = OPERATIONS
-                    .run(|| toggle(autostart_enabled(&app), |on| set_autostart_inner(&app, on)))
-                {
+                let changed = OPERATIONS.run(|| {
+                    change_to(target, autostart_enabled(&app), |on| {
+                        set_autostart_inner(&app, on)
+                    })
+                });
+                if let Err(e) = changed {
                     toast(&app, false, e);
                 }
+                OBSERVED.invalidate(); // 沒有變更時，選單顯示的可能就是過時的狀態
                 refresh_tray(&app);
             });
         }
@@ -458,7 +481,7 @@ struct State {
     update: Option<updater::UpdateInfo>,
     /// 目前生效的 ID 伺服器位址（空字串 = 官方預設）；哪個 profile 使用中見 `ProfileView::active`。
     current: String,
-    /// 無法得知目前的設定（設定檔屬於另一個帳號）；此時 `current` 是空字串，不代表官方預設。
+    /// 無法得知目前的設定（見 `profiles::current`）；此時 `current` 是空字串，不代表官方預設。
     current_unknown: bool,
     profiles: Vec<ProfileView>,
     /// 最愛檔損毀（或無法讀取）時的已翻譯錯誤訊息；此時 `profiles` 的最愛一律視為空，
@@ -779,25 +802,43 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::{
-        autostart_audit_target, build_profile_views, current_label, toggle, ServiceWarning as W,
+        autostart_audit_target, autostart_item_id, build_profile_views, change_to, current_label,
+        ServiceWarning as W, AUTOSTART_OFF, AUTOSTART_ON,
     };
     use crate::i18n::tr;
     use crate::profiles::Profile;
 
     /// 查詢失敗時不可當成「未啟用」而反過來啟用。
     #[test]
-    fn an_unknown_state_is_never_toggled() {
-        let refused = toggle(Err("timeout".into()), |_| panic!("不應該變更"));
-        assert_eq!(refused, Err("timeout".into()));
-        for current in [true, false] {
-            let mut set = None;
-            toggle(Ok(current), |on| {
-                set = Some(on);
-                Ok(())
-            })
-            .unwrap();
-            assert_eq!(set, Some(!current));
+    fn an_unknown_state_is_never_changed() {
+        for target in [true, false] {
+            let refused = change_to(target, Err("timeout".into()), |_| panic!("不應該變更"));
+            assert_eq!(refused, Err("timeout".into()));
         }
+    }
+
+    /// 同一個選單項目連點幾次，結果都是第一次點擊時要的狀態，而且只變更一次。
+    #[test]
+    fn repeated_clicks_do_not_undo_each_other() {
+        assert_eq!(autostart_item_id(false), AUTOSTART_ON);
+        assert_eq!(autostart_item_id(true), AUTOSTART_OFF);
+        for shown in [true, false] {
+            let target = autostart_item_id(shown) == AUTOSTART_ON;
+            let (mut state, mut changes) = (shown, 0);
+            for _ in 0..3 {
+                change_to(target, Ok(state), |on| {
+                    state = on;
+                    changes += 1;
+                    Ok(())
+                })
+                .unwrap();
+            }
+            assert_eq!((state, changes), (!shown, 1));
+        }
+        assert_eq!(
+            change_to(true, Ok(false), |_| Err("x".into())),
+            Err("x".into())
+        );
     }
 
     fn prof(name: &str) -> Profile {
