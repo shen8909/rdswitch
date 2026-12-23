@@ -35,6 +35,8 @@ getrandom = "0.4.3"
 flexi_logger = { version = "=0.32.1", default-features = false, features = ["compress"] }
 # 日誌的 UTC 時間格式；flexi_logger 本身就依賴它
 jiff = "1"
+# 比較更新的版本新舊；更新外掛本來就依賴它。授權 MIT OR Apache-2.0。
+semver = "=1.0.28"
 
 [dev-dependencies]
 # 更新流程的整合測試需要 mock 應用程式
