@@ -67,6 +67,10 @@ Because that task runs the app with the highest privileges at every logon, the a
 
 The settings that are switched: `custom-rendezvous-server`, `relay-server`, `api-server` and `key`. A backup of the previous config is written to the app data folder before every change.
 
+Each call to RustDesk may take at most 15 seconds. If RustDesk stops responding, the app ends that call, restores the previous settings and shows the reason. On Linux, an unanswered password prompt is cancelled after 5 minutes.
+
+If you choose “Quit” or install an update while a switch is in progress, the app waits for the switch to finish first. If the switch fails, the app stays open so that you can read the error. The installation step of an update is done by the system's installer and is never cut off halfway, which could leave the app half installed; if you choose “Quit” during it, the app waits at most 7 minutes and then quits while the installation finishes on its own. On Linux, an unanswered password prompt for an update is cancelled after 5 minutes.
+
 ## Server status
 
 For each profile's ID server the app tries, in parallel:

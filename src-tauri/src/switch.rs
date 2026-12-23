@@ -18,6 +18,8 @@ pub const SETTINGS_DISABLED: &str = "Settings are disabled!";
 pub enum ReadError {
     /// RustDesk 的設定已被停用。
     Disabled,
+    /// RustDesk 沒有在時限內回應。
+    TimedOut,
     /// 其他原因：無法執行、權限不足、輸出不是恰好一行等。
     Unreadable,
 }
@@ -27,9 +29,15 @@ impl ReadError {
     fn message(self, fallback: &str, key: &str) -> String {
         match self {
             Self::Disabled => tr("err.settings_disabled"),
+            Self::TimedOut => timed_out(),
             Self::Unreadable => trf(fallback, &[("key", key)]),
         }
     }
+}
+
+/// RustDesk 沒有在時限內回應的錯誤訊息。
+pub fn timed_out() -> String {
+    trf("err.run_rustdesk", &[("err", &tr("err.command_timeout"))])
 }
 
 /// 讀寫執行中的 RustDesk 選項。
@@ -165,6 +173,8 @@ mod tests {
         unreadable: Option<&'static str>,
         /// 寫入幾次之後設定被停用：讀不到，寫入也不生效。
         disabled_after: Option<usize>,
+        /// 讀取時 RustDesk 沒有回應。
+        hung: bool,
         /// 這個選項寫入新值時回報成功但沒有生效。
         ignores: Option<(&'static str, &'static str)>,
     }
@@ -193,6 +203,9 @@ mod tests {
         fn get(&self, key: &str) -> Result<String, ReadError> {
             if self.disabled() {
                 return Err(ReadError::Disabled);
+            }
+            if self.hung {
+                return Err(ReadError::TimedOut);
             }
             if self.unreadable == Some(key) {
                 return Err(ReadError::Unreadable);
@@ -296,6 +309,19 @@ mod tests {
             );
             assert_eq!(f.sets.get(), 0);
         }
+    }
+
+    /// RustDesk 沒有回應：不做任何變更，並說明是逾時。
+    #[test]
+    fn a_hung_rustdesk_cancels_the_switch_with_an_explanation() {
+        let f = Fake {
+            hung: true,
+            ..Fake::with(OLD)
+        };
+        let e = switch(&f, &target()).unwrap_err();
+        assert_eq!(e, timed_out());
+        assert!(e.contains(&tr("err.command_timeout")), "{e}");
+        assert_eq!(f.sets.get(), 0);
     }
 
     /// 設定已停用：不做任何變更，並說明原因（不是籠統的「讀不到」）。

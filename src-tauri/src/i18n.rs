@@ -124,6 +124,9 @@ const TABLE: &[(&str, [&str; 4])] = &[
     ("tray.update", ["有新版本 {version}（點此開啟）", "Update available: {version} (click to open)", "有新版本 {version}（点此打开）", "新しいバージョン {version} があります（クリックで開く）"]),
     ("tray.tooltip", ["RustDesk：{name}", "RustDesk: {name}", "RustDesk：{name}", "RustDesk：{name}"]),
     ("toast.switched", ["已切換到「{name}」", "Switched to “{name}”", "已切换到“{name}”", "「{name}」に切り替えました"]),
+    ("toast.quit_waiting", ["正在等進行中的操作完成，之後會自動結束", "Waiting for the current operation to finish; the app will then quit", "正在等待进行中的操作完成，之后会自动退出", "実行中の処理が終わるのを待っています。完了後に自動的に終了します"]),
+    ("err.closing", ["程式正在結束，沒有執行這個操作", "The app is closing, so this was not done", "程序正在退出，未执行此操作", "アプリを終了しているため、この操作は行われませんでした"]),
+    ("err.previous_failed", ["前一個操作失敗，因此沒有繼續。請先確認錯誤，再試一次", "The previous operation failed, so this was not done. Check that error first, then try again.", "前一个操作失败，因此没有继续。请先确认错误，再试一次", "前の処理が失敗したため、続行しませんでした。先にエラーを確認してから、もう一度お試しください"]),
     ("err.name_required", ["請輸入名稱", "Please enter a name", "请输入名称", "名前を入力してください"]),
     (
         "err.default_reserved",
@@ -300,6 +303,18 @@ const TABLE: &[(&str, [&str; 4])] = &[
         ["已取消授權，未做任何變更", "Authorization was cancelled; nothing was changed", "已取消授权，未做任何更改", "認証がキャンセルされました。変更は行われていません"],
     ),
     (
+        "err.elevate_timeout",
+        ["等待授權逾時，已取消切換，未做任何變更", "Timed out waiting for authorization; the switch was cancelled and nothing was changed", "等待授权超时，已取消切换，未做任何更改", "認証の待機がタイムアウトしたため、切り替えを中止しました。変更は行われていません"],
+    ),
+    (
+        "err.update_auth_timeout",
+        ["等待授權逾時，已取消更新，未做任何變更", "Timed out waiting for authorization; the update was cancelled and nothing was changed", "等待授权超时，已取消更新，未做任何更改", "認証の待機がタイムアウトしたため、更新を中止しました。変更は行われていません"],
+    ),
+    (
+        "err.elevate_unknown",
+        ["切換失敗，而且無法確認設定是否已還原，請查看目前使用的伺服器，必要時再切換一次", "The switch failed, and it could not be confirmed whether the settings were restored. Check the current server and switch again if needed.", "切换失败，而且无法确认设置是否已还原，请查看当前使用的服务器，必要时再切换一次", "切り替えに失敗し、設定が元に戻ったか確認できませんでした。現在のサーバーを確認し、必要であればもう一度切り替えてください"],
+    ),
+    (
         "err.elevate_failed",
         [
             "提升權限執行失敗（{status}）：{err}",
@@ -402,6 +417,8 @@ const TABLE: &[(&str, [&str; 4])] = &[
             "切り替えに失敗し、以前の設定に完全には戻せませんでした。新旧の設定が混在している可能性があるため、もう一度切り替えてください：{err}（復元の失敗：{detail}）",
         ],
     ),
+    ("err.command_timeout", ["沒有在時限內完成", "it did not finish in time", "未在限定时间内完成", "時間内に完了しませんでした"]),
+    ("err.command_output_held", ["已執行完畢，但無法取得完整的輸出", "it finished, but its complete output could not be read", "已执行完毕，但无法获取完整的输出", "実行は終了しましたが、出力をすべて取得できませんでした"]),
     ("err.run_rustdesk", ["無法執行 RustDesk：{err}", "Cannot run RustDesk: {err}", "无法运行 RustDesk：{err}", "RustDesk を実行できません：{err}"]),
     (
         "err.rustdesk_needs_admin",
@@ -433,6 +450,10 @@ const TABLE: &[(&str, [&str; 4])] = &[
             "本程序位于普通用户可写入（或无法确认安全）的位置：{path}（{err}）。以最高权限在开机时运行它，会让其他程序能通过替换文件获得管理员权限，因此拒绝创建开机计划任务。请将本程序安装到 Program Files 后再开启此功能",
             "このアプリは一般ユーザーが書き込める（または安全性を確認できない）場所にあります：{path}（{err}）。ログイン時に最高権限で実行すると、ファイルを置き換えることで他のプログラムが管理者権限を得られるため、スタートアップタスクを作成しませんでした。Program Files にインストールしてから再度お試しください",
         ],
+    ),
+    (
+        "err.autostart_query",
+        ["無法確認目前是否已開機自動啟動，沒有變更：{err}", "Could not determine whether “Start at login” is on, so nothing was changed: {err}", "无法确认当前是否已开机自动启动，未做更改：{err}", "ログイン時の自動起動が有効かどうかを確認できなかったため、変更していません：{err}"],
     ),
     ("err.task_failed", ["排程工作操作失敗：{err}", "Scheduled task operation failed: {err}", "计划任务操作失败：{err}", "タスクスケジューラの操作に失敗しました：{err}"]),
     ("err.update_check", ["無法檢查更新：{err}", "Cannot check for updates: {err}", "无法检查更新：{err}", "更新を確認できません：{err}"]),
@@ -559,6 +580,9 @@ mod tests {
             "err.unelevated_failed",
             "err.untrusted_exe",
             "err.unprotected_exe",
+            "err.elevate_timeout",
+            "err.elevate_unknown",
+            "err.update_auth_timeout",
             "trust.not_local",
             "trust.redirected",
             "trust.wrong_type",

@@ -8,6 +8,7 @@
 use crate::atomicfile::AtomicWriter;
 use crate::backup;
 use crate::i18n::{path_error, tr, trf};
+use crate::logging;
 use crate::platform::{self, CONFIG_NAME};
 use crate::switch::{self, OptionStore, ReadError};
 use crate::tomledit::{self, Change};
@@ -44,15 +45,16 @@ impl Profile {
         std::array::from_fn(|i| (OPTION_KEYS[i], values[i].as_str()))
     }
 
-    /// 由選項值組成（沒有名稱）；任何一個讀不到就回傳 None，不拿部分結果充數。
-    fn from_options(get: impl Fn(&str) -> Option<String>) -> Option<Self> {
-        let [server, relay, api, key] = OPTION_KEYS.map(get);
-        Some(Self {
+    /// 由選項值組成（沒有名稱）；任何一個讀不到就回傳它的錯誤，不拿部分結果充數。
+    /// 第一個讀不到就停止：每一項都可能要等到逾時。
+    fn from_options<E>(get: impl Fn(&str) -> Result<String, E>) -> Result<Self, E> {
+        let [server, relay, api, key] = OPTION_KEYS;
+        Ok(Self {
             name: String::new(),
-            server: server?,
-            relay: relay?,
-            api: api?,
-            key: key?,
+            server: get(server)?,
+            relay: get(relay)?,
+            api: get(api)?,
+            key: get(key)?,
         })
     }
 
@@ -322,11 +324,15 @@ fn user_config() -> PathBuf {
 pub fn current() -> Profile {
     if platform::service_installed() && platform::elevation().allows_admin_operations() {
         // 四個欄位共用同一次檢查，並持有到全部問完
-        let asked = platform::rustdesk_exe()
-            .ok()
-            .and_then(|exe| Profile::from_options(|k| platform::rustdesk_get_option(&exe, k).ok()));
-        if let Some(p) = asked {
-            return p;
+        if let Ok(exe) = platform::rustdesk_exe() {
+            static UNREADABLE: logging::OnChange = logging::OnChange::new();
+            let asked = ask_running(|k| platform::rustdesk_get_option(&exe, k));
+            UNREADABLE.observe(asked.as_ref().err().cloned(), |reason| {
+                logging::warn("profiles", reason)
+            });
+            if let Ok(p) = asked {
+                return p;
+            }
         }
     }
     fs::read_to_string(user_config())
@@ -334,10 +340,22 @@ pub fn current() -> Profile {
         .unwrap_or_default()
 }
 
+/// 向執行中的 RustDesk 詢問四個欄位。錯誤是寫入日誌用的說明，只含選項名稱與原因，不含任何值。
+fn ask_running(get: impl Fn(&str) -> Result<String, ReadError>) -> Result<Profile, String> {
+    Profile::from_options(|key| {
+        get(key).map_err(|e| {
+            format!("無法向 RustDesk 查詢目前的 {key}（{e:?}），畫面改為顯示設定檔的內容")
+        })
+    })
+}
+
 /// 設定檔內容中的四個欄位；沒有的選項視為官方預設（空字串）。
 fn config_in(text: &str) -> Profile {
     let opts = tomledit::get_options(text);
-    Profile::from_options(|k| Some(opts.get(k).cloned().unwrap_or_default())).unwrap_or_default()
+    let Ok(p) = Profile::from_options(|k| {
+        Ok::<_, std::convert::Infallible>(opts.get(k).cloned().unwrap_or_default())
+    });
+    p
 }
 
 /// 備份寫入器：備份資料夾位於使用者可寫的位置，以系統管理員/root 執行（或無法確定）時採嚴格檢查。
@@ -937,9 +955,33 @@ api-server = 'https://a.example.com'\nkey = 'K'\n";
         assert!(config_in("").same_config(&default_profile()));
         // 任何一欄讀不到就不採用部分結果
         for missing in OPTION_KEYS {
-            let get = |k: &str| (k != missing).then(String::new);
-            assert_eq!(Profile::from_options(get), None, "{missing}");
+            let get = |k: &str| (k != missing).then(String::new).ok_or(());
+            assert_eq!(Profile::from_options(get), Err(()), "{missing}");
         }
+    }
+
+    /// 查詢失敗的紀錄要說明是哪一項、什麼原因，但不可帶出已讀到的值。
+    #[test]
+    fn a_failed_query_names_the_option_and_never_a_value() {
+        for (failing, reason) in [
+            ("api-server", ReadError::TimedOut),
+            ("key", ReadError::Unreadable),
+        ] {
+            let e = ask_running(|k| {
+                if k == failing {
+                    Err(reason)
+                } else {
+                    Ok(format!("SECRET-{k}"))
+                }
+            })
+            .unwrap_err();
+            assert!(
+                e.contains(failing) && e.contains(&format!("{reason:?}")),
+                "{e}"
+            );
+            assert!(!e.contains("SECRET"), "{e}");
+        }
+        assert!(ask_running(|_| Ok("v".into())).is_ok());
     }
 
     #[test]

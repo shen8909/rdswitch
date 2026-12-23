@@ -16,7 +16,8 @@ const reach = new Map(); // 伺服器位址 -> 最近一次的連線檢查結果
 let checking = false;
 let recheckPending = false; // 檢查進行中又有人要求檢查（例如剛新增伺服器），結束後補查
 let lastCheck = 0;
-let switching = null; // 切換中的 profile 名稱；收到這次切換的結果才解除
+let switching = null; // 切換中的操作編號；收到帶有同一編號的結果才解除
+let nextOp = 1;
 let menuFor = null; // 目前開啟「更多」選單的 profile 名稱
 let menuBtn = null;
 let armedDelete = false;
@@ -292,10 +293,15 @@ $("check-update").onclick = async () => {
   }
 };
 
+let loadSeq = 0;
 async function load() {
+  const seq = ++loadSeq;
   try {
-    state = await invoke("get_state");
+    const next = await invoke("get_state");
+    if (seq !== loadSeq) return; // 已有較新的查詢，不可用較舊的結果蓋掉它
+    state = next;
   } catch (e) {
+    if (seq !== loadSeq) return;
     return toast(t("toast.state_failed", { err: e }), true);
   }
   setLang(state.lang);
@@ -377,15 +383,21 @@ document.addEventListener("keydown", (e) => {
 window.addEventListener("resize", () => closeMenu(false)); // 視窗縮放時選單位置會失準，直接收起
 
 // ---------- 清單操作 ----------
+function finishSwitch(op) {
+  if (switching === null || op !== switching) return; // 其他操作（例如從系統匣切換）的結果
+  switching = null;
+  render();
+}
+
 // 用 aria-disabled 而不是 disabled：按鈕保有鍵盤焦點，螢幕閱讀器仍能得知它暫時無法使用
 function startSwitch(name) {
   if (switching !== null) return;
-  switching = name;
+  const op = nextOp++;
+  switching = op;
   toast(t("toast.switching", { name }), false, true);
   render();
-  invoke("use_profile", { name }).catch((e) => {
-    switching = null;
-    render();
+  invoke("use_profile", { name, op }).catch((e) => {
+    finishSwitch(op);
     toast(String(e), true);
   });
 }
@@ -511,12 +523,8 @@ setInterval(() => {
 
 // ---------- 事件 ----------
 listen("toast", (ev) => {
-  const { ok, msg } = ev.payload;
-  // 後端沒有標示事件屬於哪個操作：成功訊息要含切換中的名稱才算完成；失敗訊息無法分辨，一律解除
-  if (switching !== null && (!ok || msg.includes(switching))) {
-    switching = null;
-    render();
-  }
+  const { ok, msg, op } = ev.payload;
+  finishSwitch(op);
   toast(msg, !ok);
 });
 listen("changed", load);
