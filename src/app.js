@@ -127,12 +127,33 @@ function render() {
   $("fav-warn-err").textContent = state.favorites_error || ""; // 後端字串只用 textContent，不當 HTML
   $("admin-warn").hidden = !state.needs_admin;
   $("service-warn").hidden = !state.service_unsupported;
+  renderTaskWarning();
   $("autostart").checked = state.autostart;
   $("lang").value = state.lang_setting;
   $("platform-desc").textContent = { windows: "Windows", macos: "macOS", linux: "Linux" }[state.platform] || state.platform;
   $("version-desc").textContent = "v" + state.version;
   renderUpdate();
 }
+
+// 每 30 秒會重新渲染：內容沒變就不寫入，避免螢幕閱讀器重複播報 role="alert"
+function renderTaskWarning() {
+  const path = state.autostart_foreign || "";
+  $("task-warn").hidden = !path;
+  if ($("task-warn-path").textContent !== path) $("task-warn-path").textContent = path; // 後端字串只用 textContent
+}
+
+$("task-remove").onclick = async () => {
+  $("task-remove").disabled = true;
+  try {
+    await invoke("set_autostart", { enabled: false });
+    toast(t("toast.autostart_removed"));
+    $("open-settings").focus(); // 警告即將消失，焦點移到仍存在的相關按鈕
+  } catch (e) {
+    toast(String(e), true);
+  }
+  $("task-remove").disabled = false;
+  load();
+};
 
 // ---------- 應用程式內更新：有新版本時在視窗最上方顯示橫幅，由使用者決定要不要更新 ----------
 function setUpdateBusy(busy) {

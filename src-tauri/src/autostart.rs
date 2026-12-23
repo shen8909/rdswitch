@@ -132,7 +132,7 @@ fn xml_unescape(s: &str) -> String {
         .replace("&amp;", "&")
 }
 
-/// 工作要執行的程式。不是剛好一個 `<Command>` 就回傳 None（本程式建立的工作只有一個動作）。
+/// 工作要執行的程式。不是剛好一個 `<Command>`、或內容為空就回傳 None（本程式建立的工作只有一個動作）。
 fn task_command(xml: &str) -> Option<String> {
     let mut parts = xml.split("<Command>").skip(1);
     let (command, _) = parts.next()?.split_once("</Command>")?;
@@ -140,7 +140,8 @@ fn task_command(xml: &str) -> Option<String> {
         return None;
     }
     let command = xml_unescape(command.trim());
-    Some(command.trim_matches('"').to_string())
+    let command = command.trim_matches('"');
+    (!command.is_empty()).then(|| command.to_string())
 }
 
 /// 工作本身是否已停用（`Settings/Enabled`；省略時預設為啟用）。
@@ -155,16 +156,37 @@ fn task_disabled(xml: &str) -> bool {
         .is_some_and(|enabled| enabled == "false" || enabled == "0")
 }
 
-/// 工作是否會執行 `exe`（`task_command_path` 的格式）。Windows 路徑不分大小寫。
+/// 登入時，與本程式同名的排程工作會執行什麼。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TaskStatus {
+    /// 沒有工作，或工作已停用：不會執行任何程式。
+    Inactive,
+    /// 執行目前這個執行檔。
+    ThisExe,
+    /// 以最高權限執行別的程式；無法判斷是哪一個時為 None（仍要提醒使用者）。
+    OtherExe(Option<String>),
+}
+
+/// 判斷工作會執行的是不是 `exe`（`task_command_path` 的格式）。Windows 路徑不分大小寫。
 /// 只看工作是否存在不夠：舊版留下的工作可能指向別的位置，登入時啟動的並不是本程式；
 /// 使用者也可能在工作排程器中停用了它。
-pub fn task_runs_exe(xml: &str, exe: &str) -> bool {
-    !task_disabled(xml) && task_command(xml).is_some_and(|c| c.to_lowercase() == exe.to_lowercase())
+pub fn task_status(xml: &str, exe: &str) -> TaskStatus {
+    if task_disabled(xml) {
+        return TaskStatus::Inactive;
+    }
+    match task_command(xml) {
+        Some(c) if c.to_lowercase() == exe.to_lowercase() => TaskStatus::ThisExe,
+        other => TaskStatus::OtherExe(other),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn task_runs_exe(xml: &str, exe: &str) -> bool {
+        task_status(xml, exe) == TaskStatus::ThisExe
+    }
 
     #[test]
     fn accepts_domain_and_user() {
@@ -299,6 +321,25 @@ mod tests {
         for settings in ["", "<Settings></Settings>"] {
             let xml = format!("{trigger}{settings}{}", xml_with(&exec(INSTALLED)));
             assert!(task_runs_exe(&xml, INSTALLED), "{xml}");
+        }
+    }
+
+    /// 仍會以最高權限執行別的程式時要能提醒使用者；已停用的不會執行，不需要提醒。
+    #[test]
+    fn task_status_reports_other_exe_only_while_it_would_run() {
+        let old = r"C:\Users\alice\AppData\Local\rdswitch\rdswitch.exe";
+        let xml = task_xml(old, r"PC\alice");
+        assert_eq!(
+            task_status(&xml, INSTALLED),
+            TaskStatus::OtherExe(Some(old.to_string()))
+        );
+        let disabled = "<Settings><Enabled>false</Enabled></Settings>";
+        assert_eq!(
+            task_status(&format!("{disabled}{}", xml_with(&exec(old))), INSTALLED),
+            TaskStatus::Inactive
+        );
+        for unknown in [String::new(), xml_with(&exec(""))] {
+            assert_eq!(task_status(&unknown, INSTALLED), TaskStatus::OtherExe(None));
         }
     }
 

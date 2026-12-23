@@ -1,6 +1,8 @@
 //! 平台設定適配層：所有「作業系統不同」的知識都集中在這個檔案，
 //! 其餘模組不得自行判斷作業系統。
 
+#[cfg(windows)]
+use crate::autostart::TaskStatus;
 use crate::elevate;
 use crate::i18n::{tr, trf};
 #[cfg(all(unix, not(target_os = "macos")))]
@@ -777,39 +779,68 @@ pub fn rustdesk_get_option(key: &str) -> Option<String> {
 #[cfg(windows)]
 const TASK_NAME: &str = "rdswitch";
 
+/// 同名的排程工作在登入時會執行什麼。工作存在但讀不到內容時視為「執行別的程式」：
+/// 無法確認就要提醒使用者，不可當成沒有工作。
+#[cfg(windows)]
+fn autostart_status() -> TaskStatus {
+    // 取不到自己的路徑時為空字串，不會與任何工作相符
+    let current = env::current_exe()
+        .and_then(std::fs::canonicalize)
+        .ok()
+        .and_then(|p| crate::autostart::task_command_path(&p))
+        .unwrap_or_default();
+    match registered_task_xml() {
+        Ok(Some(xml)) => crate::autostart::task_status(&xml, &current),
+        Ok(None) => TaskStatus::Inactive,
+        Err(e) => {
+            eprintln!("無法讀取開機排程的內容：{e}");
+            TaskStatus::OtherExe(None)
+        }
+    }
+}
+
 /// 開機排程是否會啟動「目前這個執行檔」。同名工作指向別處（例如舊版安裝在使用者可寫入的位置）、
 /// 已停用或無法確認時都視為未啟用；使用者重新啟用時會覆蓋掉舊的工作。
 #[cfg(windows)]
 pub fn autostart_enabled() -> bool {
-    let current = env::current_exe()
-        .and_then(std::fs::canonicalize)
-        .ok()
-        .and_then(|p| crate::autostart::task_command_path(&p));
-    match (current, registered_task_xml()) {
-        (Some(exe), Some(xml)) => crate::autostart::task_runs_exe(&xml, &exe),
-        _ => false,
+    autostart_status() == TaskStatus::ThisExe
+}
+
+/// 開機排程會以最高權限執行「別的程式」時，回傳要顯示給使用者看的路徑。
+/// 可用 `set_autostart(false)` 移除，不受本程式安裝位置的限制。
+#[cfg(windows)]
+pub fn foreign_autostart_task() -> Option<String> {
+    match autostart_status() {
+        TaskStatus::OtherExe(command) => {
+            Some(command.unwrap_or_else(|| tr("autostart.unknown_command")))
+        }
+        TaskStatus::Inactive | TaskStatus::ThisExe => None,
     }
 }
 
-/// 已登錄的工作定義；不存在或讀不到回傳 None。
+/// 已登錄的工作定義；不存在時為 `Ok(None)`，存在但讀不到或格式不符時為 `Err`。
 /// 直接讀工作排程器儲存的檔案：`schtasks /Query /XML` 的輸出會轉成主控台字碼頁，
 /// 路徑中該字碼頁沒有的字元會遺失，無法正確比對。
 #[cfg(windows)]
-fn registered_task_xml() -> Option<String> {
+fn registered_task_xml() -> Result<Option<String>, String> {
     use std::io::Read;
     /// 本程式的工作定義只有數 KB；超過上限的部分不讀，避免異常的大檔耗盡記憶體。
     const MAX_TASK_BYTES: u64 = 1024 * 1024;
-    let path = known_folder(&FOLDERID_SYSTEM)
-        .ok()?
+    let path = known_folder(&FOLDERID_SYSTEM)?
         .join("Tasks")
         .join(TASK_NAME);
+    let file = match std::fs::File::open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.to_string()),
+    };
     let mut bytes = vec![];
-    std::fs::File::open(path)
-        .ok()?
-        .take(MAX_TASK_BYTES)
+    file.take(MAX_TASK_BYTES)
         .read_to_end(&mut bytes)
-        .ok()?;
+        .map_err(|e| e.to_string())?;
     crate::autostart::decode_task_xml(&bytes)
+        .map(Some)
+        .ok_or_else(|| "unexpected task file format".to_string())
 }
 
 /// 同名的排程工作是否存在（不論它指向哪個執行檔）。

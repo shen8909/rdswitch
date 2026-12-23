@@ -98,6 +98,7 @@ const TABLE: &[(&str, [&str; 4])] = &[
     ("tray.official", ["官方預設", "RustDesk default", "官方默认", "公式デフォルト"]),
     ("tray.more", ["其他", "More", "其他", "その他"]),
     ("tray.autostart", ["開機自動啟動", "Start at login", "开机自动启动", "ログイン時に起動"]),
+    ("autostart.unknown_command", ["（無法讀取排程的內容）", "(the task could not be read)", "（无法读取计划任务的内容）", "（タスクの内容を読み取れません）"]),
     ("tray.open", ["開啟主視窗", "Open window", "打开主窗口", "ウィンドウを開く"]),
     ("tray.quit", ["結束", "Quit", "退出", "終了"]),
     ("tray.update", ["有新版本 {version}（點此開啟）", "Update available: {version} (click to open)", "有新版本 {version}（点此打开）", "新しいバージョン {version} があります（クリックで開く）"]),

@@ -92,6 +92,19 @@ fn autostart_enabled(app: &AppHandle) -> bool {
     }
 }
 
+/// 開機時會以最高權限執行「別的程式」的排程（例如舊版留下的），回傳它的路徑。
+/// 只有 Windows 使用最高權限的排程，其他平台沒有這個問題。
+fn foreign_autostart_task() -> Option<String> {
+    #[cfg(windows)]
+    {
+        platform::foreign_autostart_task()
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
 #[allow(unused_variables)]
 fn set_autostart_inner(app: &AppHandle, enabled: bool) -> Result<(), String> {
     #[cfg(windows)]
@@ -277,6 +290,8 @@ struct State {
     /// RustDesk 已安裝為系統服務，但這個平台不支援切換（macOS）；提升權限也無效。
     service_unsupported: bool,
     autostart: bool,
+    /// 同名的開機排程會以最高權限執行別的程式：它的路徑。前端據此顯示警告與移除按鈕。
+    autostart_foreign: Option<String>,
     /// 有效語言代碼（已解析 auto）與使用者的設定值（auto 或代碼）
     lang: &'static str,
     lang_setting: String,
@@ -358,6 +373,7 @@ fn get_state(app: AppHandle) -> Result<State, String> {
         needs_admin: warn == ServiceWarning::NeedsAdmin,
         service_unsupported: warn == ServiceWarning::Unsupported,
         autostart: autostart_enabled(&app),
+        autostart_foreign: foreign_autostart_task(),
         lang: i18n::get().code(),
         lang_setting: settings::load().language,
         version: app.package_info().version.to_string(),
