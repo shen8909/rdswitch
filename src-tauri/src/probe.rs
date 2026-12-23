@@ -7,6 +7,7 @@
 //!
 //! 限制：只涵蓋 ID 伺服器；中繼（21117）與 API 埠沒有檢查。
 
+use crate::validate;
 use serde::Serialize;
 use std::io::ErrorKind;
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs, UdpSocket};
@@ -21,6 +22,10 @@ pub const CODE_NO_REPLY: &str = "no_reply";
 pub const CODE_NOT_RUSTDESK: &str = "not_rustdesk";
 pub const CODE_FAILED: &str = "failed";
 pub const CODE_INTERNAL: &str = "internal";
+pub const CODE_INVALID: &str = "invalid";
+
+/// 一次最多檢查的伺服器數量。每個伺服器會用到數個執行緒與 socket，必須有上限。
+pub const MAX_SERVERS: usize = 128;
 
 /// RustDesk ID/Rendezvous 伺服器的預設埠（TCP 與 UDP 相同）。
 pub const DEFAULT_PORT: u16 = 21116;
@@ -42,6 +47,39 @@ pub struct Reach {
     pub udp_ok: bool,
     pub udp_ms: Option<u64>,
     pub udp_error: Option<String>,
+}
+
+impl Reach {
+    /// TCP 與 UDP 都以同一個錯誤代碼失敗。
+    fn failed(server: &str, code: &str) -> Self {
+        Self {
+            server: server.to_string(),
+            ok: false,
+            ms: None,
+            error: Some(code.into()),
+            udp_ok: false,
+            udp_ms: None,
+            udp_error: Some(code.into()),
+        }
+    }
+}
+
+/// 清單超過 `MAX_SERVERS`。
+#[derive(Debug, PartialEq, Eq)]
+pub struct TooManyServers;
+
+/// 整理前端送來的清單：略過空字串（Default）並去除重複；超過上限就整批拒絕，不做任何檢查。
+pub fn targets(servers: Vec<String>) -> Result<Vec<String>, TooManyServers> {
+    if servers.len() > MAX_SERVERS {
+        return Err(TooManyServers);
+    }
+    let mut uniq: Vec<String> = servers
+        .into_iter()
+        .filter(|s| !s.trim().is_empty())
+        .collect();
+    uniq.sort();
+    uniq.dedup();
+    Ok(uniq)
 }
 
 /// 拆出主機與埠；沒寫埠時用預設埠。支援 `host`、`host:port`、`[ipv6]:port`。
@@ -192,7 +230,13 @@ fn check_all_protocols(host: &str, port: u16, timeout: Duration) -> Reach {
 }
 
 /// 名稱解析沒有逾時機制，所以整個檢查放到獨立執行緒，整體以 `timeout` 加緩衝為上限。
+///
+/// 格式不合法的位址不做名稱解析也不連線，直接回報 `CODE_INVALID`；
+/// 只影響這一筆，其他伺服器照常檢查（目前設定可能是在 RustDesk 裡手動輸入的）。
 pub fn probe(server: &str, timeout: Duration) -> Reach {
+    if validate::host_port(server.trim()).is_err() {
+        return Reach::failed(server, CODE_INVALID);
+    }
     let (host, port) = split_host_port(server);
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
@@ -200,15 +244,7 @@ pub fn probe(server: &str, timeout: Duration) -> Reach {
     });
     let mut r = rx
         .recv_timeout(timeout + Duration::from_secs(1))
-        .unwrap_or_else(|_| Reach {
-            server: String::new(),
-            ok: false,
-            ms: None,
-            error: Some(CODE_TIMEOUT.into()),
-            udp_ok: false,
-            udp_ms: None,
-            udp_error: Some(CODE_TIMEOUT.into()),
-        });
+        .unwrap_or_else(|_| Reach::failed(server, CODE_TIMEOUT));
     r.server = server.to_string();
     r
 }
@@ -370,6 +406,57 @@ mod tests {
                 "{e:?}"
             );
         }
+    }
+
+    #[test]
+    fn targets_skips_blank_and_duplicates() {
+        let list = ["b.example.com", "", "  ", "a.example.com", "b.example.com"];
+        assert_eq!(
+            targets(list.map(String::from).to_vec()),
+            Ok(vec!["a.example.com".into(), "b.example.com".into()])
+        );
+    }
+
+    #[test]
+    fn targets_rejects_lists_over_the_limit() {
+        let list = |n: usize| (0..n).map(|i| format!("h{i}.example.com")).collect();
+        assert_eq!(targets(list(MAX_SERVERS)).unwrap().len(), MAX_SERVERS);
+        assert_eq!(targets(list(MAX_SERVERS + 1)), Err(TooManyServers));
+        // 上限看的是收到的筆數，重複或空白也算
+        assert_eq!(
+            targets(vec![String::new(); MAX_SERVERS + 1]),
+            Err(TooManyServers)
+        );
+    }
+
+    #[test]
+    fn invalid_addresses_are_reported_without_probing() {
+        let too_long = format!("{}.com", "a".repeat(300));
+        for bad in [
+            "http://192.0.2.1",
+            "host name",
+            "ho\nst",
+            "192.0.2.1:0",
+            "192.0.2.1:99999",
+            "-x",
+            &too_long,
+        ] {
+            let r = probe(bad, Duration::from_secs(3));
+            assert_eq!(r, Reach::failed(bad, CODE_INVALID));
+        }
+    }
+
+    #[test]
+    fn one_invalid_address_does_not_affect_the_others() {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let up = l.local_addr().unwrap().to_string();
+        let rs = probe_all(
+            vec!["bad host".into(), up.clone()],
+            Duration::from_millis(800),
+        );
+        assert_eq!(rs.len(), 2);
+        assert_eq!(rs[0].error.as_deref(), Some(CODE_INVALID));
+        assert!(rs[1].ok && rs[1].server == up);
     }
 
     #[test]

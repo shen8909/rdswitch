@@ -2,7 +2,11 @@
 //! 讓更新外掛實際走一遍「檢查 → 下載 → 驗證簽章」。不會安裝任何東西。
 //!
 //! 需要由 `tauri build` 產生並簽章的安裝檔，以及簽章金鑰與另一組不相干金鑰的公鑰檔（見環境變數）。
-//! 沒有設定環境變數時會直接略過（不算失敗），所以一般的 `cargo test` 不受影響。
+//! 這些測試標了 `#[ignore]`，一般的 `cargo test` 會顯示為 ignored。設定好環境變數後這樣執行：
+//!
+//!   cargo test --manifest-path src-tauri/Cargo.toml --test updater_e2e -- --ignored --nocapture
+//!
+//! 明確執行時若缺少必要的環境變數會直接失敗，不會假裝通過。
 //!
 //!   RDS_UPDATER_TEST_EXE        安裝檔路徑（旁邊要有 <安裝檔>.sig）
 //!   RDS_UPDATER_TEST_PUB        簽章用金鑰的公鑰檔（*.key.pub）
@@ -35,6 +39,10 @@ fn serve(server: tiny_http::Server, routes: Routes) {
 
 fn env_path(name: &str) -> Option<PathBuf> {
     std::env::var(name).ok().map(PathBuf::from)
+}
+
+fn required_path(name: &str) -> PathBuf {
+    env_path(name).unwrap_or_else(|| panic!("未設定環境變數 {name}（見本檔開頭的說明）"))
 }
 
 /// 以本機假伺服器發佈一份更新清單，並讓更新外掛實際「檢查」；回傳找到的更新。
@@ -97,17 +105,11 @@ fn fetch_update(
 }
 
 #[test]
+#[ignore = "需要簽章過的安裝檔與測試金鑰"]
 fn signed_update_is_verified_and_tampering_is_rejected() {
-    let (Some(exe), Some(pub_path), Some(other_pub_path)) = (
-        env_path("RDS_UPDATER_TEST_EXE"),
-        env_path("RDS_UPDATER_TEST_PUB"),
-        env_path("RDS_UPDATER_TEST_OTHER_PUB"),
-    ) else {
-        eprintln!(
-            "略過：未設定 RDS_UPDATER_TEST_EXE / RDS_UPDATER_TEST_PUB / RDS_UPDATER_TEST_OTHER_PUB"
-        );
-        return;
-    };
+    let exe = required_path("RDS_UPDATER_TEST_EXE");
+    let pub_path = required_path("RDS_UPDATER_TEST_PUB");
+    let other_pub_path = required_path("RDS_UPDATER_TEST_OTHER_PUB");
     let payload = std::fs::read(&exe).expect("讀取安裝檔");
     let sig = std::fs::read_to_string(format!("{}.sig", exe.display())).expect("讀取 .sig");
     let pubkey = std::fs::read_to_string(pub_path).expect("公鑰");
@@ -179,11 +181,9 @@ fn signed_update_is_verified_and_tampering_is_rejected() {
 /// 診斷用：確認「下載」這段傳輸本身可以運作。用一個很小的、沒有簽章的檔案：
 /// 傳輸成功的話，錯誤應該來自簽章驗證（而不是網路／解碼錯誤）。
 #[test]
+#[ignore = "需要測試金鑰的公鑰檔"]
 fn download_transport_works_with_a_small_payload() {
-    let Some(pub_path) = env_path("RDS_UPDATER_TEST_PUB") else {
-        eprintln!("略過：未設定 RDS_UPDATER_TEST_PUB");
-        return;
-    };
+    let pub_path = required_path("RDS_UPDATER_TEST_PUB");
     let pubkey = std::fs::read_to_string(pub_path).expect("公鑰");
     let tiny = b"not a real installer".to_vec();
     let (_app, update) = fetch_update(
@@ -206,14 +206,10 @@ fn download_transport_works_with_a_small_payload() {
 
 /// 完整的端到端：透過本機伺服器下載整個簽章過的安裝檔，驗證簽章，內容必須與原檔逐位元組相同。
 #[test]
+#[ignore = "需要簽章過的安裝檔與測試金鑰"]
 fn full_download_of_the_signed_installer_verifies() {
-    let (Some(exe), Some(pub_path)) = (
-        env_path("RDS_UPDATER_TEST_EXE"),
-        env_path("RDS_UPDATER_TEST_PUB"),
-    ) else {
-        eprintln!("略過：未設定 RDS_UPDATER_TEST_EXE / RDS_UPDATER_TEST_PUB");
-        return;
-    };
+    let exe = required_path("RDS_UPDATER_TEST_EXE");
+    let pub_path = required_path("RDS_UPDATER_TEST_PUB");
     let payload = std::fs::read(&exe).expect("讀取安裝檔");
     let sig = std::fs::read_to_string(format!("{}.sig", exe.display())).expect("讀取 .sig");
     let pubkey = std::fs::read_to_string(pub_path).expect("公鑰");
