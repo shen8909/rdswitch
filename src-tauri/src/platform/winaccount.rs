@@ -6,10 +6,11 @@
 //!    這是系統記錄的登入者，不受桌面上執行的程式影響。
 //! 2. 桌面 shell（檔案總管）的權杖。文件說明遠端桌面服務沒有執行時 WTS 查詢會失敗，
 //!    網域帳號離線時也可能無法由名稱查到 SID，這時才使用，避免誤擋同一個帳號。
+//!    已提升的 shell 不能代表登入者，由 `crate::account` 排除。
 
 use super::winlaunch::{self, LaunchError};
 use super::winproc;
-use crate::account::AccountSource;
+use crate::account::{AccountSource, Desktop};
 use std::io;
 use std::os::windows::io::{AsRawHandle, OwnedHandle};
 use std::ptr::{null, null_mut};
@@ -55,14 +56,18 @@ impl AccountSource for CurrentSession {
         user_sid(&session_account_name()?)
     }
 
-    fn desktop(&self) -> io::Result<Sid> {
+    fn desktop(&self) -> io::Result<Desktop<Sid>> {
         let shell = winlaunch::desktop_shell().map_err(|e| match e {
             LaunchError::Os(e) => e,
             LaunchError::NoDesktop | LaunchError::DesktopElevated => {
                 io::Error::new(io::ErrorKind::NotFound, "no desktop shell")
             }
         })?;
-        token_user(&shell.token()?)
+        let token = shell.token()?;
+        Ok(Desktop {
+            account: token_user(&token)?,
+            elevated: winproc::token_is_elevated(&token)?,
+        })
     }
 }
 
@@ -267,7 +272,7 @@ mod tests {
     #[test]
     fn desktop_shell_agrees_with_the_session() {
         match (CurrentSession.session(), CurrentSession.desktop()) {
-            (Ok(session), Ok(desktop)) => assert_eq!(session, desktop),
+            (Ok(session), Ok(desktop)) => assert_eq!(session, desktop.account),
             (session, desktop) => eprintln!("略過：{:?} {:?}", session.err(), desktop.err()),
         }
     }

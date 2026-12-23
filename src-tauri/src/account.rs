@@ -16,7 +16,30 @@ pub trait AccountSource {
     /// 登入這個工作階段的帳號。
     fn session(&self) -> io::Result<Self::Id>;
     /// 桌面 shell 使用的帳號；只在 `session` 查不到時使用。
-    fn desktop(&self) -> io::Result<Self::Id>;
+    fn desktop(&self) -> io::Result<Desktop<Self::Id>>;
+}
+
+/// 桌面 shell（檔案總管）的帳號與權限。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Desktop<Id> {
+    pub account: Id,
+    pub elevated: bool,
+}
+
+impl<Id> Desktop<Id> {
+    /// 可以代表登入者的帳號。
+    ///
+    /// 登入時由系統啟動的檔案總管是一般權限。已提升的檔案總管可能是有人在 UAC 輸入另一個
+    /// 管理員之後，由已提升的程式重新啟動的，它的帳號就是那個管理員：拿來比對會把別人當成
+    /// 登入者。停用 UAC 或以內建 Administrator 登入時，桌面本來就是已提升的，和前一種情況
+    /// 無法分辨，所以同樣不採用；這只影響連工作階段紀錄都查不到的時候。
+    fn signed_in(self) -> io::Result<Id> {
+        if self.elevated {
+            Err(io::Error::other("the desktop shell is elevated"))
+        } else {
+            Ok(self.account)
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -36,6 +59,7 @@ pub fn relation<S: AccountSource>(source: &S) -> Relation {
     let session = source.session().or_else(|session_error| {
         source
             .desktop()
+            .and_then(Desktop::signed_in)
             .map_err(|e| format!("session account: {session_error}; desktop account: {e}"))
     });
     match session {
@@ -137,6 +161,7 @@ mod tests {
         process: Option<u32>,
         session: Option<u32>,
         desktop: Option<u32>,
+        elevated_desktop: bool,
     }
 
     fn answer(id: Option<u32>, what: &str) -> io::Result<u32> {
@@ -151,8 +176,11 @@ mod tests {
         fn session(&self) -> io::Result<u32> {
             answer(self.session, "session")
         }
-        fn desktop(&self) -> io::Result<u32> {
-            answer(self.desktop, "desktop")
+        fn desktop(&self) -> io::Result<Desktop<u32>> {
+            Ok(Desktop {
+                account: answer(self.desktop, "desktop")?,
+                elevated: self.elevated_desktop,
+            })
         }
     }
 
@@ -164,6 +192,7 @@ mod tests {
             process,
             session,
             desktop,
+            elevated_desktop: false,
         })
     }
 
@@ -195,6 +224,25 @@ mod tests {
     fn session_record_wins_over_the_desktop() {
         assert_eq!(check(B, A, B), Relation::Other);
         assert_eq!(check(A, A, B), Relation::Same);
+    }
+
+    /// 已提升的檔案總管可能屬於 UAC 輸入的那個管理員：不論它是誰，都不能當成登入者。
+    #[test]
+    fn elevated_desktop_does_not_identify_the_user() {
+        for desktop in [A, B] {
+            let mut source = Fake {
+                process: B,
+                session: None,
+                desktop,
+                elevated_desktop: true,
+            };
+            let r = relation(&source);
+            assert!(matches!(r, Relation::Unknown(_)), "{r:?}");
+            assert_eq!(r.issue(true), Some(Issue::Unknown));
+            // 工作階段紀錄查得到時不需要桌面，不受影響
+            source.session = B;
+            assert_eq!(relation(&source), Relation::Same);
+        }
     }
 
     /// 查不到就不能當成相同；只有已提升（或無法確定）時才限制，一般權限下不影響使用。
