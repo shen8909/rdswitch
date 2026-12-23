@@ -25,6 +25,8 @@ use crate::switch;
 const ROLLBACK: &str = "__RDSWITCH_ROLLBACK__";
 /// 讀回的值不符：後面接選項的編號，下一行是讀回的值。
 const MISMATCH: &str = "__RDSWITCH_MISMATCH__";
+/// RustDesk 回報設定已停用時，腳本印到 stderr 的一行。
+const DISABLED_NOTE: &str = "rdswitch: RustDesk settings are disabled";
 
 /// 以單引號包住字串給 POSIX shell；字串內的單引號寫成 `'\''`。
 pub fn sh_quote(s: &str) -> String {
@@ -89,8 +91,8 @@ fn prelude(root_home: &str) -> String {
 /// 最後逐項讀回比對。原值讀不到就中止（未做變更）；開始變更之後任何一步失敗，
 /// 由 EXIT trap 還原所有選項並讀回確認（讀不到也算還原失敗）；還原期間忽略中斷訊號。
 ///
-/// `rds_get <名稱>`：讀取一個選項；原始輸出必須恰為一行（規則同 `switch::single_line`），
-/// 否則視為讀不到。`$(...)` 會去掉所有行尾，分不出「空值」「零輸出」與「雜訊加空值」，
+/// `rds_get <名稱>`：讀取一個選項；原始輸出必須恰為一行，且不是「設定已停用」的訊息
+/// （規則同 `switch::parse_reading`），否則視為讀不到。`$(...)` 會去掉所有行尾，分不出「空值」「零輸出」與「雜訊加空值」，
 /// 因此在輸出後面補一個 `x` 保留行尾，再自行檢查。
 pub fn build_script(plan: &Plan) -> Result<String, String> {
     let bad = || tr("err.elevate_bad_input");
@@ -106,7 +108,9 @@ pub fn build_script(plan: &Plan) -> Result<String, String> {
         parts.push(format!("rds_dump {i} {}", sh_quote(src)));
     }
     parts.push(format!(
-        r#"nl=$(printf '\nx'); nl=${{nl%x}}; rds_get() {{ v=$({exe} --option "$1" && printf x) || exit 1; case "$v" in *"${{nl}}x") v=${{v%"${{nl}}x"}};; *) v=$nl;; esac; case "$v" in *"$nl"*) echo "rdswitch: unexpected output for $1" >&2; exit 1;; esac; printf '%s\n' "$v"; }}"#
+        r#"nl=$(printf '\nx'); nl=${{nl%x}}; rds_get() {{ v=$({exe} --option "$1" && printf x) || exit 1; case "$v" in *"${{nl}}x") v=${{v%"${{nl}}x"}};; *) v=$nl;; esac; case "$v" in *"$nl"*) echo "rdswitch: unexpected output for $1" >&2; exit 1;; esac; if [ "$v" = {disabled} ]; then echo {note} >&2; exit 1; fi; printf '%s\n' "$v"; }}"#,
+        disabled = sh_quote(switch::SETTINGS_DISABLED),
+        note = sh_quote(DISABLED_NOTE),
     ));
     let (mut snapshot, mut set, mut check) = (Vec::new(), Vec::new(), Vec::new());
     let (mut undo, mut undo_check) = (Vec::new(), Vec::new());
@@ -180,6 +184,7 @@ pub fn describe_failure(f: &Failure, changes: &[(&str, &str)]) -> String {
     let mismatch = parse_mismatch(f.stdout).and_then(|(i, now)| Some((changes.get(i)?, now)));
     let cause = match mismatch {
         Some(((key, expected), now)) => switch::mismatch(key, now, expected),
+        None if f.stderr.lines().any(|l| l == DISABLED_NOTE) => tr("err.settings_disabled"),
         None => trf(
             "err.elevate_failed",
             &[("err", f.stderr.trim()), ("status", f.status)],
@@ -425,7 +430,7 @@ mod tests {
         /// XDG_CONFIG_HOME、PATH 與工作目錄。`plan/` 內的檔案控制失敗情境：
         /// `fail-<第幾次寫入>` 讓那次寫入失敗、`ignore` 列出寫了也不生效的「名稱=值」、
         /// `noisy` 列出讀取時會先多印一行的選項名稱、`mute` 列出讀取時完全沒有輸出的選項名稱
-        /// （寫入次數達到 `mute-after` 之後才生效）、`kill-<第幾次寫入>` 讓那次寫入時對腳本送出 TERM。
+        /// （寫入次數達到 `mute-after` 之後才生效）、`disabled` 內是寫入幾次之後設定被停用、`kill-<第幾次寫入>` 讓那次寫入時對腳本送出 TERM。
         fn new(tag: &str) -> Self {
             use std::os::unix::fs::PermissionsExt;
             let dir = std::env::temp_dir().join(format!("rds-elev-{tag}-{}", std::process::id()));
@@ -442,6 +447,10 @@ mod tests {
             let body = r#"#!/bin/sh
 D=@DIR@
 : > "$D/RAN"
+if [ -e "$D/plan/disabled" ]; then
+  n=0; if [ -e "$D/plan/count" ]; then n=$(wc -l < "$D/plan/count"); fi
+  if [ "$n" -ge "$(cat "$D/plan/disabled")" ]; then echo "Settings are disabled!"; exit 0; fi
+fi
 if [ $# -eq 2 ]; then
   if grep -qxF "$2" "$D/plan/noisy" 2>/dev/null; then echo noise; fi
   if grep -qxF "$2" "$D/plan/mute" 2>/dev/null; then
@@ -681,6 +690,23 @@ printf '%s\n' "$3" > "$D/state/$2"
         // 其餘選項仍然還原
         assert_eq!(sb.state()[0], NEW[0].1);
         assert_eq!(sb.state()[1..], values(&OLD)[1..]);
+    }
+
+    /// 設定已停用（輸出剛好一行、結束碼 0）：不可當成原值；不做變更並說明原因。
+    #[cfg(unix)]
+    #[test]
+    fn real_shell_disabled_settings_are_not_taken_as_a_value() {
+        let sb = ShellSandbox::new("disabled");
+        sb.plan("disabled", "0");
+        assert_eq!(sb.run_failing(), tr("err.settings_disabled"));
+        assert_eq!(sb.state(), values(&OLD));
+
+        // 寫入兩次之後才停用：說明原因，而且不可聲稱已還原
+        let sb = ShellSandbox::new("disabled-later");
+        sb.plan("disabled", "2");
+        let msg = sb.run_failing();
+        assert!(msg.starts_with("切換失敗，而且無法完全還原"), "{msg}");
+        assert!(msg.contains(&tr("err.settings_disabled")), "{msg}");
     }
 
     /// 還原後讀不到值：即使原值是空字串，也不可當成「讀到空值、已還原」。

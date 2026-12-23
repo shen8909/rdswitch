@@ -4,35 +4,75 @@
 //! 因此四個欄位要當成一個整體處理。選項的讀寫由呼叫端注入（`OptionStore`），
 //! 可以用假資料測試每一種失敗的時機。
 
-use crate::i18n::trf;
+use crate::i18n::{tr, trf};
 
 /// 一組（選項名稱, 值）；空字串代表官方預設。
 pub type Options<'a> = [(&'a str, &'a str)];
 
+/// RustDesk 的設定被停用時，`--option` 不論讀寫都只輸出這一行，而且結束碼仍是 0。
+pub const SETTINGS_DISABLED: &str = "Settings are disabled!";
+
+/// 讀不到選項的原因。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReadError {
+    /// RustDesk 的設定已被停用。
+    Disabled,
+    /// 其他原因：無法執行、權限不足、輸出不是恰好一行等。
+    Unreadable,
+}
+
+impl ReadError {
+    /// 給使用者看的訊息；`fallback` 是一般讀取失敗時的訊息鍵（帶 `{key}`）。
+    fn message(self, fallback: &str, key: &str) -> String {
+        match self {
+            Self::Disabled => tr("err.settings_disabled"),
+            Self::Unreadable => trf(fallback, &[("key", key)]),
+        }
+    }
+}
+
 /// 讀寫執行中的 RustDesk 選項。
 pub trait OptionStore {
-    /// 讀不到時回傳 None（不可用空字串代替，空字串是合法的值）。
-    fn get(&self, key: &str) -> Option<String>;
+    /// 讀不到時回傳錯誤（不可用空字串代替，空字串是合法的值）。
+    fn get(&self, key: &str) -> Result<String, ReadError>;
     fn set(&self, key: &str, value: &str) -> Result<(), String>;
 }
 
-/// 解析 `rustdesk --option <名稱>` 的原始輸出：必須恰為一行，且以換行結尾。
+/// 從 `rustdesk --option <名稱>` 的原始輸出取得選項的值（規則見 `single_line`）。
+/// 「設定已停用」的訊息剛好也是一行，不可當成值。
+pub fn parse_reading(stdout: &[u8]) -> Result<&str, ReadError> {
+    match single_line(stdout) {
+        Some(SETTINGS_DISABLED) => Err(ReadError::Disabled),
+        Some(value) => Ok(value),
+        None => Err(ReadError::Unreadable),
+    }
+}
+
+/// 輸出中是否有「設定已停用」的訊息（寫入選項時用；寫入成功時 RustDesk 不輸出內容）。
+pub fn reports_disabled(output: &str) -> bool {
+    output.lines().any(|l| l.trim() == SETTINGS_DISABLED)
+}
+
+/// 取出原始輸出的內容：必須恰為一行，且以換行結尾。
 /// RustDesk 以 println 輸出值，空值是「一個空行」；完全沒有輸出、多於一行（混入其他訊息）
 /// 或內含控制字元都視為讀不到。不可用 trim：空值前面若多一行雜訊，會把雜訊當成值，
 /// 還原時就寫回錯誤的設定。
-pub fn single_line(stdout: &[u8]) -> Option<&str> {
+fn single_line(stdout: &[u8]) -> Option<&str> {
     let line = std::str::from_utf8(stdout).ok()?.strip_suffix('\n')?;
     let line = line.strip_suffix('\r').unwrap_or(line);
     (!line.chars().any(char::is_control)).then_some(line)
 }
 
 /// 逐項比對讀回的值，回傳第一個不符（或讀不到）的錯誤訊息。
-pub fn verify(expected: &Options, get: impl Fn(&str) -> Option<String>) -> Result<(), String> {
+pub fn verify(
+    expected: &Options,
+    get: impl Fn(&str) -> Result<String, ReadError>,
+) -> Result<(), String> {
     for (key, want) in expected {
         match get(key) {
-            Some(now) if now == *want => {}
-            Some(now) => return Err(mismatch(key, &now, want)),
-            None => return Err(trf("err.option_unreadable", &[("key", key)])),
+            Ok(now) if now == *want => {}
+            Ok(now) => return Err(mismatch(key, &now, want)),
+            Err(e) => return Err(e.message("err.option_unreadable", key)),
         }
     }
     Ok(())
@@ -78,7 +118,7 @@ pub fn switch(store: &dyn OptionStore, target: &Options) -> Result<(), String> {
             store
                 .get(key)
                 .map(|v| (*key, v))
-                .ok_or_else(|| trf("err.snapshot_failed", &[("key", key)]))
+                .map_err(|e| e.message("err.snapshot_failed", key))
         })
         .collect::<Result<Vec<_>, _>>()?;
     write_all(store, target, false).map_err(|cause| {
@@ -107,6 +147,8 @@ mod tests {
         sets: Cell<usize>,
         fail_sets: Vec<usize>,
         unreadable: Option<&'static str>,
+        /// 寫入幾次之後設定被停用：讀不到，寫入也不生效。
+        disabled_after: Option<usize>,
         /// 這個選項寫入新值時回報成功但沒有生效。
         ignores: Option<(&'static str, &'static str)>,
     }
@@ -120,6 +162,10 @@ mod tests {
             f
         }
 
+        fn disabled(&self) -> bool {
+            self.disabled_after.is_some_and(|n| self.sets.get() >= n)
+        }
+
         fn now(&self) -> Vec<String> {
             KEYS.iter()
                 .map(|k| self.values.borrow()[*k].clone())
@@ -128,11 +174,20 @@ mod tests {
     }
 
     impl OptionStore for Fake {
-        fn get(&self, key: &str) -> Option<String> {
-            (self.unreadable != Some(key)).then(|| self.values.borrow()[key].clone())
+        fn get(&self, key: &str) -> Result<String, ReadError> {
+            if self.disabled() {
+                return Err(ReadError::Disabled);
+            }
+            if self.unreadable == Some(key) {
+                return Err(ReadError::Unreadable);
+            }
+            Ok(self.values.borrow()[key].clone())
         }
 
         fn set(&self, key: &str, value: &str) -> Result<(), String> {
+            if self.disabled() {
+                return Err(tr("err.settings_disabled"));
+            }
             self.sets.set(self.sets.get() + 1);
             if self.fail_sets.contains(&self.sets.get()) {
                 return Err(format!("set #{} failed", self.sets.get()));
@@ -203,6 +258,45 @@ mod tests {
         }
     }
 
+    /// 設定已停用：不做任何變更，並說明原因（不是籠統的「讀不到」）。
+    #[test]
+    fn disabled_settings_cancel_the_switch_with_an_explanation() {
+        let f = Fake {
+            disabled_after: Some(0),
+            ..Fake::with(OLD)
+        };
+        assert_eq!(
+            switch(&f, &target()).unwrap_err(),
+            tr("err.settings_disabled")
+        );
+        assert_eq!(f.sets.get(), 0);
+        assert_eq!(f.now(), OLD);
+        // 切換途中才被停用：還原也做不到，必須如實回報
+        let f = Fake {
+            disabled_after: Some(2),
+            ..Fake::with(OLD)
+        };
+        let reason = tr("err.settings_disabled");
+        assert_eq!(
+            switch(&f, &target()).unwrap_err(),
+            with_rollback(&reason, Err(reason.clone()))
+        );
+    }
+
+    #[test]
+    fn disabled_notice_is_never_a_value() {
+        use ReadError::{Disabled, Unreadable};
+        assert_eq!(parse_reading(b"Settings are disabled!\n"), Err(Disabled));
+        assert_eq!(parse_reading(b"Settings are disabled!\r\n"), Err(Disabled));
+        assert_eq!(parse_reading(b"\n"), Ok(""));
+        assert_eq!(parse_reading(b"h:1\n"), Ok("h:1"));
+        assert_eq!(parse_reading(b""), Err(Unreadable));
+        assert_eq!(parse_reading(b"noise\n\n"), Err(Unreadable));
+        assert!(reports_disabled("x\r\nSettings are disabled!\r\n"));
+        assert!(!reports_disabled(""));
+        assert!(!reports_disabled("other\n"));
+    }
+
     #[test]
     fn failed_rollback_is_reported_and_still_restores_the_rest() {
         // 第 2 次寫入失敗；還原時（第 3 次起）第一個選項也失敗
@@ -243,8 +337,8 @@ mod tests {
 
     #[test]
     fn verify_treats_unreadable_as_failure() {
-        assert!(verify(&[("key", "")], |_| Some(String::new())).is_ok());
-        assert!(verify(&[("key", "")], |_| None).is_err());
-        assert!(verify(&[("key", "a")], |_| Some("b".into())).is_err());
+        assert!(verify(&[("key", "")], |_| Ok(String::new())).is_ok());
+        assert!(verify(&[("key", "")], |_| Err(ReadError::Unreadable)).is_err());
+        assert!(verify(&[("key", "a")], |_| Ok("b".into())).is_err());
     }
 }

@@ -3,7 +3,7 @@
 
 use crate::elevate;
 use crate::i18n::{tr, trf};
-use crate::switch;
+use crate::switch::{self, ReadError};
 #[cfg(all(unix, not(target_os = "macos")))]
 use crate::trust;
 use std::env;
@@ -586,6 +586,9 @@ pub fn rustdesk_set_option(exe: &std::path::Path, key: &str, value: &str) -> Res
     if text.to_lowercase().contains(NEED_ADMIN_MSG) {
         return Err(tr("err.rustdesk_needs_admin"));
     }
+    if switch::reports_disabled(&text) {
+        return Err(tr("err.settings_disabled")); // 結束碼仍是 0，但設定沒有生效
+    }
     if !out.status.success() {
         return Err(trf(
             "err.option_failed",
@@ -671,18 +674,21 @@ pub fn rustdesk_set_options_elevated(
     Ok(elevate::parse_dumps(&stdout, dumps.len()))
 }
 
-/// 向執行中的 RustDesk 詢問某個 option 目前的值；讀不到（權限或輸出被吞）回傳 None。
-pub fn rustdesk_get_option(key: &str) -> Option<String> {
-    let exe = rustdesk_exe().ok()?;
+/// 向執行中的 RustDesk 詢問某個 option 目前的值；讀不到（權限、輸出異常、設定已停用）回傳原因。
+pub fn rustdesk_get_option(key: &str) -> Result<String, ReadError> {
+    let exe = rustdesk_exe().map_err(|_| ReadError::Unreadable)?;
     let out = command(&exe.to_string_lossy())
         .args(["--option", key])
         .output()
-        .ok()?;
+        .map_err(|_| ReadError::Unreadable)?;
     if !out.status.success() {
-        return None;
+        return Err(ReadError::Unreadable);
     }
-    let text = switch::single_line(&out.stdout)?;
-    (!text.to_lowercase().contains(NEED_ADMIN_MSG)).then(|| text.to_string())
+    let text = switch::parse_reading(&out.stdout)?;
+    if text.to_lowercase().contains(NEED_ADMIN_MSG) {
+        return Err(ReadError::Unreadable);
+    }
+    Ok(text.to_string())
 }
 
 // ---- 開機自動啟動 ----

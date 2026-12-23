@@ -9,7 +9,7 @@ use crate::atomicfile::AtomicWriter;
 use crate::backup;
 use crate::i18n::{path_error, tr, trf};
 use crate::platform::{self, CONFIG_NAME};
-use crate::switch::{self, OptionStore};
+use crate::switch::{self, OptionStore, ReadError};
 use crate::tomledit::{self, Change};
 use crate::validate::{self, Invalid};
 use serde::{Deserialize, Serialize};
@@ -310,7 +310,7 @@ fn user_config() -> PathBuf {
 /// （設定檔可能與記憶體不一致）；任何一欄問不到就整組改用設定檔，不混用兩種來源。
 pub fn current() -> Profile {
     if platform::service_installed() && platform::is_elevated() {
-        if let Some(p) = Profile::from_options(platform::rustdesk_get_option) {
+        if let Some(p) = Profile::from_options(|k| platform::rustdesk_get_option(k).ok()) {
             return p;
         }
     }
@@ -379,7 +379,7 @@ struct ServiceOptions<'a> {
 }
 
 impl OptionStore for ServiceOptions<'_> {
-    fn get(&self, key: &str) -> Option<String> {
+    fn get(&self, key: &str) -> Result<String, ReadError> {
         platform::rustdesk_get_option(key)
     }
 
@@ -509,7 +509,7 @@ fn verify_written(cfg: &Path, p: &Profile, strict: bool) -> Result<(), String> {
     let now = tomledit::get_options(&String::from_utf8_lossy(&data));
     // 檔案中沒有這個選項 = 官方預設（空字串）
     switch::verify(&p.options(), |k| {
-        Some(now.get(k).cloned().unwrap_or_default())
+        Ok(now.get(k).cloned().unwrap_or_default())
     })
 }
 

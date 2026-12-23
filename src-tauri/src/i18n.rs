@@ -305,6 +305,15 @@ const TABLE: &[(&str, [&str; 4])] = &[
         ],
     ),
     (
+        "err.settings_disabled",
+        [
+            "RustDesk 的設定已被停用，無法讀取或變更伺服器設定。這通常是客製版 RustDesk 或管理者的限制，請洽提供或管理這套 RustDesk 的人員",
+            "RustDesk's settings are disabled, so the server settings cannot be read or changed. This is usually a restriction set by a customized RustDesk build or an administrator; please contact whoever provides or manages this RustDesk",
+            "RustDesk 的设置已被停用，无法读取或更改服务器设置。这通常是定制版 RustDesk 或管理员的限制，请联系提供或管理这套 RustDesk 的人员",
+            "RustDesk の設定が無効化されているため、サーバー設定の読み取りや変更ができません。通常はカスタム版 RustDesk または管理者による制限です。この RustDesk の提供元または管理者にお問い合わせください",
+        ],
+    ),
+    (
         "err.snapshot_failed",
         [
             "無法讀取 RustDesk 目前的 {key}，已取消切換（未做任何變更）",
