@@ -34,6 +34,29 @@ pub trait AppLog {
 /// 操作紀錄。
 pub trait AuditLog {
     fn audit(&self, action: &str, target: &str, result: Outcome);
+
+    /// 以指定帳號記錄：事後補記時，執行本程式的未必是當初操作的人。
+    fn audit_as(&self, account: &str, action: &str, target: &str, result: Outcome);
+
+    /// 讓已寫出的紀錄落盤；行程即將結束或重啟時呼叫。
+    fn sync(&self);
+}
+
+/// 全域 logger 的操作紀錄介面，供需要注入 `AuditLog` 的呼叫端使用。
+pub struct Global;
+
+impl AuditLog for Global {
+    fn audit(&self, action: &str, target: &str, result: Outcome) {
+        audit(action, target, result);
+    }
+
+    fn audit_as(&self, account: &str, action: &str, target: &str, result: Outcome) {
+        with_logger(|l| l.audit_as(account, action, target, result));
+    }
+
+    fn sync(&self) {
+        with_logger(|l| l.sync());
+    }
 }
 
 /// 把紀錄格式化後交給輸出端的 logger。
@@ -90,15 +113,27 @@ impl AppLog for Logger {
 
 impl AuditLog for Logger {
     fn audit(&self, action: &str, target: &str, result: Outcome) {
+        self.audit_as(&self.account, action, target, result);
+    }
+
+    fn audit_as(&self, account: &str, action: &str, target: &str, result: Outcome) {
         let line = record::audit_line(
             (self.clock)(),
             &self.correlation_id(),
-            &self.account,
+            account,
             action,
             target,
             result,
         );
         Self::emit(self.audit.as_ref(), line);
+    }
+
+    fn sync(&self) {
+        for sink in [&self.audit, &self.app] {
+            if let Err(e) = sink.sync() {
+                warn_stderr(&format!("sync failed: {e}"));
+            }
+        }
     }
 }
 
@@ -109,6 +144,10 @@ struct NullSink;
 
 impl LineSink for NullSink {
     fn write_line(&self, _line: &str) -> io::Result<()> {
+        Ok(())
+    }
+
+    fn sync(&self) -> io::Result<()> {
         Ok(())
     }
 }
@@ -184,6 +223,8 @@ static LOGGER: LazyLock<Logger> = LazyLock::new(|| {
 thread_local! {
     static CORRELATION: RefCell<Option<String>> = const { RefCell::new(None) };
     static IN_LOGGER: Cell<bool> = const { Cell::new(false) };
+    /// 本執行緒最近一筆「開始」紀錄的（動作, correlation ID）。
+    static STARTED: RefCell<Option<(String, String)>> = const { RefCell::new(None) };
 }
 
 /// 取用全域 logger。寫日誌途中又要寫日誌（例如 logger 內部 panic 觸發 hook）時直接略過，
@@ -232,7 +273,26 @@ impl OnChange {
 }
 
 pub fn audit(action: &str, target: &str, result: Outcome) {
+    if result == Outcome::Started {
+        let started = current_id().map(|id| (action.to_string(), id));
+        STARTED.with(|s| *s.borrow_mut() = started);
+    }
     with_logger(|l| l.audit(action, target, result));
+}
+
+/// 本執行緒目前範圍的 correlation ID。
+pub fn current_id() -> Option<String> {
+    CORRELATION.with(|c| c.borrow().clone())
+}
+
+/// 取走本執行緒剛記下的 `action`「開始」紀錄的 correlation ID，讓結果紀錄沿用。
+/// 必須與記「開始」的地方在同一執行緒，且中間沒有讓出執行權（`await`）。
+pub fn take_started(action: &str) -> Option<String> {
+    STARTED.with(|s| {
+        s.borrow_mut()
+            .take_if(|(started, _)| started == action)
+            .map(|(_, id)| id)
+    })
 }
 
 /// 產生 16 位十六進位的 correlation ID。
@@ -331,12 +391,21 @@ mod tests {
             self.0.lock().unwrap().push(line.to_string());
             Ok(())
         }
+
+        fn sync(&self) -> io::Result<()> {
+            self.0.lock().unwrap().push("sync".into());
+            Ok(())
+        }
     }
 
     struct Broken;
 
     impl LineSink for Broken {
         fn write_line(&self, _line: &str) -> io::Result<()> {
+            Err(io::Error::other("disk full"))
+        }
+
+        fn sync(&self) -> io::Result<()> {
             Err(io::Error::other("disk full"))
         }
     }
@@ -390,6 +459,33 @@ mod tests {
         let l = logger(Broken, Broken);
         l.log(Level::Error, "m", "x", None);
         l.audit("a", "b", Outcome::Success);
+        l.sync();
+    }
+
+    #[test]
+    fn syncing_reaches_both_sinks() {
+        let (app, audit) = (Memory::default(), Memory::default());
+        logger(app.clone(), audit.clone()).sync();
+        assert_eq!(*app.0.lock().unwrap(), ["sync"]);
+        assert_eq!(*audit.0.lock().unwrap(), ["sync"]);
+    }
+
+    #[test]
+    fn the_id_of_a_started_record_can_be_taken_over_once() {
+        in_scope("op-7", || audit("a", "t", Outcome::Started));
+        assert_eq!(take_started("other"), None);
+        assert_eq!(take_started("a").as_deref(), Some("op-7"));
+        assert_eq!(take_started("a"), None);
+    }
+
+    #[test]
+    fn a_record_can_name_another_account() {
+        let audit = Memory::default();
+        let l = logger(NullSink, audit.clone());
+        l.audit_as("PC\\other", "a", "t", Outcome::Unknown);
+        let lines = audit.0.lock().unwrap();
+        assert_eq!(field(&lines[0], "account"), "PC\\other");
+        assert_eq!(field(&lines[0], "result"), "unknown");
     }
 
     #[test]

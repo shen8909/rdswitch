@@ -31,6 +31,8 @@ pub enum Outcome {
     Started,
     Success,
     Failure,
+    /// 事後無法判定成敗。
+    Unknown,
 }
 
 /// 控制字元、行分隔字元與雙向文字控制碼：會偽造新行或讓檢視畫面誤導人。
