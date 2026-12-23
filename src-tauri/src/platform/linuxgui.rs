@@ -3,6 +3,10 @@
 //! AppImage 執行時會把內容掛載到暫時的目錄，行程的執行檔路徑在結束後就消失，
 //! 而且通常不在 PATH 中；要重新啟動必須執行 AppImage 檔案本身（環境變數 APPIMAGE）。
 //!
+//! 執行檔與環境變數都由行程的擁有者決定，可以偽造。同一個使用者之間不構成問題，
+//! 但本程式以 root 執行時採信它們，等於讓別人決定 root 要執行什麼，因此 root 一律
+//! 只執行通過信任檢查的 RustDesk（見 trust.rs），沒有就不重新啟動。
+//!
 //! 除了讀取 /proc 的部分，其餘不依賴 Linux，所有平台都編譯以便測試。
 
 use std::path::{Path, PathBuf};
@@ -45,6 +49,7 @@ fn restart_command_line(exe: &Path, environ: &[u8], cmdline: &[u8]) -> Option<St
 }
 
 /// 查出行程實際的啟動位置；讀不到（行程剛結束、權限不足）時沿用 `pgrep` 的命令列。
+/// 結果可由行程的擁有者偽造，以 root 執行時不可使用。
 #[cfg(all(unix, not(target_os = "macos")))]
 pub fn resolve_command_line(pid: &str, pgrep_cmd: String) -> String {
     let resolve = || {
@@ -86,9 +91,29 @@ fn spawn_reaped(mut command: Command) -> std::io::Result<u32> {
     Ok(pid)
 }
 
-/// 重新啟動 GUI。`original_exes` 是關閉前各行程的執行檔。
-pub fn start(original_exes: impl IntoIterator<Item = String>, tray: bool) -> Result<(), String> {
-    let mut command = Command::new(program_to_start(original_exes));
+/// 尋找通過信任檢查的 RustDesk 執行檔。
+type FindTrustedExe<'a> = &'a dyn Fn() -> Result<PathBuf, String>;
+
+/// 決定要執行的檔案。有 `trusted_only`（以 root 執行）時只用它的結果，
+/// 失敗就回傳錯誤，不退回原本的執行檔或 PATH。
+fn choose_program(
+    original_exes: impl IntoIterator<Item = String>,
+    trusted_only: Option<FindTrustedExe>,
+) -> Result<PathBuf, String> {
+    match trusted_only {
+        Some(find) => find(),
+        None => Ok(program_to_start(original_exes)),
+    }
+}
+
+/// 重新啟動 GUI。`original_exes` 是關閉前各行程的執行檔；
+/// 以 root 執行時必須提供 `trusted_only`，此時不使用 `original_exes`。
+pub fn start(
+    original_exes: impl IntoIterator<Item = String>,
+    tray: bool,
+    trusted_only: Option<FindTrustedExe>,
+) -> Result<(), String> {
+    let mut command = Command::new(choose_program(original_exes, trusted_only)?);
     if tray {
         command.arg("--tray");
     }
@@ -161,6 +186,27 @@ mod tests {
                 Path::new(FALLBACK_PROGRAM)
             );
         }
+    }
+
+    /// 以 root 執行時，原本的執行檔即使存在也不可採用；找不到可信的就拒絕，不退回 PATH。
+    #[test]
+    fn root_only_starts_the_trusted_exe() {
+        let forged = std::env::current_exe().unwrap();
+        let forged = || [forged.to_str().unwrap().to_string()];
+        let trusted = || Ok(PathBuf::from("/usr/bin/rustdesk"));
+        let untrusted = || Err("untrusted".to_string());
+        assert_eq!(
+            choose_program(forged(), Some(&trusted)),
+            Ok(PathBuf::from("/usr/bin/rustdesk"))
+        );
+        assert_eq!(
+            choose_program(forged(), Some(&untrusted)),
+            Err("untrusted".to_string())
+        );
+        assert_eq!(
+            start(forged(), false, Some(&untrusted)),
+            Err("untrusted".to_string())
+        );
     }
 
     #[test]

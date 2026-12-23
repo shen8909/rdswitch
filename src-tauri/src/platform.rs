@@ -219,13 +219,45 @@ fn parse_gui_processes(pgrep_output: &str) -> Vec<(String, String)> {
         .collect()
 }
 
-/// `pgrep` 的參數：名稱剛好是 rustdesk、且有效使用者是 `euid` 的行程。
+/// 行程的使用者身分。有效與實際使用者都要比對：只看有效使用者的話，
+/// 一般使用者執行的 setuid 程式（有效使用者是 root）會被當成 root 自己的行程。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct UserIds {
+    effective: u32,
+    real: u32,
+}
+
+#[cfg(unix)]
+impl UserIds {
+    /// 本程式的身分；只有同一個使用者的 GUI 使用本程式要修改的設定檔。
+    fn current() -> Self {
+        // SAFETY: geteuid 與 getuid 不接受參數、不會失敗，也沒有副作用。
+        let (effective, real) = unsafe { (libc::geteuid(), libc::getuid()) };
+        Self { effective, real }
+    }
+}
+
+/// 本程式是否以 root 執行；此時不可執行一般使用者能左右的檔案。
+fn runs_as_root() -> bool {
+    #[cfg(unix)]
+    {
+        UserIds::current().effective == 0
+    }
+    #[cfg(not(unix))]
+    {
+        false
+    }
+}
+
+/// `pgrep` 的參數：名稱剛好是 rustdesk、且使用者身分是 `ids` 的行程（條件之間是「且」）。
 /// 不限制使用者的話，會把同一台機器上其他人的 RustDesk 當成要關閉的對象。
 #[cfg_attr(any(windows, target_os = "macos"), allow(dead_code))]
-fn pgrep_args(euid: u32) -> [String; 4] {
+fn pgrep_args(ids: UserIds) -> [String; 6] {
     [
         "-u".into(),
-        euid.to_string(),
+        ids.effective.to_string(),
+        "-U".into(),
+        ids.real.to_string(),
         "-xa".into(),
         "rustdesk".into(),
     ]
@@ -237,8 +269,8 @@ fn split_field(line: &str) -> Option<(&str, &str)> {
     Some((field, rest.trim()))
 }
 
-/// 解析 macOS `ps` 的輸出：只取有效使用者是 `euid`、且執行檔名剛好是 `exe_name` 的行程，
-/// 並排除 --service / --server。`commands` 是 uid、pid、command 欄位，`executables` 是
+/// 解析 macOS `ps` 的輸出：只取使用者身分是 `ids`、且執行檔名剛好是 `exe_name` 的行程，
+/// 並排除 --service / --server。`commands` 是 uid、ruid、pid、command 欄位，`executables` 是
 /// pid、comm 欄位：command 是以空白串接的參數，無法分辨路徑中的空白，執行檔必須另外取得。
 /// 只出現在其中一份的行程是在兩次查詢之間結束的，略過。
 /// macOS 的 `pgrep -a` 不會輸出命令列（意思是「含祖先行程」），所以不能沿用 Linux 的 `pgrep -xa`。
@@ -247,14 +279,15 @@ fn parse_ps_gui_processes(
     commands: &str,
     executables: &str,
     exe_name: &str,
-    euid: u32,
+    ids: UserIds,
 ) -> Vec<(String, String)> {
     let exe_by_pid: HashMap<&str, &str> = executables.lines().filter_map(split_field).collect();
     commands
         .lines()
         .filter_map(|line| {
-            let (uid, rest) = split_field(line)?;
-            if uid.parse() != Ok(euid) {
+            let (effective, rest) = split_field(line)?;
+            let (real, rest) = split_field(rest)?;
+            if effective.parse() != Ok(ids.effective) || real.parse() != Ok(ids.real) {
                 return None;
             }
             let (pid, cmd) = split_field(rest)?;
@@ -314,13 +347,6 @@ fn running_gui() -> Result<Vec<String>, String> {
     Ok(gui_processes()?.into_iter().map(|(_, cmd)| cmd).collect())
 }
 
-/// 本程式的有效使用者；只有同一個使用者的 GUI 使用本程式要修改的設定檔。
-#[cfg(unix)]
-fn effective_uid() -> u32 {
-    // SAFETY: geteuid 不接受參數、不會失敗，也沒有副作用。
-    unsafe { libc::geteuid() }
-}
-
 /// 以 `ps` 列出所有行程的指定欄位（不含標題列、不截斷）。
 /// 每個欄位各用一個 `-o`：BSD 的 ps 會把 `=` 之後的整串文字（含逗號）當成標題。
 #[cfg(target_os = "macos")]
@@ -340,13 +366,13 @@ fn ps_columns(columns: &[&str]) -> Result<String, String> {
 /// 執行中的 GUI 行程（pid、命令列）。
 #[cfg(target_os = "macos")]
 fn gui_processes() -> Result<Vec<(String, String)>, String> {
-    let commands = ps_columns(&["uid", "pid", "command"])?;
+    let commands = ps_columns(&["uid", "ruid", "pid", "command"])?;
     let executables = ps_columns(&["pid", "comm"])?;
     Ok(parse_ps_gui_processes(
         &commands,
         &executables,
         "RustDesk",
-        effective_uid(),
+        UserIds::current(),
     ))
 }
 
@@ -354,7 +380,7 @@ fn gui_processes() -> Result<Vec<(String, String)>, String> {
 #[cfg(all(not(windows), not(target_os = "macos")))]
 fn gui_processes() -> Result<Vec<(String, String)>, String> {
     let out = command("pgrep")
-        .args(pgrep_args(effective_uid()))
+        .args(pgrep_args(UserIds::current()))
         .output()
         .map_err(|e| e.to_string())?;
     // pgrep 找不到行程時結束碼為 1（stdout 為空），屬於正常；其他結束碼才是查詢失敗
@@ -364,7 +390,12 @@ fn gui_processes() -> Result<Vec<(String, String)>, String> {
     Ok(parse_gui_processes(&String::from_utf8_lossy(&out.stdout))
         .into_iter()
         .map(|(pid, cmd)| {
-            let cmd = linuxgui::resolve_command_line(&pid, cmd);
+            // 以 root 執行時不採信行程自己的資料，重新啟動時也不會用到（見 linuxgui）
+            let cmd = if runs_as_root() {
+                cmd
+            } else {
+                linuxgui::resolve_command_line(&pid, cmd)
+            };
             (pid, cmd)
         })
         .collect())
@@ -510,6 +541,7 @@ pub fn start_gui(stopped: &[String]) -> Result<(), String> {
         linuxgui::start(
             stopped.iter().filter_map(|c| exe_from_command_line(c)),
             tray,
+            runs_as_root().then_some(&rustdesk_exe as &dyn Fn() -> _),
         )
     }
 }
@@ -1241,16 +1273,49 @@ mod linux_gui_tests {
         }
     }
 
-    /// 需以 root 執行（才能以其他使用者的身分啟動行程）。
-    #[test]
-    #[ignore]
-    fn other_users_gui_is_left_running() {
-        use std::os::unix::process::CommandExt;
-        assert_eq!(effective_uid(), 0, "這個測試需要 root");
-        let dir = env::temp_dir().join(format!("rdswitch-other-{}", std::process::id()));
-        let pid = spawn_fake(&dir, |c| {
-            c.uid(65534);
-        });
+    /// 假的 AppImage：執行中的假行程帶有 APPDIR 與 APPIMAGE，AppImage 本身被執行時留下記號。
+    struct FakeAppImage {
+        root: PathBuf,
+        mount: PathBuf,
+        marker: PathBuf,
+    }
+
+    impl FakeAppImage {
+        fn launch(tag: &str) -> Self {
+            let root = env::temp_dir().join(format!("rdswitch-{tag}-{}", std::process::id()));
+            let mount = root.join("mount");
+            let image = root.join("My Apps").join("rustdesk.AppImage");
+            let marker = root.join("started");
+            std::fs::create_dir_all(image.parent().unwrap()).unwrap();
+            std::fs::write(
+                &image,
+                format!("#!/bin/sh\necho \"run $*\" >> '{}'\n", marker.display()),
+            )
+            .unwrap();
+            std::fs::set_permissions(&image, std::fs::Permissions::from_mode(0o755)).unwrap();
+            spawn_fake(&mount.join("usr/bin"), |c| {
+                c.env("APPDIR", &mount).env("APPIMAGE", &image);
+            });
+            wait_until("假的 GUI 啟動", || running_gui().unwrap().len() == 1);
+            Self {
+                root,
+                mount,
+                marker,
+            }
+        }
+    }
+
+    impl Drop for FakeAppImage {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    /// 不是目前使用者啟動的行程：不可列入、不可關閉。需以 root 執行。
+    fn assert_left_running(tag: &str, configure: impl FnOnce(&mut Command)) {
+        assert!(runs_as_root(), "這個測試需要 root");
+        let dir = env::temp_dir().join(format!("rdswitch-{tag}-{}", std::process::id()));
+        let pid = spawn_fake(&dir, configure);
         let alive = || Path::new("/proc").join(pid.to_string()).exists();
         wait_until("假的 GUI 啟動", || {
             std::fs::read_to_string(format!("/proc/{pid}/comm")).is_ok_and(|c| c == "rustdesk\n")
@@ -1268,36 +1333,64 @@ mod linux_gui_tests {
 
     #[test]
     #[ignore]
-    fn appimage_is_restarted_from_the_image_and_can_be_switched_again() {
-        let root = env::temp_dir().join(format!("rdswitch-gui-{}", std::process::id()));
-        let mount = root.join("mount");
-        let image = root.join("My Apps").join("rustdesk.AppImage");
-        let marker = root.join("started");
-        std::fs::create_dir_all(image.parent().unwrap()).unwrap();
-        std::fs::write(
-            &image,
-            format!("#!/bin/sh\necho \"run $*\" >> '{}'\n", marker.display()),
-        )
-        .unwrap();
-        std::fs::set_permissions(&image, std::fs::Permissions::from_mode(0o755)).unwrap();
-
-        spawn_fake(&mount.join("usr/bin"), |c| {
-            c.env("APPDIR", &mount).env("APPIMAGE", &image);
+    fn as_root_other_users_gui_is_left_running() {
+        use std::os::unix::process::CommandExt;
+        assert_left_running("other", |c| {
+            c.uid(65534);
         });
-        wait_until("假的 GUI 啟動", || running_gui().unwrap().len() == 1);
+    }
 
+    /// 一般使用者執行名為 rustdesk 的 setuid root 程式：有效使用者是 root，實際使用者不是。
+    #[test]
+    #[ignore]
+    fn as_root_setuid_process_of_another_user_is_ignored() {
+        use std::os::unix::process::CommandExt;
+        assert_left_running("setuid", |c| {
+            // SAFETY: 只呼叫 async-signal-safe 的 setresuid，不配置記憶體。
+            unsafe {
+                c.pre_exec(|| match libc::setresuid(65534, 0, 0) {
+                    0 => Ok(()),
+                    _ => Err(std::io::Error::last_os_error()),
+                })
+            };
+        });
+    }
+
+    /// 以 root 執行時，即使行程身分相符也不執行它宣稱的 AppImage。
+    /// 環境中不可安裝 RustDesk：找不到可信的執行檔時必須回報，不退回其他來源。
+    #[test]
+    #[ignore]
+    fn as_root_appimage_variable_is_never_executed() {
+        assert!(runs_as_root(), "這個測試需要 root");
+        let fake = FakeAppImage::launch("root");
         let stopped = stop_gui().unwrap();
-        std::fs::remove_dir_all(&mount).unwrap(); // AppImage 結束後掛載目錄就消失
+        assert_eq!(stopped.len(), 1);
+        assert!(!stopped[0].contains("AppImage"), "{stopped:?}");
+        assert_eq!(start_gui(&stopped), Err(tr("err.no_exe")));
+        // 就算清單中混入偽造的路徑也一樣
+        let image = fake.root.join("My Apps").join("rustdesk.AppImage");
+        assert!(start_gui(&[format!("\"{}\"", image.display())]).is_err());
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!fake.marker.exists());
+    }
+
+    /// 需以一般使用者執行（root 不採信 AppImage 的位置）。
+    #[test]
+    #[ignore]
+    fn as_user_appimage_is_restarted_and_can_be_switched_again() {
+        assert!(!runs_as_root(), "這個測試需要一般使用者");
+        let fake = FakeAppImage::launch("user");
+        let stopped = stop_gui().unwrap();
+        std::fs::remove_dir_all(&fake.mount).unwrap(); // AppImage 結束後掛載目錄就消失
         start_gui(&stopped).unwrap();
         wait_until("由 AppImage 重新啟動", || {
-            std::fs::read_to_string(&marker).is_ok_and(|s| s == "run \n")
+            std::fs::read_to_string(&fake.marker).is_ok_and(|s| s == "run \n")
         });
         // 重新啟動的行程結束後不可留下殭屍行程，否則下次切換會逾時
         wait_until("重新啟動的行程被回收", || {
             running_gui().unwrap().is_empty()
         });
         assert!(stop_gui().unwrap().is_empty());
-        std::fs::remove_dir_all(&root).unwrap();
     }
 }
 
@@ -1305,21 +1398,28 @@ mod linux_gui_tests {
 mod gui_tests {
     use super::*;
 
+    fn user(id: u32) -> UserIds {
+        UserIds {
+            effective: id,
+            real: id,
+        }
+    }
+
     #[test]
     fn parse_ps_output_matches_exe_name_and_skips_background() {
-        let out = "    0     1 /sbin/launchd\n\
-  501   501 /Applications/RustDesk.app/Contents/MacOS/RustDesk --tray\n\
-  501   502 /Applications/RustDesk.app/Contents/MacOS/RustDesk --server\n\
-  501   503 /Applications/RustDesk.app/Contents/MacOS/service --service\n\
-  501   504 /usr/bin/vim RustDesk\n\
-  501   505 /Applications/RustDesk.app/Contents/MacOS/RustDesk\n";
+        let out = "    0     0     1 /sbin/launchd\n\
+  501   501   501 /Applications/RustDesk.app/Contents/MacOS/RustDesk --tray\n\
+  501   501   502 /Applications/RustDesk.app/Contents/MacOS/RustDesk --server\n\
+  501   501   503 /Applications/RustDesk.app/Contents/MacOS/service --service\n\
+  501   501   504 /usr/bin/vim RustDesk\n\
+  501   501   505 /Applications/RustDesk.app/Contents/MacOS/RustDesk\n";
         let executables = "    1 /sbin/launchd\n\
   501 /Applications/RustDesk.app/Contents/MacOS/RustDesk\n\
   502 /Applications/RustDesk.app/Contents/MacOS/RustDesk\n\
   503 /Applications/RustDesk.app/Contents/MacOS/service\n\
   504 /usr/bin/vim\n\
   505 /Applications/RustDesk.app/Contents/MacOS/RustDesk\n";
-        let got = parse_ps_gui_processes(out, executables, "RustDesk", 501);
+        let got = parse_ps_gui_processes(out, executables, "RustDesk", user(501));
         assert_eq!(
             got,
             [
@@ -1333,22 +1433,22 @@ mod gui_tests {
                 ),
             ]
         );
-        assert!(parse_ps_gui_processes("", "", "RustDesk", 501).is_empty());
-        assert!(parse_ps_gui_processes(out, "", "RustDesk", 501).is_empty());
+        assert!(parse_ps_gui_processes("", "", "RustDesk", user(501)).is_empty());
+        assert!(parse_ps_gui_processes(out, "", "RustDesk", user(501)).is_empty());
     }
 
     #[test]
     fn parse_ps_output_handles_spaces_in_the_exe_path() {
-        let commands = "501 20 /Users/a/My Apps/RustDesk.app/Contents/MacOS/RustDesk --tray\n\
-501 21 /Users/a/My Apps/RustDesk.app/Contents/MacOS/RustDesk --server\n\
-501 22 /Users/a/Rust Desk/RustDesk Helper --x\n\
-501 23 /Volumes/RustDesk - Beta/RustDesk.app/Contents/MacOS/RustDesk\n";
+        let commands = "501 501 20 /Users/a/My Apps/RustDesk.app/Contents/MacOS/RustDesk --tray\n\
+501 501 21 /Users/a/My Apps/RustDesk.app/Contents/MacOS/RustDesk --server\n\
+501 501 22 /Users/a/Rust Desk/RustDesk Helper --x\n\
+501 501 23 /Volumes/RustDesk - Beta/RustDesk.app/Contents/MacOS/RustDesk\n";
         let executables = "20 /Users/a/My Apps/RustDesk.app/Contents/MacOS/RustDesk\n\
 21 /Users/a/My Apps/RustDesk.app/Contents/MacOS/RustDesk\n\
 22 /Users/a/Rust Desk/RustDesk Helper\n\
 23 /Volumes/RustDesk - Beta/RustDesk.app/Contents/MacOS/RustDesk\n";
         assert_eq!(
-            parse_ps_gui_processes(commands, executables, "RustDesk", 501),
+            parse_ps_gui_processes(commands, executables, "RustDesk", user(501)),
             [
                 (
                     "20".to_string(),
@@ -1365,16 +1465,18 @@ mod gui_tests {
     /// 快速切換使用者時，其他人的 RustDesk 也會出現在 ps 的輸出中。
     #[test]
     fn parse_ps_output_skips_other_users_and_malformed_lines() {
-        let out = "501 10 /Applications/RustDesk.app/Contents/MacOS/RustDesk\n\
-502 11 /Applications/RustDesk.app/Contents/MacOS/RustDesk\n\
-  0 12 /Applications/RustDesk.app/Contents/MacOS/RustDesk\n\
- -2 13 /Applications/RustDesk.app/Contents/MacOS/RustDesk\n\
-  x 14 /Applications/RustDesk.app/Contents/MacOS/RustDesk\n\
-502\n502 15\n\n";
-        let executables: String = (10..=15)
+        let out = "501 501 10 /Applications/RustDesk.app/Contents/MacOS/RustDesk\n\
+502 502 11 /Applications/RustDesk.app/Contents/MacOS/RustDesk\n\
+  0   0 12 /Applications/RustDesk.app/Contents/MacOS/RustDesk\n\
+ -2  -2 13 /Applications/RustDesk.app/Contents/MacOS/RustDesk\n\
+  x   x 14 /Applications/RustDesk.app/Contents/MacOS/RustDesk\n\
+  0 502 15 /Applications/RustDesk.app/Contents/MacOS/RustDesk\n\
+502   0 16 /Applications/RustDesk.app/Contents/MacOS/RustDesk\n\
+502\n502 502 17\n\n";
+        let executables: String = (10..=17)
             .map(|pid| format!("{pid} /Applications/RustDesk.app/Contents/MacOS/RustDesk\n"))
             .collect();
-        let pids: Vec<String> = parse_ps_gui_processes(out, &executables, "RustDesk", 502)
+        let pids: Vec<String> = parse_ps_gui_processes(out, &executables, "RustDesk", user(502))
             .into_iter()
             .map(|(pid, _)| pid)
             .collect();
@@ -1383,7 +1485,14 @@ mod gui_tests {
 
     #[test]
     fn pgrep_is_limited_to_the_given_user() {
-        assert_eq!(pgrep_args(1000), ["-u", "1000", "-xa", "rustdesk"]);
+        let ids = UserIds {
+            effective: 0,
+            real: 1000,
+        };
+        assert_eq!(
+            pgrep_args(ids),
+            ["-u", "0", "-U", "1000", "-xa", "rustdesk"]
+        );
     }
 
     /// 以真的 ps 驗證欄位格式：找得到路徑含空白的行程，且只屬於目前的使用者。
@@ -1397,20 +1506,32 @@ mod gui_tests {
         let mut child = Command::new(&exe).arg("60").spawn().unwrap();
         let pid = child.id().to_string();
 
-        let commands = ps_columns(&["uid", "pid", "command"]);
+        let commands = ps_columns(&["uid", "ruid", "pid", "command"]);
         let executables = ps_columns(&["pid", "comm"]);
         child.kill().unwrap();
         child.wait().unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
 
         let (commands, executables) = (commands.unwrap(), executables.unwrap());
-        let found = |euid| {
-            parse_ps_gui_processes(&commands, &executables, "rdswitch-fake-gui", euid)
+        let found = |ids| {
+            parse_ps_gui_processes(&commands, &executables, "rdswitch-fake-gui", ids)
                 .iter()
                 .any(|(p, _)| *p == pid)
         };
-        assert!(found(effective_uid()));
-        assert!(!found(effective_uid() + 1));
+        let me = UserIds::current();
+        assert!(found(me));
+        for other in [
+            UserIds {
+                effective: me.effective + 1,
+                ..me
+            },
+            UserIds {
+                real: me.real + 1,
+                ..me
+            },
+        ] {
+            assert!(!found(other));
+        }
     }
 
     #[test]
