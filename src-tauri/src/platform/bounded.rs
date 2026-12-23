@@ -19,6 +19,9 @@ const GRACE: Duration = Duration::from_secs(2);
 pub enum RunError {
     /// 沒有在時限內完成，已強制結束。
     TimedOut,
+    /// 指令已自行結束，但它留下的行程仍占用輸出，拿不到完整內容。指令的工作可能已經做完，
+    /// 不可當成「沒有執行」。
+    OutputHeld(ExitStatus),
     Io(io::Error),
 }
 
@@ -32,6 +35,7 @@ impl fmt::Display for RunError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::TimedOut => f.write_str(&tr("err.command_timeout")),
+            Self::OutputHeld(_) => f.write_str(&tr("err.command_output_held")),
             Self::Io(e) => e.fmt(f),
         }
     }
@@ -58,7 +62,7 @@ impl Supervised for Child {
 
 /// 執行指令並取得輸出，與 `Command::output` 相同（不提供標準輸入），但最多等待 `limit`。
 ///
-/// 只結束指令本身，不結束它另外啟動的行程。那些行程若仍占用輸出，同樣視為逾時，
+/// 只結束指令本身，不結束它另外啟動的行程。那些行程若仍占用輸出就回傳 `OutputHeld`，
 /// 不把可能不完整的輸出當成結果。
 pub fn output(command: &mut Command, limit: Duration) -> Result<Output, RunError> {
     let deadline = Instant::now() + limit;
@@ -72,10 +76,11 @@ pub fn output(command: &mut Command, limit: Duration) -> Result<Output, RunError
     let stderr = drain(child.stderr.take());
     let status = supervise(&mut child, deadline)?;
     let until = deadline.max(Instant::now() + GRACE);
+    let read = |pipe| collect(pipe, until)?.ok_or(RunError::OutputHeld(status));
     Ok(Output {
         status,
-        stdout: collect(&stdout, until)?,
-        stderr: collect(&stderr, until)?,
+        stdout: read(&stdout)?,
+        stderr: read(&stderr)?,
     })
 }
 
@@ -90,8 +95,25 @@ fn supervise(process: &mut dyn Supervised, deadline: Instant) -> Result<ExitStat
     if process.kill().is_err() {
         return Ok(process.wait()?);
     }
-    wait_until(process, Instant::now() + GRACE)?;
-    Err(RunError::TimedOut)
+    match wait_until(process, Instant::now() + GRACE)? {
+        // 剛好在時限到的那一刻自行結束：工作已經做完，不可當成逾時
+        Some(status) if !is_killed(status) => Ok(status),
+        _ => Err(RunError::TimedOut),
+    }
+}
+
+/// 結束狀態是不是由 `kill` 造成的。Windows 以結束碼 1 強制結束，與指令自己回傳 1 無法分辨，
+/// 此時視為逾時（兩者都是失敗）。
+fn is_killed(status: ExitStatus) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        status.signal() == Some(libc::SIGKILL)
+    }
+    #[cfg(windows)]
+    {
+        status.code() == Some(1)
+    }
 }
 
 fn wait_until(process: &mut dyn Supervised, deadline: Instant) -> io::Result<Option<ExitStatus>> {
@@ -120,12 +142,10 @@ fn drain(pipe: Option<impl Read + Send + 'static>) -> Receiver<io::Result<Vec<u8
     receiver
 }
 
-fn collect(pipe: &Receiver<io::Result<Vec<u8>>>, deadline: Instant) -> Result<Vec<u8>, RunError> {
+/// 取得讀到的內容；到了 `deadline` 管線仍未關閉時為 `None`。
+fn collect(pipe: &Receiver<io::Result<Vec<u8>>>, deadline: Instant) -> io::Result<Option<Vec<u8>>> {
     let remaining = deadline.saturating_duration_since(Instant::now());
-    let data = pipe
-        .recv_timeout(remaining)
-        .map_err(|_| RunError::TimedOut)?;
-    Ok(data?)
+    pipe.recv_timeout(remaining).ok().transpose()
 }
 
 #[cfg(test)]
@@ -195,16 +215,19 @@ mod tests {
         assert!(started.elapsed() < LONG, "{:?}", started.elapsed());
     }
 
-    /// 指令已結束，但它留下的行程仍占用輸出：不可無限等待，也不可回傳不完整的輸出。
+    /// 指令已結束，但它留下的行程仍占用輸出：不可無限等待，也不可回傳不完整的輸出；
+    /// 而且要與逾時分開，帶回指令自己的結束狀態。
     #[test]
-    fn a_leftover_process_holding_the_output_is_a_timeout() {
-        let line = pick("start /b ping -n 8 127.0.0.1", "sleep 8 &");
+    fn a_leftover_process_holding_the_output_is_not_a_timeout() {
+        let line = pick("start /b ping -n 21 127.0.0.1& exit 3", "sleep 20 & exit 3");
         let started = Instant::now();
-        assert!(matches!(
-            output(&mut shell(line), SHORT),
-            Err(RunError::TimedOut)
-        ));
-        assert!(started.elapsed() < Duration::from_secs(7));
+        // 時限要讓 shell 在忙碌的機器上也來得及自行結束
+        let result = output(&mut shell(line), Duration::from_secs(5));
+        assert!(
+            matches!(&result, Err(RunError::OutputHeld(s)) if s.code() == Some(3)),
+            "{result:?}"
+        );
+        assert!(started.elapsed() < Duration::from_secs(15));
     }
 
     #[test]
@@ -215,13 +238,38 @@ mod tests {
 
     struct Fake {
         killable: bool,
+        /// `kill` 之後查到的結束狀態。
+        after_kill: ExitStatus,
         killed: bool,
         waited: bool,
     }
 
+    impl Fake {
+        fn new(killable: bool, after_kill: ExitStatus) -> Self {
+            Self {
+                killable,
+                after_kill,
+                killed: false,
+                waited: false,
+            }
+        }
+    }
+
+    /// 強制結束後的狀態。
+    fn killed_status() -> ExitStatus {
+        #[cfg(unix)]
+        {
+            std::os::unix::process::ExitStatusExt::from_raw(libc::SIGKILL)
+        }
+        #[cfg(windows)]
+        {
+            std::os::windows::process::ExitStatusExt::from_raw(1)
+        }
+    }
+
     impl Supervised for Fake {
         fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
-            Ok(self.killed.then(ExitStatus::default))
+            Ok(self.killed.then_some(self.after_kill))
         }
         fn wait(&mut self) -> io::Result<ExitStatus> {
             self.waited = true;
@@ -239,23 +287,22 @@ mod tests {
     /// 結束不了的行程可能仍在變更設定：必須等到它結束，不可回報逾時。
     #[test]
     fn a_process_that_cannot_be_killed_is_waited_for() {
-        let mut p = Fake {
-            killable: false,
-            killed: false,
-            waited: false,
-        };
+        let mut p = Fake::new(false, killed_status());
         assert!(supervise(&mut p, Instant::now()).is_ok());
         assert!(p.waited);
 
-        let mut p = Fake {
-            killable: true,
-            ..p
-        };
-        p.waited = false;
+        let mut p = Fake::new(true, killed_status());
         assert!(matches!(
             supervise(&mut p, Instant::now()),
             Err(RunError::TimedOut)
         ));
         assert!(p.killed && !p.waited);
+    }
+
+    /// 時限到的那一刻剛好做完：要回報真正的結果，不可說成逾時（呼叫端會以為沒有執行）。
+    #[test]
+    fn finishing_right_at_the_limit_is_not_a_timeout() {
+        let mut p = Fake::new(true, ExitStatus::default());
+        assert!(supervise(&mut p, Instant::now()).unwrap().success());
     }
 }

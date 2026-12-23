@@ -926,10 +926,10 @@ pub fn rustdesk_set_options_elevated(
     // 結束不了，會等腳本做完（腳本內的每一步都另有時限），不會在變更途中放手
     let mut elevated = command(PKEXEC);
     elevated.args([SH, "-c", &script]);
-    let out = bounded::output(&mut elevated, AUTHORIZATION_LIMIT).map_err(|e| match e {
-        RunError::TimedOut => tr("err.elevate_timeout"),
-        RunError::Io(e) => trf("err.run_rustdesk", &[("err", &e.to_string())]),
-    })?;
+    let out = match bounded::output(&mut elevated, AUTHORIZATION_LIMIT) {
+        Ok(out) => out,
+        Err(e) => return elevated_run_error(e),
+    };
 
     let stdout = String::from_utf8_lossy(&out.stdout);
     if !out.status.success() {
@@ -946,13 +946,25 @@ pub fn rustdesk_set_options_elevated(
     Ok(elevate::parse_dumps(&stdout, dumps.len()))
 }
 
+/// 提權切換沒有取得完整結果時的錯誤。只有確定腳本沒有開始（逾時、無法執行）才能說「未做任何變更」；
+/// 外層的意義同 `rustdesk_set_options_elevated`。
+fn elevated_run_error(e: RunError) -> Result<Result<elevate::Dumps, String>, String> {
+    match e {
+        RunError::TimedOut => Err(tr("err.elevate_timeout")),
+        RunError::Io(e) => Err(trf("err.run_rustdesk", &[("err", &e.to_string())])),
+        // 腳本成功結束代表已寫入並讀回驗證，缺的只是要備份的內容
+        RunError::OutputHeld(status) if status.success() => Ok(Err(tr("err.command_output_held"))),
+        RunError::OutputHeld(_) => Err(tr("err.elevate_unknown")),
+    }
+}
+
 /// 向執行中的 RustDesk 詢問某個 option 目前的值；讀不到（權限、輸出異常、設定已停用）回傳原因。
 pub fn rustdesk_get_option(exe: &RustdeskExe, key: &str) -> Result<String, ReadError> {
     let mut get = rustdesk_command(exe).map_err(|_| ReadError::Unreadable)?;
     get.args(["--option", key]);
     let out = bounded::output(&mut get, RUSTDESK_LIMIT).map_err(|e| match e {
         RunError::TimedOut => ReadError::TimedOut,
-        RunError::Io(_) => ReadError::Unreadable,
+        RunError::OutputHeld(_) | RunError::Io(_) => ReadError::Unreadable,
     })?;
     if !out.status.success() {
         return Err(ReadError::Unreadable);
@@ -1521,6 +1533,28 @@ mod elevate_tests {
         let standard = Elevation::from_query(Ok(false));
         assert!(!standard.allows_admin_operations());
         assert!(!standard.requires_strict_checks());
+    }
+
+    /// 腳本已經執行過就不可宣稱「未做任何變更」：成功時設定已生效，失敗時結果不明。
+    #[test]
+    fn a_finished_script_is_never_reported_as_unchanged() {
+        assert_eq!(
+            elevated_run_error(RunError::TimedOut),
+            Err(tr("err.elevate_timeout"))
+        );
+        let ok = std::process::ExitStatus::default();
+        assert_eq!(
+            elevated_run_error(RunError::OutputHeld(ok)),
+            Ok(Err(tr("err.command_output_held")))
+        );
+        #[cfg(unix)]
+        let failed = std::os::unix::process::ExitStatusExt::from_raw(1 << 8);
+        #[cfg(windows)]
+        let failed = std::os::windows::process::ExitStatusExt::from_raw(1);
+        assert_eq!(
+            elevated_run_error(RunError::OutputHeld(failed)),
+            Err(tr("err.elevate_unknown"))
+        );
     }
 
     /// 提權腳本固定的 HOME 必須通過 elevate 的驗證，且就是服務設定所在的家目錄。

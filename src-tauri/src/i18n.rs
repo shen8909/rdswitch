@@ -306,6 +306,10 @@ const TABLE: &[(&str, [&str; 4])] = &[
         ["等待授權逾時，已取消切換，未做任何變更", "Timed out waiting for authorization; the switch was cancelled and nothing was changed", "等待授权超时，已取消切换，未做任何更改", "認証の待機がタイムアウトしたため、切り替えを中止しました。変更は行われていません"],
     ),
     (
+        "err.elevate_unknown",
+        ["切換失敗，而且無法確認設定是否已還原，請查看目前使用的伺服器，必要時再切換一次", "The switch failed, and it could not be confirmed whether the settings were restored. Check the current server and switch again if needed.", "切换失败，而且无法确认设置是否已还原，请查看当前使用的服务器，必要时再切换一次", "切り替えに失敗し、設定が元に戻ったか確認できませんでした。現在のサーバーを確認し、必要であればもう一度切り替えてください"],
+    ),
+    (
         "err.elevate_failed",
         [
             "提升權限執行失敗（{status}）：{err}",
@@ -409,6 +413,7 @@ const TABLE: &[(&str, [&str; 4])] = &[
         ],
     ),
     ("err.command_timeout", ["沒有在時限內完成", "it did not finish in time", "未在限定时间内完成", "時間内に完了しませんでした"]),
+    ("err.command_output_held", ["已執行完畢，但無法取得完整的輸出", "it finished, but its complete output could not be read", "已执行完毕，但无法获取完整的输出", "実行は終了しましたが、出力をすべて取得できませんでした"]),
     ("err.run_rustdesk", ["無法執行 RustDesk：{err}", "Cannot run RustDesk: {err}", "无法运行 RustDesk：{err}", "RustDesk を実行できません：{err}"]),
     (
         "err.rustdesk_needs_admin",
@@ -567,6 +572,7 @@ mod tests {
             "err.untrusted_exe",
             "err.unprotected_exe",
             "err.elevate_timeout",
+            "err.elevate_unknown",
             "trust.not_local",
             "trust.redirected",
             "trust.wrong_type",
