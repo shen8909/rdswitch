@@ -8,10 +8,10 @@
 ; 本程式要求系統管理員權限（requireAdministrator）所以必定失敗，接著改用 ShellExecuteW。
 ; 安裝程式已提升權限，而 ShellExecuteW 會查詢使用者可改寫的 HKCU 檔案關聯（exefile），
 ; 一般權限的行程可藉此讓自己的程式以系統管理員身分執行。Exec 以絕對路徑直接建立行程，不經過 shell。
-; 啟動失敗時不退回範本的做法，由使用者自行開啟。
+; 啟動失敗時不退回範本的做法，顯示訊息請使用者自行開啟（被動更新時看不到 DetailPrint 的內容）。
 ;
 ; 依賴範本與 MUI2 的這些行為（已核對 @tauri-apps/cli 2.12.6、nsis_tauri_utils 0.5.3、NSIS 3.13，
-; 升級時要再確認）：
+; 升級時要再確認；CI 以 scripts/check-nsis.mjs 檢查產生的安裝腳本）：
 ;   範本在 Section Install 的結尾插入 NSIS_HOOK_POSTINSTALL，之後才在 .onInstSuccess
 ;   依 $CMDLINE 的 /R 重新啟動程式
 ;   範本以 MUI_PAGE_FINISH 建立完成頁，勾選「執行」時呼叫 MUI_FINISHPAGE_RUN_FUNCTION
@@ -46,6 +46,8 @@
   Exec '"$INSTDIR\${MAINBINARYNAME}.exe" ${ARGS}'
   ${If} ${Errors}
     DetailPrint "Could not start ${MAINBINARYNAME}.exe"
+    ; 安裝程式介面只有英文；/S 無人值守時不顯示
+    MessageBox MB_OK|MB_ICONEXCLAMATION "${MAINBINARYNAME} is installed but could not be started. Please start it manually." /SD IDOK
   ${EndIf}
 !macroend
 
