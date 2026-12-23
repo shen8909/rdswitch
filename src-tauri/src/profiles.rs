@@ -317,9 +317,15 @@ fn user_config() -> PathBuf {
 
 /// 目前生效的四個欄位（沒有名稱）：已安裝服務且有權限時，向執行中的 RustDesk 詢問
 /// （設定檔可能與記憶體不一致）；任何一欄問不到就整組改用設定檔，不混用兩種來源。
+/// 只供顯示，不是切換與還原時的原值：RustDesk 被拒絕執行時這裡改用設定檔（原因已寫入日誌），
+/// 切換則由 `apply_via_cli` 直接回報錯誤。
 pub fn current() -> Profile {
     if platform::service_installed() && platform::elevation().allows_admin_operations() {
-        if let Some(p) = Profile::from_options(|k| platform::rustdesk_get_option(k).ok()) {
+        // 四個欄位共用同一次檢查，並持有到全部問完
+        let asked = platform::rustdesk_exe()
+            .ok()
+            .and_then(|exe| Profile::from_options(|k| platform::rustdesk_get_option(&exe, k).ok()));
+        if let Some(p) = asked {
             return p;
         }
     }
@@ -383,13 +389,15 @@ pub fn apply(p: &Profile) -> Result<(), String> {
 }
 
 /// 以 `rustdesk --option` 讀寫執行中服務的選項（需已提權）。
+/// 記下原值、寫入、讀回與還原都用同一個已確認可信的執行檔：檢查不過就完全不開始，
+/// 也不會做到一半才被拒絕而留下無法還原的設定。
 struct ServiceOptions<'a> {
-    exe: &'a Path,
+    exe: &'a platform::RustdeskExe,
 }
 
 impl OptionStore for ServiceOptions<'_> {
     fn get(&self, key: &str) -> Result<String, ReadError> {
-        platform::rustdesk_get_option(key)
+        platform::rustdesk_get_option(self.exe, key)
     }
 
     fn set(&self, key: &str, value: &str) -> Result<(), String> {

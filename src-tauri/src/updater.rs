@@ -268,6 +268,18 @@ mod tests {
         assert!(windows.get("installerArgs").is_none());
     }
 
+    /// 更新時安裝程式的 TEMP、TMP 會改向受保護的資料夾，靠這個掛鉤在重新啟動本程式前還原；
+    /// 少了它，更新後的程式會使用一個已被清除的暫存資料夾。
+    #[test]
+    fn shipped_config_includes_the_installer_hook() {
+        let conf: serde_json::Value =
+            serde_json::from_str(include_str!("../tauri.conf.json")).unwrap();
+        assert_eq!(
+            conf["bundle"]["windows"]["nsis"]["installerHooks"],
+            "./windows/hooks.nsh"
+        );
+    }
+
     /// 出貨的設定必須是「更新已啟用」（公鑰與網址都已填寫）。
     /// 否則發佈出去的版本會悄悄停用更新，使用者永遠收不到修正。
     #[test]
