@@ -446,6 +446,10 @@ const TABLE: &[(&str, [&str; 4])] = &[
             "このアプリは一般ユーザーが書き込める（または安全性を確認できない）場所にあります：{path}（{err}）。ログイン時に最高権限で実行すると、ファイルを置き換えることで他のプログラムが管理者権限を得られるため、スタートアップタスクを作成しませんでした。Program Files にインストールしてから再度お試しください",
         ],
     ),
+    (
+        "err.autostart_query",
+        ["無法確認目前是否已開機自動啟動，沒有變更：{err}", "Could not determine whether “Start at login” is on, so nothing was changed: {err}", "无法确认当前是否已开机自动启动，未做更改：{err}", "ログイン時の自動起動が有効かどうかを確認できなかったため、変更していません：{err}"],
+    ),
     ("err.task_failed", ["排程工作操作失敗：{err}", "Scheduled task operation failed: {err}", "计划任务操作失败：{err}", "タスクスケジューラの操作に失敗しました：{err}"]),
     ("err.update_check", ["無法檢查更新：{err}", "Cannot check for updates: {err}", "无法检查更新：{err}", "更新を確認できません：{err}"]),
     ("err.update_install", ["更新失敗：{err}", "Update failed: {err}", "更新失败：{err}", "更新に失敗しました：{err}"]),

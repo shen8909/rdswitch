@@ -675,31 +675,8 @@ fn unprotected_exe_message(u: &winexetrust::Untrusted) -> String {
     )
 }
 
-/// 把拒絕執行的原因寫入日誌。畫面每次更新都會重新檢查，同樣的原因只記一次，
-/// 才不會洗掉其他紀錄；通過檢查之後再次被拒絕會重新記錄。
 #[cfg(not(target_os = "macos"))]
-struct RefusalLog(std::sync::Mutex<Option<String>>);
-
-#[cfg(not(target_os = "macos"))]
-impl RefusalLog {
-    const fn new() -> Self {
-        Self(std::sync::Mutex::new(None))
-    }
-
-    /// `refusal`：這次檢查的結果，`None` 代表通過。
-    fn observe(&self, refusal: Option<String>, log: impl FnOnce(&str)) {
-        let mut last = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        if *last != refusal {
-            if let Some(reason) = &refusal {
-                log(reason);
-            }
-            *last = refusal;
-        }
-    }
-}
-
-#[cfg(not(target_os = "macos"))]
-static REFUSALS: RefusalLog = RefusalLog::new();
+static REFUSALS: crate::logging::OnChange = crate::logging::OnChange::new();
 
 #[cfg(not(target_os = "macos"))]
 fn log_refusal(reason: &str) {
@@ -983,15 +960,24 @@ pub fn rustdesk_get_option(exe: &RustdeskExe, key: &str) -> Result<String, ReadE
 #[cfg(windows)]
 const TASK_NAME: &str = "rdswitch";
 
+/// 是否已建立開機啟動的排程；查不到結果時回傳錯誤，不可當成「未啟用」。
 #[cfg(windows)]
-pub fn autostart_enabled() -> bool {
-    system_command(SystemTool::Schtasks)
-        .and_then(|mut c| {
-            c.args(["/Query", "/TN", TASK_NAME]);
-            bounded::output(&mut c, TOOL_LIMIT).map_err(|e| e.to_string())
-        })
-        .map(|o| o.status.success())
-        .unwrap_or(false)
+pub fn autostart_enabled() -> Result<bool, String> {
+    let mut query = system_command(SystemTool::Schtasks)?;
+    query.args(["/Query", "/TN", TASK_NAME]);
+    task_exists(bounded::output(&mut query, TOOL_LIMIT))
+}
+
+/// 由 `schtasks /Query` 的結果判斷。結束碼 1 是「沒有這個排程」；schtasks 的其他錯誤也可能是 1，
+/// 但只能靠隨系統語言改變的文字分辨，因此仍視為沒有。
+#[cfg(windows)]
+fn task_exists(query: Result<std::process::Output, RunError>) -> Result<bool, String> {
+    let out = query.map_err(|e| e.to_string())?;
+    match out.status.code() {
+        Some(0) => Ok(true),
+        Some(1) => Ok(false),
+        _ => Err(out.status.to_string()),
+    }
 }
 
 /// 目前登入者的 `DOMAIN\user`（GetUserNameExW / NameSamCompatible），並以白名單驗證。
@@ -1192,7 +1178,7 @@ pub fn set_autostart(on: bool) -> Result<(), String> {
         task.args(["/Delete", "/TN", TASK_NAME, "/F"]);
     }
     let out = bounded::output(&mut task, TOOL_LIMIT).map_err(|e| e.to_string())?;
-    if out.status.success() || (!on && !autostart_enabled()) {
+    if out.status.success() || (!on && autostart_enabled() == Ok(false)) {
         Ok(())
     } else {
         Err(trf(
@@ -1490,30 +1476,6 @@ mod exe_trust_tests {
     }
 }
 
-#[cfg(all(test, not(target_os = "macos")))]
-mod refusal_log_tests {
-    use super::*;
-
-    /// 畫面反覆更新時不重複記錄；原因改變，或通過之後再次被拒絕，都要再記一次。
-    #[test]
-    fn the_same_refusal_is_logged_once_until_something_changes() {
-        let refusals = RefusalLog::new();
-        let mut logged = vec![];
-        for refusal in [
-            Some("a"),
-            Some("a"),
-            Some("b"),
-            None,
-            None,
-            Some("b"),
-            Some("b"),
-        ] {
-            refusals.observe(refusal.map(str::to_string), |r| logged.push(r.to_string()));
-        }
-        assert_eq!(logged, ["a", "b", "b"]);
-    }
-}
-
 #[cfg(test)]
 mod elevate_tests {
     use super::*;
@@ -1555,6 +1517,31 @@ mod elevate_tests {
             elevated_run_error(RunError::OutputHeld(failed)),
             Err(tr("err.elevate_unknown"))
         );
+    }
+
+    /// 查詢逾時或異常結束不代表沒有排程，否則按一下選單會做出相反的動作。
+    #[cfg(windows)]
+    #[test]
+    fn a_failed_task_query_is_not_reported_as_disabled() {
+        use std::os::windows::process::ExitStatusExt;
+        let exited = |code| {
+            Ok(std::process::Output {
+                status: std::process::ExitStatus::from_raw(code),
+                stdout: vec![],
+                stderr: vec![],
+            })
+        };
+        assert_eq!(task_exists(exited(0)), Ok(true));
+        assert_eq!(task_exists(exited(1)), Ok(false));
+        let ok = std::process::ExitStatus::default();
+        for failed in [
+            exited(0xC000_0142),
+            Err(RunError::TimedOut),
+            Err(RunError::OutputHeld(ok)),
+            Err(RunError::Io(std::io::Error::other("x"))),
+        ] {
+            assert!(task_exists(failed).is_err());
+        }
     }
 
     /// 提權腳本固定的 HOME 必須通過 elevate 的驗證，且就是服務設定所在的家目錄。

@@ -55,7 +55,8 @@ static OBSERVED: Cache<Observed> = Cache::new(Duration::from_secs(10));
 fn observe(app: &AppHandle) -> Observed {
     OBSERVED.get(|| Observed {
         current: profiles::current(),
-        autostart: autostart_enabled(app),
+        // 只供顯示；查不到時顯示為未啟用（原因已寫入日誌）
+        autostart: autostart_enabled(app).unwrap_or(false),
     })
 }
 
@@ -111,16 +112,29 @@ fn current_label(ps: &[Profile], current: &Profile) -> String {
 
 // ---- 開機自動啟動：Windows 用最高權限排程工作，其他平台用 plugin ----
 
+/// 目前是否開機自動啟動；查不到時記入日誌並回傳錯誤。
 #[allow(unused_variables)]
-fn autostart_enabled(app: &AppHandle) -> bool {
+fn autostart_enabled(app: &AppHandle) -> Result<bool, String> {
+    static UNKNOWN: logging::OnChange = logging::OnChange::new();
     #[cfg(windows)]
-    {
-        platform::autostart_enabled()
-    }
+    let query = platform::autostart_enabled();
     #[cfg(not(windows))]
-    {
-        app.autolaunch().is_enabled().unwrap_or(false)
-    }
+    let query = app.autolaunch().is_enabled().map_err(|e| e.to_string());
+    UNKNOWN.observe(query.as_ref().err().cloned(), |reason| {
+        logging::warn(
+            "autostart",
+            &format!("無法查詢是否已開機自動啟動：{reason}"),
+        )
+    });
+    query.map_err(|e| trf("err.autostart_query", &[("err", &e)]))
+}
+
+/// 切換成與目前相反的狀態；不知道目前的狀態就不變更，否則可能做出相反的動作。
+fn toggle(
+    current: Result<bool, String>,
+    set: impl FnOnce(bool) -> Result<(), String>,
+) -> Result<(), String> {
+    set(!current?)
 }
 
 #[allow(unused_variables)]
@@ -336,8 +350,8 @@ fn handle_menu(app: &AppHandle, id: &str) {
         "autostart" => {
             let app = app.clone();
             std::thread::spawn(move || {
-                if let Err(e) =
-                    OPERATIONS.run(|| set_autostart_inner(&app, !autostart_enabled(&app)))
+                if let Err(e) = OPERATIONS
+                    .run(|| toggle(autostart_enabled(&app), |on| set_autostart_inner(&app, on)))
                 {
                     toast(&app, false, e);
                 }
@@ -676,9 +690,25 @@ pub fn run() {
 
 #[cfg(test)]
 mod tests {
-    use super::{build_profile_views, current_label, ServiceWarning as W};
+    use super::{build_profile_views, current_label, toggle, ServiceWarning as W};
     use crate::i18n::tr;
     use crate::profiles::Profile;
+
+    /// 查詢失敗時不可當成「未啟用」而反過來啟用。
+    #[test]
+    fn an_unknown_state_is_never_toggled() {
+        let refused = toggle(Err("timeout".into()), |_| panic!("不應該變更"));
+        assert_eq!(refused, Err("timeout".into()));
+        for current in [true, false] {
+            let mut set = None;
+            toggle(Ok(current), |on| {
+                set = Some(on);
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(set, Some(!current));
+        }
+    }
 
     fn prof(name: &str) -> Profile {
         Profile {
