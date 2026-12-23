@@ -37,15 +37,14 @@ test("標籤與檔案版本不符：失敗（忘了改版本號就打標籤）",
   assert.match(r.problems.join("\n"), /v0\.1\.1/);
 });
 
-test("預發行標籤沿用同一個基礎版本：通過；基礎版本不同：失敗", () => {
-  assert.equal(verify(same("0.1.0"), "v0.1.0-rc.1").ok, true);
-  assert.equal(verify(same("0.1.0"), "v0.1.0-rc.2").ok, true);
-  assert.equal(verify(same("0.1.0"), "v0.2.0-rc.1").ok, false);
+test("預發行標籤而檔案仍是正式版號：失敗（rc 版會收不到正式版更新）", () => {
+  assert.equal(verify(same("0.3.0"), "v0.3.0-rc.1").ok, false);
 });
 
-test("檔案版本本身就帶預發行識別碼時，標籤要完全相同", () => {
-  assert.equal(verify(same("0.2.0-beta.1"), "v0.2.0-beta.1").ok, true);
-  assert.equal(verify(same("0.2.0-beta.1"), "v0.2.0-beta.2").ok, false);
+test("檔案版本帶預發行識別碼時，標籤要完全相同", () => {
+  assert.equal(verify(same("0.3.0-rc.1"), "v0.3.0-rc.1").ok, true);
+  assert.equal(verify(same("0.3.0-rc.1"), "v0.3.0-rc.2").ok, false);
+  assert.equal(verify(same("0.3.0-rc.1"), "v0.3.0").ok, false);
 });
 
 test("標籤格式不對：失敗", () => {

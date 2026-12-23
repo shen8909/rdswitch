@@ -112,7 +112,7 @@ async function checkAll(force) {
 
 // ---------- 渲染 ----------
 function row(p) {
-  const on = p.server === state.current;
+  const on = p.active; // 由後端以 server、relay、api、key 四欄一起比對
   const srv = p.server || t("row.official");
   return `<li class="row ${on ? "on" : ""}" data-n="${esc(p.name)}">
     <button class="star" data-act="fav" aria-pressed="${p.favorite}"${state.favorites_error ? " disabled" : ""} aria-label="${esc(t("row.fav_label", { name: p.name }))}" title="${esc(state.favorites_error ? t("row.fav_unavailable") : p.favorite ? t("row.fav_remove") : t("row.fav_add"))}">${ICON.star}</button>
@@ -164,7 +164,7 @@ function liveText(name) {
 }
 
 function render() {
-  const cur = state.profiles.find((p) => p.server === state.current);
+  const cur = state.profiles.find((p) => p.active);
   const curSrv = state.current || t("row.official");
   const curName = cur ? cur.name : t("cur.custom");
   setText($("cur-live"), liveText(curName));
