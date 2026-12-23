@@ -176,6 +176,8 @@ RDS_E2E_PROFILE=<已存在的 profile 名稱> cargo test --manifest-path src-tau
 5. 執行 `src-tauri/target/release/bundle/nsis/` 裡的安裝檔（會覆蓋已安裝的 rdswitch；profile 會保留）。啟動幾秒後，橫幅應顯示 `0.3.0-rc.1`。按「立即更新」，確認程式重新啟動、版本號已更新、profile 仍在。
 6. 更新後的預發行版會改回使用正式的更新清單，正式版 `0.3.0` 發佈後會自動收到。測完用 `git worktree remove ../rdswitch-old` 移除測試資料夾。
 
+Linux 與 macOS 的步驟見 [docs/release-checklist.md](docs/release-checklist.md) 第 5、6 節。
+
 **簽章測試。** `src-tauri/tests/updater_e2e.rs` 會讓真正的更新外掛對著本機的假發佈來源運作，全程不安裝任何東西。它檢查：真實的更新能下載並逐位元組驗證通過；檔案被竄改、金鑰不符、假造較高的版本號都會被拒絕；以及 `requireSignedVersion` 防的是什麼。一般的 `cargo test`（含 CI）就會用記憶體中臨時產生的金鑰執行。要改用真實簽章過的安裝檔，請一起設定下列三個環境變數：
 
 ```
