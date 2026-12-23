@@ -35,6 +35,7 @@
 - 更新期間出現 `rdswitch-update\rdswitch-setup.exe` 與 `rdswitch-update\temp\`。
 - 以 `icacls "C:\Program Files\rdswitch-update"` 查看，一般使用者沒有寫入權限。
 - 程式自動重新啟動；用 Process Explorer 等工具查看新行程的環境變數，`TEMP`、`TMP` 與更新前相同（不是 `rdswitch-update\temp`），且沒有 `RDSWITCH_RESTORE_TEMP`、`RDSWITCH_RESTORE_TMP`。
+- 只重新啟動一次（只有一個 `rdswitch.exe` 是由安裝程式建立的）。另外手動執行一次安裝檔，在完成頁勾選「執行」，程式也能啟動。
 - 下次啟動後幾秒，`rdswitch-update` 資料夾消失。若安裝程式當時還在執行，會留到再下一次啟動。
 
 ### 1c. 受保護資料夾無法使用時中止
