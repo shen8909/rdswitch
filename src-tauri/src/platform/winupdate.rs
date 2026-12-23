@@ -8,7 +8,7 @@
 //!
 //! 安裝程式自己也會把外掛 DLL 等檔案解壓到 %TEMP% 再載入，所以啟動時只在它的環境裡把
 //! TEMP、TMP 指向同樣受保護的子資料夾；原值另外傳入，由安裝掛鉤（windows/hooks.nsh）
-//! 在重新啟動本程式之前還原。
+//! 在重新啟動本程式之前還原。重新啟動也由掛鉤直接建立行程，理由與上面的 ShellExecuteW 相同。
 //!
 //! 任何一步失敗都中止更新，沒有退回使用者 %TEMP% 的路徑。
 
@@ -672,5 +672,30 @@ mod tests {
         for line in code.iter().filter(|l| l.starts_with("System::Call")) {
             assert!(!line.replace("${NAME}", "").contains('$'), "{line}");
         }
+    }
+
+    /// 安裝程式已提升權限，啟動本程式不可經過 shell（會查詢使用者可改寫的 HKCU 檔案關聯）。
+    #[test]
+    fn the_installer_hook_starts_the_app_without_the_shell() {
+        let code: Vec<&str> = include_str!("../../windows/hooks.nsh")
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty() && !l.starts_with(';'))
+            .collect();
+        let position = |line: &str| {
+            code.iter()
+                .position(|l| *l == line)
+                .unwrap_or_else(|| panic!("缺少 {line}"))
+        };
+        for forbidden in ["ExecShell", "ShellExecute", "RunAsUser"] {
+            assert!(!code.iter().any(|l| l.contains(forbidden)), "{forbidden}");
+        }
+        position(r#"Exec '"$INSTDIR\${MAINBINARYNAME}.exe" ${ARGS}'"#);
+        position("!define /redef MUI_FINISHPAGE_RUN_FUNCTION RdswitchRunFromFinishPage");
+        // 先還原環境，再停用範本的重新啟動，最後才啟動
+        let restored = position("!insertmacro RDSWITCH_RESTORE_ENV TMP");
+        let disabled = position(r#"StrCpy $CMDLINE """#);
+        let started = position(r#"!insertmacro RDSWITCH_RUN_APP "$R9""#);
+        assert!(restored < disabled && disabled < started);
     }
 }
