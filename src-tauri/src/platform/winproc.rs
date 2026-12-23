@@ -409,7 +409,16 @@ pub mod test_support {
                 let _ = c.kill();
                 let _ = c.wait();
             }
-            let _ = std::fs::remove_dir_all(&self.dir);
+            // 行程剛結束時，執行檔可能還被系統或防毒軟體鎖住，多試幾次才不會留下檔案
+            for _ in 0..30 {
+                match std::fs::remove_dir_all(&self.dir) {
+                    Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                        std::thread::sleep(std::time::Duration::from_millis(100));
+                    }
+                    _ => return,
+                }
+            }
+            eprintln!("無法刪除測試資料夾：{}", self.dir.display());
         }
     }
 }
