@@ -419,7 +419,8 @@ fn apply_via_cli(p: &Profile) -> Result<(), String> {
     Ok(())
 }
 
-/// 離開作用域時一定會重新啟動先前關閉的 GUI（含失敗的提早返回），避免使用者的 RustDesk 被關掉就不再開。
+/// 保證先前關閉的 GUI 一定會重新啟動，避免使用者的 RustDesk 被關掉就不再開。
+/// 一般流程（不論切換成功或失敗）都呼叫 `restart` 並回報結果；離開作用域時的重啟只是 panic 時的保險。
 struct GuiRestart {
     stopped: Vec<platform::GuiProcess>,
     armed: bool,
@@ -433,7 +434,7 @@ impl GuiRestart {
         }
     }
 
-    /// 正常流程：重啟並回報結果（呼叫端要讓使用者知道有沒有成功）。
+    /// 重啟並回報結果（呼叫端要讓使用者知道有沒有成功）。
     fn restart(mut self) -> Result<(), String> {
         self.armed = false;
         platform::start_gui(&self.stopped)
@@ -455,17 +456,32 @@ impl Drop for GuiRestart {
 fn apply_via_file(p: &Profile) -> Result<(), String> {
     let cfg = user_config();
     // RustDesk 結束時會回寫設定，必須先確實關閉
-    let stopped = match platform::stop_gui() {
-        Ok(s) => s,
-        Err(f) => {
-            drop(GuiRestart::new(f.stopped)); // 已被關掉的部分要還原
-            return Err(f.message);
+    let (gui, applied) = match platform::stop_gui() {
+        Ok(stopped) => {
+            let gui = GuiRestart::new(stopped);
+            let applied = write_config_file(&cfg, p, |c| backup(c, "user"));
+            (gui, applied)
         }
+        // 已被關掉的部分要還原
+        Err(f) => (GuiRestart::new(f.stopped), Err(f.message)),
     };
-    let gui = GuiRestart::new(stopped);
-    write_config_file(&cfg, p, |c| backup(c, "user"))?;
-    gui.restart()
-        .map_err(|e| trf("err.start_gui_failed", &[("err", &e)]))
+    with_restart_result(applied, gui.restart())
+}
+
+/// 合併「切換」與「重新啟動 GUI」的結果。任何一邊失敗都要讓使用者看到：
+/// 切換失敗時若 GUI 也開不回來，使用者必須知道要自行開啟。
+fn with_restart_result(
+    applied: Result<(), String>,
+    restarted: Result<(), String>,
+) -> Result<(), String> {
+    match (applied, restarted) {
+        (applied, Ok(())) => applied,
+        (Ok(()), Err(e)) => Err(trf("err.start_gui_failed", &[("err", &e)])),
+        (Err(e), Err(restart_err)) => Err(trf(
+            "err.failed_and_not_restarted",
+            &[("err", &e), ("restart_err", &restart_err)],
+        )),
+    }
 }
 
 /// 備份 -> 寫暫存檔 -> 取代 -> 讀回驗證。失敗時會清掉暫存檔。
@@ -720,6 +736,17 @@ key = 'old'
         assert!(r.is_err());
         assert!(!cfg.with_extension("toml.tmp").exists());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn restart_failure_is_never_hidden() {
+        let err = |s: &str| Err::<(), _>(s.to_string());
+        assert_eq!(with_restart_result(Ok(()), Ok(())), Ok(()));
+        assert_eq!(with_restart_result(err("寫入"), Ok(())), err("寫入"));
+        let e = with_restart_result(Ok(()), err("降權")).unwrap_err();
+        assert!(e.contains("降權"), "{e}");
+        let e = with_restart_result(err("寫入"), err("降權")).unwrap_err();
+        assert!(e.contains("寫入") && e.contains("降權"), "{e}");
     }
 
     #[test]

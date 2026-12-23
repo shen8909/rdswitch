@@ -6,9 +6,9 @@
 use std::ffi::OsString;
 use std::io;
 use std::os::windows::ffi::OsStringExt;
-use std::os::windows::io::{AsRawHandle, BorrowedHandle, FromRawHandle, OwnedHandle};
+use std::os::windows::io::{AsHandle, AsRawHandle, BorrowedHandle, FromRawHandle, OwnedHandle};
 use std::path::PathBuf;
-use std::ptr::null_mut;
+use std::ptr::{null, null_mut};
 use std::time::Duration;
 use windows_sys::Wdk::System::Threading::{
     NtQueryInformationProcess, ProcessCommandLineInformation,
@@ -18,7 +18,9 @@ use windows_sys::Win32::Foundation::{
     INVALID_HANDLE_VALUE, UNICODE_STRING, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Security::{
-    GetTokenInformation, TokenElevation, TOKEN_ACCESS_MASK, TOKEN_ELEVATION, TOKEN_QUERY,
+    DuplicateTokenEx, GetTokenInformation, SecurityImpersonation, TokenElevation, TokenPrimary,
+    TOKEN_ACCESS_MASK, TOKEN_ADJUST_DEFAULT, TOKEN_ADJUST_SESSIONID, TOKEN_ASSIGN_PRIMARY,
+    TOKEN_DUPLICATE, TOKEN_ELEVATION, TOKEN_QUERY,
 };
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
@@ -39,7 +41,7 @@ pub struct Process {
 
 impl Process {
     /// 開啟行程供查詢；行程已不存在時回傳 `None`。
-    fn open(pid: u32) -> io::Result<Option<Self>> {
+    pub fn open(pid: u32) -> io::Result<Option<Self>> {
         let access = PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE;
         match open_handle(pid, access) {
             Ok(handle) => Ok(Some(Self { handle, pid })),
@@ -111,6 +113,33 @@ impl Process {
         unicode_string_in(&buf)
             .map(|s| String::from_utf16_lossy(&s))
             .ok_or_else(|| io::Error::other("malformed command line information"))
+    }
+
+    /// 複製這個行程的權杖，成為可用來啟動新行程的主要權杖。只要求啟動行程所需的權限。
+    pub fn duplicate_primary_token(&self) -> io::Result<OwnedHandle> {
+        const ACCESS: TOKEN_ACCESS_MASK = TOKEN_QUERY
+            | TOKEN_DUPLICATE
+            | TOKEN_ASSIGN_PRIMARY
+            | TOKEN_ADJUST_DEFAULT
+            | TOKEN_ADJUST_SESSIONID;
+        let source = open_process_token(self.handle.as_handle(), TOKEN_QUERY | TOKEN_DUPLICATE)?;
+        let mut token: HANDLE = null_mut();
+        // SAFETY: source 有效且具有 TOKEN_DUPLICATE；token 指向可寫入的區域變數。
+        let ok = unsafe {
+            DuplicateTokenEx(
+                source.as_raw_handle(),
+                ACCESS,
+                null(),
+                SecurityImpersonation,
+                TokenPrimary,
+                &mut token,
+            )
+        };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: 成功時 token 是由本函式獨有、必須關閉的代碼。
+        Ok(unsafe { OwnedHandle::from_raw_handle(token) })
     }
 
     /// 強制結束行程。已經自行結束也算成功（那正是我們要的結果）。
@@ -237,7 +266,11 @@ fn unicode_string_in(buf: &[u64]) -> Option<Vec<u16>> {
 pub fn current_process_is_elevated() -> io::Result<bool> {
     // SAFETY: GetCurrentProcess 回傳永遠有效的虛擬代碼，不需要關閉。
     let me = unsafe { BorrowedHandle::borrow_raw(GetCurrentProcess()) };
-    token_is_elevated(&open_process_token(me, TOKEN_QUERY)?)
+    process_is_elevated(me)
+}
+
+pub fn process_is_elevated(process: BorrowedHandle<'_>) -> io::Result<bool> {
+    token_is_elevated(&open_process_token(process, TOKEN_QUERY)?)
 }
 
 fn open_process_token(
@@ -253,7 +286,7 @@ fn open_process_token(
     Ok(unsafe { OwnedHandle::from_raw_handle(token) })
 }
 
-fn token_is_elevated(token: &OwnedHandle) -> io::Result<bool> {
+pub fn token_is_elevated(token: &OwnedHandle) -> io::Result<bool> {
     const SIZE: u32 = size_of::<TOKEN_ELEVATION>() as u32;
     let mut info = TOKEN_ELEVATION::default();
     let mut returned = 0u32;
@@ -339,7 +372,6 @@ pub mod test_support {
 mod tests {
     use super::test_support::StandIn;
     use super::*;
-    use std::os::windows::io::AsHandle;
 
     fn same_file(a: &std::path::Path, b: &std::path::Path) -> bool {
         std::fs::canonicalize(a).unwrap() == std::fs::canonicalize(b).unwrap()

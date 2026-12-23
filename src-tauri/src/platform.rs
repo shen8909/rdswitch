@@ -12,6 +12,8 @@ use std::time::{Duration, Instant};
 
 pub mod securefs;
 #[cfg(windows)]
+mod winlaunch;
+#[cfg(windows)]
 mod winproc;
 #[cfg(windows)]
 mod winreg;
@@ -482,24 +484,46 @@ fn gui_exe_to_restart(stopped: &[GuiProcess]) -> Result<PathBuf, String> {
     }
 }
 
+/// 啟動程式的方式（執行檔、參數）；由呼叫端注入，讓重新啟動的規則可以不真的啟動程式就測試。
+#[cfg(windows)]
+type Launcher<'a> = &'a dyn Fn(&std::path::Path, &[&str]) -> Result<(), winlaunch::LaunchError>;
+
+/// 執行檔可能位於一般使用者可寫入的位置（免安裝版），因此只能以一般權限啟動；
+/// 降權失敗就回報，絕不改以本程式的管理員權限啟動。
+#[cfg(windows)]
+fn restart_windows_gui(stopped: &[GuiProcess], launch: Launcher) -> Result<(), String> {
+    use winlaunch::LaunchError;
+    let exe = gui_exe_to_restart(stopped)?;
+    let args: &[&str] = if stopped.iter().any(|g| g.tray) {
+        &["--tray"]
+    } else {
+        &[]
+    };
+    launch(&exe, args).map_err(|e| match e {
+        LaunchError::NoDesktop => tr("err.unelevated_no_desktop"),
+        LaunchError::DesktopElevated => tr("err.unelevated_desktop_is_admin"),
+        LaunchError::Os(e) => trf("err.unelevated_failed", &[("err", &e.to_string())]),
+    })
+}
+
 /// 重新啟動先前被 stop_gui 關閉的 GUI（沿用 --tray 等啟動方式）。啟動失敗要回報，不可吞掉。
 pub fn start_gui(stopped: &[GuiProcess]) -> Result<(), String> {
     if stopped.is_empty() {
         return Ok(());
     }
-    let tray = stopped.iter().any(|g| g.tray);
-    if cfg!(windows) {
-        #[cfg(windows)]
-        {
-            let exe = gui_exe_to_restart(stopped)?;
-            let mut c = command(&exe.to_string_lossy());
-            if tray {
-                c.arg("--tray");
-            }
-            c.spawn().map_err(|e| e.to_string())?;
-        }
-        Ok(())
-    } else if cfg!(target_os = "macos") {
+    #[cfg(windows)]
+    {
+        restart_windows_gui(stopped, &winlaunch::launch_as_desktop_user)
+    }
+    #[cfg(not(windows))]
+    {
+        start_unix_gui(stopped.iter().any(|g| g.tray))
+    }
+}
+
+#[cfg(not(windows))]
+fn start_unix_gui(tray: bool) -> Result<(), String> {
+    if cfg!(target_os = "macos") {
         let status = command("open")
             .args(["-a", "RustDesk"])
             .status()
@@ -1177,6 +1201,57 @@ mod gui_tests {
             (r#""" --service"#, None),
         ] {
             assert_eq!(exe_from_service_image_path(value), want, "{value}");
+        }
+    }
+
+    /// 重新啟動用的是作業系統回報的路徑，並沿用 --tray。
+    #[cfg(windows)]
+    #[test]
+    fn restart_uses_the_reported_path_and_keeps_tray() {
+        let exe = std::env::current_exe().unwrap(); // 任何存在的檔案都可以，這裡不會真的啟動
+        for (cmd, want) in [
+            (r"C:\forged.exe --tray", &["--tray"][..]),
+            (r"C:\forged.exe", &[]),
+        ] {
+            let g = GuiProcess::from_command_line("1".to_string(), Some(exe.clone()), cmd).unwrap();
+            let launched = std::cell::RefCell::new(vec![]);
+            restart_windows_gui(&[g], &|exe, args| {
+                assert_eq!(args, want);
+                launched.borrow_mut().push(exe.to_path_buf());
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(launched.into_inner(), std::slice::from_ref(&exe));
+        }
+    }
+
+    /// 降權失敗必須回報，而且只嘗試那一次（沒有改用其他方式啟動的退路）。
+    #[cfg(windows)]
+    #[test]
+    fn restart_failure_is_reported_without_a_fallback() {
+        use winlaunch::LaunchError;
+        let g = GuiProcess {
+            pid: "1".to_string(),
+            exe: Some(std::env::current_exe().unwrap()),
+            tray: true,
+        };
+        let failures: [fn() -> LaunchError; 3] = [
+            || LaunchError::NoDesktop,
+            || LaunchError::DesktopElevated,
+            || LaunchError::Os(std::io::Error::other("模擬降權失敗")),
+        ];
+        for failure in failures {
+            let calls = std::cell::Cell::new(0);
+            let message = restart_windows_gui(std::slice::from_ref(&g), &|_, _| {
+                calls.set(calls.get() + 1);
+                Err(failure())
+            })
+            .unwrap_err();
+            assert_eq!(calls.get(), 1);
+            assert!(message.contains("RustDesk"), "{message}"); // 四種語言都含產品名稱
+            if let LaunchError::Os(e) = failure() {
+                assert!(message.contains(&e.to_string()), "{message}");
+            }
         }
     }
 
