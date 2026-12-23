@@ -17,7 +17,8 @@
 //!     GetFinalPathNameByHandleW 取得 handle 的實際路徑，與預期路徑（長檔名、根目錄以同一個
 //!     API 解析以處理 subst）正規化後比較，不一致就失敗（`same_win_path`）。
 //! - 檔案：一律 create_new（不覆蓋）且不跟隨最後一段的 symlink；Unix 權限 0600。
-//! - 讀取：不跟隨最後一段的 symlink，且必須是一般檔案（避免 FIFO 讓程式卡住）。
+//! - 讀取：不跟隨最後一段的 symlink，且必須是一般檔案（避免 FIFO 讓程式卡住）。strict 模式下
+//!   上層也不得有 symlink/reparse point：Unix 逐層開啟；Windows 開啟後確認 handle 的實際路徑。
 //!
 //! 判斷邏輯盡量抽成純函式（`walk_segments`、`dir_check`、`create_checked_chain`、`valid_leaf`、
 //! `split_win_path`、`same_win_path`、`fill_wide`），
@@ -375,9 +376,10 @@ mod imp {
         }
     }
 
-    /// strict：從 `/` 逐層以 O_NOFOLLOW|O_DIRECTORY 開啟；缺少的層級以 mkdirat 0700 建立。
+    /// strict：從 `/` 逐層以 O_NOFOLLOW|O_DIRECTORY 開啟；缺少的層級在 `create` 時以
+    /// mkdirat 0700 建立，否則回傳 NotFound（讀取時不可有建立資料夾的副作用）。
     /// 每一層都相對於上一層已開啟的 fd 操作，中途被換成 symlink 也只會讓開啟失敗。
-    fn walk_strict(dir: &Path) -> io::Result<OwnedFd> {
+    fn walk_strict(dir: &Path, create: bool) -> io::Result<OwnedFd> {
         let segs = walk_segments(dir.as_os_str().as_bytes()).map_err(|r| unsafe_path(dir, r))?;
         let mut cur = open_at(libc::AT_FDCWD, c"/", DIR_FLAGS, 0)?;
         for seg in segs {
@@ -386,6 +388,9 @@ mod imp {
             let next = match open_at(parent, &name, DIR_FLAGS, 0) {
                 Ok(fd) => fd,
                 Err(e) if e.raw_os_error() == Some(libc::ENOENT) => {
+                    if !create {
+                        return Err(e);
+                    }
                     mkdir_at(parent, &name)?;
                     open_at(parent, &name, DIR_FLAGS, 0)
                         .map_err(|e| unsafe_path(dir, &e.to_string()))?
@@ -417,7 +422,7 @@ mod imp {
     /// 使用者可能刻意把設定資料夾連結到別處）。
     pub fn prepare_dir(dir: &Path, strict: bool) -> io::Result<SecureDir> {
         let fd = if strict {
-            walk_strict(dir)?
+            walk_strict(dir, true)?
         } else {
             fs::DirBuilder::new()
                 .recursive(true)
@@ -434,7 +439,7 @@ mod imp {
 
     pub fn prepare_private_dir(dir: &Path, strict: bool) -> io::Result<SecureDir> {
         let fd = if strict {
-            walk_strict(dir)?
+            walk_strict(dir, true)?
         } else {
             open_relaxed(dir)?
         };
@@ -510,6 +515,16 @@ mod imp {
             .read(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
             .open(path)
+    }
+
+    /// strict 模式的讀取：上層逐層以 O_NOFOLLOW 開啟，檔案相對於已開啟的資料夾開啟。
+    pub fn open_strict(path: &Path) -> io::Result<File> {
+        let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
+            return Err(unsafe_path(path, "not a file path"));
+        };
+        let dir = walk_strict(dir, false)?;
+        let name = cstring(name.as_bytes())?;
+        open_at(dir.as_raw_fd(), &name, READ_FLAGS, 0).map(File::from)
     }
 
     pub fn is_link_or_reparse(_m: &fs::Metadata) -> bool {
@@ -678,7 +693,7 @@ mod imp {
             Err(unsafe_path(
                 dir,
                 &format!(
-                    "opened directory resolves to {} instead of {}",
+                    "opened path resolves to {} instead of {}",
                     String::from_utf16_lossy(&actual),
                     String::from_utf16_lossy(&expected)
                 ),
@@ -766,6 +781,14 @@ mod imp {
             .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
             .open(path)
     }
+
+    /// strict 模式的讀取：開啟後確認 handle 的實際路徑就是預期的路徑。上層若是 junction/symlink，
+    /// 實際路徑會不同而被拒絕；檢查的是之後要讀的同一個 handle，沒有「檢查後被換掉」的空窗。
+    pub fn open_strict(path: &Path) -> io::Result<File> {
+        let f = open_no_follow(path)?;
+        verify_opened_path(path, &f, &Win32Paths)?;
+        Ok(f)
+    }
 }
 
 /// 確保私有資料夾存在且安全；見模組說明。回傳值必須持有到檔案寫完為止。
@@ -780,9 +803,15 @@ pub fn prepare_dir(dir: &Path, strict: bool) -> io::Result<SecureDir> {
     imp::prepare_dir(dir, strict)
 }
 
-/// 讀取一般檔案，不跟隨最後一段的 symlink/junction。不存在時回傳 NotFound。
-pub fn read_no_follow(path: &Path) -> io::Result<Vec<u8>> {
-    let mut f = imp::open_no_follow(path).map_err(|e| {
+/// 讀取一般檔案，不跟隨最後一段的 symlink/junction；`strict`（以提升權限執行時）另要求
+/// 整條路徑都沒有 symlink/junction。不存在時回傳 NotFound，不會建立任何東西。
+pub fn read_no_follow(path: &Path, strict: bool) -> io::Result<Vec<u8>> {
+    let opened = if strict {
+        imp::open_strict(path)
+    } else {
+        imp::open_no_follow(path)
+    };
+    let mut f = opened.map_err(|e| {
         if e.kind() == io::ErrorKind::NotFound {
             e
         } else {
@@ -1186,10 +1215,16 @@ mod tests {
         let base = temp_dir("read");
         let f = base.join("cfg.toml");
         fs::write(&f, "data").unwrap();
-        assert_eq!(read_no_follow(&f).unwrap(), b"data");
-        let e = read_no_follow(&base.join("missing")).unwrap_err();
-        assert_eq!(e.kind(), io::ErrorKind::NotFound);
-        assert!(read_no_follow(&base).is_err(), "資料夾不是一般檔案");
+        for strict in [false, true] {
+            assert_eq!(read_no_follow(&f, strict).unwrap(), b"data");
+            for missing in [base.join("missing"), base.join("no-dir").join("x")] {
+                let e = read_no_follow(&missing, strict).unwrap_err();
+                assert_eq!(e.kind(), io::ErrorKind::NotFound, "{e}");
+            }
+            assert!(!base.join("no-dir").exists(), "讀取不可建立資料夾");
+            assert!(read_no_follow(&base, strict).is_err(), "資料夾不是一般檔案");
+        }
+        assert!(read_no_follow(Path::new("relative.toml"), true).is_err());
         let _ = fs::remove_dir_all(&base);
     }
 
@@ -1216,7 +1251,15 @@ mod tests {
         assert!(d.create_private_file("x.toml").is_err());
         assert_eq!(fs::read_to_string(victim.join("secret")).unwrap(), "s");
         // 讀取來源是 symlink：拒絕
-        assert!(read_no_follow(&real.join("x.toml")).is_err());
+        for strict in [false, true] {
+            assert!(read_no_follow(&real.join("x.toml"), strict).is_err());
+        }
+        // 上層是 symlink：strict 拒絕；一般權限沒有跨越權限邊界，可以讀
+        assert!(read_no_follow(&link_dir.join("secret"), true).is_err());
+        assert_eq!(
+            read_no_follow(&link_dir.join("secret"), false).unwrap(),
+            b"s"
+        );
         drop(d);
         let _ = fs::remove_dir_all(&base);
     }
@@ -1285,7 +1328,15 @@ mod tests {
         assert!(prepare_private_dir(&junction.join("sub").join("deeper"), true).is_err());
         assert!(!victim.join("sub").exists());
         // 讀取來源經過 junction 的最後一段：資料夾不是一般檔案，拒絕
-        assert!(read_no_follow(&junction).is_err());
+        assert!(read_no_follow(&junction, false).is_err());
+        assert!(read_no_follow(&junction, true).is_err());
+        // 上層是 junction：strict 拒絕讀取，不論中間隔了幾層；經由真正的路徑則可以讀
+        fs::create_dir_all(victim.join("config")).unwrap();
+        let secret = victim.join("config").join("RustDesk2.toml");
+        fs::write(&secret, "secret").unwrap();
+        let e = read_no_follow(&junction.join("config").join("RustDesk2.toml"), true).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::PermissionDenied, "{e}");
+        assert_eq!(read_no_follow(&secret, true).unwrap(), b"secret");
         let _ = fs::remove_dir(&junction);
         let _ = fs::remove_dir_all(&base);
     }

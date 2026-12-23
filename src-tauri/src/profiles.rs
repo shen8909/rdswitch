@@ -312,23 +312,39 @@ fn with_backup_writer<T>(
     })
 }
 
-/// `tag` 區分來源（user/service）。來源不存在就略過；來源是 symlink/junction 時拒絕
-/// （以管理員身分讀取使用者可控的連結，會把系統檔案內容複製到使用者看得到的位置）。
+/// 讀取 RustDesk 設定檔（備份來源，也是改寫的基礎）；不存在回傳 None。
+/// 以管理員身分讀取使用者可控的連結，會把系統檔案內容複製到使用者看得到的位置，
+/// 因此最後一段是 symlink/junction 一律拒絕，`strict`（已提權）時整條路徑都不得有。
+fn read_source(cfg: &Path, strict: bool) -> std::io::Result<Option<Vec<u8>>> {
+    match platform::securefs::read_no_follow(cfg, strict) {
+        Ok(d) => Ok(Some(d)),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+fn file_error(key: &str, path: &Path, e: impl ToString) -> String {
+    trf(
+        key,
+        &[
+            ("path", &path.display().to_string()),
+            ("err", &e.to_string()),
+        ],
+    )
+}
+
+/// `tag` 區分來源（user/service）。來源不存在就略過。
 fn backup(cfg: &Path, tag: &str) -> Result<(), String> {
-    let data = match platform::securefs::read_no_follow(cfg) {
-        Ok(d) => d,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
-        Err(e) => {
-            return Err(trf(
-                "err.backup_failed",
-                &[
-                    ("path", &cfg.display().to_string()),
-                    ("err", &e.to_string()),
-                ],
-            ))
-        }
-    };
-    with_backup_writer(|w| w.write(tag, &data)).map(|_| ())
+    let data = read_source(cfg, platform::is_elevated())
+        .map_err(|e| file_error("err.backup_failed", cfg, e))?;
+    match data {
+        Some(d) => write_backup(tag, &d),
+        None => Ok(()),
+    }
+}
+
+fn write_backup(tag: &str, data: &[u8]) -> Result<(), String> {
+    with_backup_writer(|w| w.write(tag, data)).map(|_| ())
 }
 
 pub fn apply(p: &Profile) -> Result<(), String> {
@@ -382,7 +398,7 @@ fn apply_via_cli(p: &Profile) -> Result<(), String> {
         let after = |e: String| trf("err.backup_after_apply", &[("err", &e)]);
         let outcome = outcome.map_err(after)?;
         if let Some(Some(data)) = outcome.dumps.first() {
-            with_backup_writer(|w| w.write("service", data)).map_err(after)?;
+            write_backup("service", data).map_err(after)?;
         }
         outcome.readback
     };
@@ -442,22 +458,31 @@ fn apply_via_file(p: &Profile) -> Result<(), String> {
         }
     };
     let gui = GuiRestart::new(stopped);
-    write_config_file(&cfg, p, &AtomicWriter::system(), |c| backup(c, "user"))?;
+    write_config_file(&cfg, p, &AtomicWriter::system(), |d| {
+        write_backup("user", d)
+    })?;
     gui.restart()
         .map_err(|e| trf("err.start_gui_failed", &[("err", &e)]))
 }
 
-/// 備份 -> 原子寫入 -> 讀回驗證。
+/// 備份 -> 原子寫入 -> 讀回驗證。只讀一次原檔，備份的內容就是被改寫的內容。
 /// `writer` 與 `backup_fn` 由呼叫端注入，讓這段邏輯可以在暫存資料夾裡測試。
 fn write_config_file(
     cfg: &Path,
     p: &Profile,
     writer: &AtomicWriter,
-    backup_fn: impl FnOnce(&Path) -> Result<(), String>,
+    backup_fn: impl FnOnce(&[u8]) -> Result<(), String>,
 ) -> Result<(), String> {
-    let old = read_optional(cfg)?.unwrap_or_default();
-    backup_fn(cfg)?;
-    writer.write(cfg, tomledit::set_options(&old, &p.changes()).as_bytes())?;
+    let read_err = |e: std::io::Error| file_error("err.read_failed", cfg, e);
+    let old = read_source(cfg, writer.strict).map_err(read_err)?;
+    let text = match &old {
+        Some(d) => std::str::from_utf8(d).map_err(|e| file_error("err.read_failed", cfg, e))?,
+        None => "",
+    };
+    if let Some(d) = &old {
+        backup_fn(d)?;
+    }
+    writer.write(cfg, tomledit::set_options(text, &p.changes()).as_bytes())?;
     verify_written(cfg, p)
 }
 
@@ -633,13 +658,13 @@ key = 'old'
 ",
         )
         .unwrap();
-        let mut backed_up = false;
-        write_config_file(&cfg, &p("lab", "192.0.2.1:21116"), &writer(), |c| {
-            backed_up = c == cfg;
+        let mut backed_up = Vec::new();
+        write_config_file(&cfg, &p("lab", "192.0.2.1:21116"), &writer(), |d| {
+            backed_up = d.to_vec();
             Ok(())
         })
         .unwrap();
-        assert!(backed_up);
+        assert_eq!(backed_up, b"[options]\nkey = 'old'\n");
         let o = tomledit::get_options(&fs::read_to_string(&cfg).unwrap());
         assert_eq!(o["custom-rendezvous-server"], "192.0.2.1:21116");
         assert!(!o.contains_key("key")); // 空欄位 = 移除
@@ -683,6 +708,41 @@ key = 'old'
         let r = write_config_file(&cfg, &p("lab", "h:1"), &writer(), |_| Ok(()));
         assert!(r.is_err());
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 1, "不可留下暫存檔");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// 設定資料夾是 junction（指向只有管理員讀得到的位置）：提權時不讀、不備份、不寫。
+    #[cfg(windows)]
+    #[test]
+    fn write_config_file_refuses_a_junction_when_elevated() {
+        let dir = temp_dir("write-junction");
+        let victim = dir.join("victim");
+        fs::create_dir_all(&victim).unwrap();
+        fs::write(victim.join(CONFIG_NAME), "secret = 1\n").unwrap();
+        let link = dir.join("config");
+        let out = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&link)
+            .arg(&victim)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let strict = AtomicWriter {
+            strict: true,
+            nonce: &backup::os_random_u64,
+        };
+        let mut backed_up = false;
+        let r = write_config_file(&link.join(CONFIG_NAME), &p("lab", "h:1"), &strict, |_| {
+            backed_up = true;
+            Ok(())
+        });
+        assert!(r.is_err());
+        assert!(!backed_up, "不可把連結指向的內容寫進備份");
+        assert_eq!(
+            fs::read_to_string(victim.join(CONFIG_NAME)).unwrap(),
+            "secret = 1\n"
+        );
+        let _ = fs::remove_dir(&link);
         let _ = fs::remove_dir_all(&dir);
     }
 
