@@ -2,9 +2,10 @@
 //!
 //! 本程式以系統管理員身分執行（`requireAdministrator`）。安裝程式允許自訂資料夾；裝在一般使用者
 //! 可寫入的位置時，其他程式可以替換執行檔或放進 DLL，等使用者同意 UAC 就得到系統管理員權限。
-//! 判斷規則與執行 RustDesk 之前的檢查相同，見 `winexetrust`。
+//! 判斷規則與執行 RustDesk 之前的檢查相同，見 `winexetrust`；另外接受只有系統管理員能更改的
+//! 資料夾連結（例如 Program Files 被移到其他磁碟），連結本身與實際位置都要通過完整的檢查。
 //!
-//! 無法判定時（讀不到權限、路徑經過連結、查不到本程式有沒有提升權限）一律拒絕（fail closed）。
+//! 無法判定時（讀不到權限、連結通往網路位置、查不到本程式有沒有提升權限）一律拒絕（fail closed）。
 //! 檔案只是暫時被其他程式使用時會重試，仍然無法檢查才拒絕。
 //! 只有兩種情況不檢查：
 //! - 確定沒有提升權限：沒有額外的權限可以被取得。
@@ -67,7 +68,10 @@ fn check(
         path: UNKNOWN_EXE.into(),
         reason: Reason::Unreadable(e),
     })?;
-    retry_while_in_use(&|| winexetrust::verify(&exe).map(drop), &thread::sleep)
+    retry_while_in_use(
+        &|| winexetrust::verify_through_links(&exe).map(drop),
+        &thread::sleep,
+    )
 }
 
 /// 檔案使用中才重試，每次都從頭完整檢查；其他結果直接採用。最後仍在使用中就視為無法確認。
@@ -111,23 +115,36 @@ fn refuse(problem: &Untrusted, download_page: &str) -> ! {
 enum Remedy {
     /// 檔案被其他程式使用，與安裝位置無關：稍後再啟動，不需要重新安裝。
     TryAgain,
-    /// 已經在建議的資料夾裡，只是路徑經過連結（例如 Program Files 被移到其他磁碟）：
-    /// 改以實際位置安裝。兩個路徑是同一個資料夾，不可請使用者刪除原本位置的檔案。
+    /// 已經在建議的資料夾裡，問題也出在這裡：重新安裝沒有幫助，要修正有問題的位置。
+    FixLocation,
+    /// 已經在建議的資料夾裡，但啟動的路徑經過不安全的連結：改以實際位置安裝。
+    /// 兩個路徑是同一個資料夾，不可請使用者刪除原本位置的檔案。
     UseRealPath,
     /// 改裝到建議的資料夾，再刪除原本位置的檔案。
     Reinstall,
 }
 
-/// `exe` 是啟動時的路徑，`real_exe` 是解析所有連結之後的路徑。只影響說明，不影響是否拒絕。
+/// `exe` 是啟動時的路徑，`real_exe` 是解析所有連結之後的路徑，`folder` 是建議的資料夾（實際位置）。
+/// 只影響說明，不影響是否拒絕。
 fn remedy(problem: &Untrusted, exe: &Path, real_exe: &Path, folder: &Path) -> Remedy {
-    let lower = |p: &Path| p.to_string_lossy().to_lowercase();
-    let in_folder = |exe: &Path| exe.parent().is_some_and(|p| lower(p) == lower(folder));
+    let lower = |p: &Path| PathBuf::from(p.to_string_lossy().to_lowercase());
+    let (place, exe, real_exe, folder) = (
+        lower(&problem.path),
+        lower(exe),
+        lower(real_exe),
+        lower(folder),
+    );
+    let in_folder = |exe: &Path| exe.parent() == Some(folder.as_path());
+    // 有問題的是實際位置的某一層，或資料夾裡的檔案，而不是通往這裡的連結
+    let at_real_location = real_exe.starts_with(&place) || place.starts_with(&folder);
     if problem.in_use() {
         Remedy::TryAgain
-    } else if in_folder(real_exe) && !in_folder(exe) {
-        Remedy::UseRealPath
-    } else {
+    } else if !in_folder(&real_exe) {
         Remedy::Reinstall
+    } else if in_folder(&exe) || at_real_location {
+        Remedy::FixLocation
+    } else {
+        Remedy::UseRealPath
     }
 }
 
@@ -141,6 +158,7 @@ fn message(
 ) -> String {
     let key = match remedy {
         Remedy::TryAgain => "err.install_in_use",
+        Remedy::FixLocation => "err.install_fix_location",
         Remedy::UseRealPath => "err.install_linked",
         Remedy::Reinstall => "err.unsafe_install",
     };
@@ -153,15 +171,16 @@ fn message(
             ("folder", &folder.display().to_string()),
         ],
     );
-    if remedy == Remedy::TryAgain || download_page.is_empty() {
+    let needs_installer = matches!(remedy, Remedy::UseRealPath | Remedy::Reinstall);
+    if !needs_installer || download_page.is_empty() {
         return text;
     }
     let download = trf("err.install_download", &[("url", download_page)]);
     format!("{text}\n\n{download}")
 }
 
-/// 建議的安裝位置，也是安裝程式的預設位置。Program Files 是連結時用它的實際位置，
-/// 因為檢查不接受經過連結的路徑。只用於顯示，查不到時以資料夾名稱代替。
+/// 建議的安裝位置，也是安裝程式的預設位置。Program Files 是連結時用它的實際位置：
+/// 連結不安全時只有實際位置可以使用。只用於說明，查不到時以資料夾名稱代替。
 fn recommended_folder() -> PathBuf {
     super::known_folder(&super::FOLDERID_PROGRAM_FILES)
         .map(|p| real_path(&p))
@@ -326,23 +345,41 @@ mod tests {
         let real = r"d:\program files\RDSWITCH\rdswitch.exe"; // 不分大小寫
         let linked = r"C:\Program Files\rdswitch\rdswitch.exe";
         let custom = r"D:\Tools\rdswitch\rdswitch.exe";
-        let redirected = || problem(r"C:\Program Files", Reason::Redirected);
 
-        assert_eq!(remedy(&redirected(), linked, real), Remedy::UseRealPath);
-        // 連結通往別的資料夾：要搬到建議的位置
-        assert_eq!(remedy(&redirected(), linked, custom), Remedy::Reinstall);
+        // 連結不能跟隨，或它與它的上層可以由其他人更改
+        let on_link = [
+            problem(r"C:\Program Files", Reason::Redirected),
+            writable(r"C:\Program Files"),
+            writable(r"C:\"),
+        ];
+        for problem in on_link {
+            assert_eq!(remedy(&problem, linked, real), Remedy::UseRealPath);
+            // 連結通往別的資料夾：要搬到建議的位置
+            assert_eq!(remedy(&problem, linked, custom), Remedy::Reinstall);
+        }
         assert_eq!(remedy(&writable(custom), custom, custom), Remedy::Reinstall);
-        // 已經在建議的位置，問題出在權限
-        assert_eq!(remedy(&writable(real), real, real), Remedy::Reinstall);
+        // 已經在建議的位置，問題也出在那裡：不論有沒有經過連結，重新安裝都沒有幫助
+        for place in [
+            real,
+            r"D:\Program Files\rdswitch\x.dll",
+            r"D:\Program Files\rdswitch",
+            r"D:\Program Files",
+            r"D:\",
+        ] {
+            for exe in [linked, real] {
+                assert_eq!(remedy(&writable(place), exe, real), Remedy::FixLocation);
+            }
+        }
         // 使用中優先：不論裝在哪裡都不請使用者重新安裝
         for (exe, real) in [(linked, real), (custom, custom), (real, real)] {
             assert_eq!(remedy(&in_use(exe), exe, real), Remedy::TryAgain);
         }
     }
 
-    /// 以真實的 junction 模擬 Program Files 被移到別處。
+    /// 以真實的 junction 模擬 Program Files 被移到別處，而連結可以由一般使用者更改：
+    /// 仍然拒絕，並請使用者改用實際位置。連結安全而放行的情況見 `winexetrust` 的測試。
     #[test]
-    fn an_install_through_a_link_is_pointed_to_the_real_folder() {
+    fn an_install_through_an_unsafe_link_is_pointed_to_the_real_folder() {
         let dir = tempfile::tempdir().unwrap();
         let base = real_path(dir.path());
         let (moved, link) = (base.join("moved"), base.join("Program Files"));
@@ -358,6 +395,9 @@ mod tests {
         let folder = real_path(&link).join("rdswitch");
         assert_eq!(folder, moved.join("rdswitch"));
         let exe = link.join("rdswitch").join("rdswitch.exe");
+        for elevation in CHECKED {
+            assert!(check(false, elevation, Ok(exe.clone())).is_err());
+        }
         let problem = Untrusted {
             path: link,
             reason: Reason::Redirected,
@@ -386,18 +426,23 @@ mod tests {
         }
     }
 
-    /// 只是使用中時不提安裝位置與下載網址，免得使用者以為要重新安裝。
+    /// 重新安裝沒有幫助時不提建議的位置與下載網址，免得使用者以為要重新安裝。
     #[test]
-    fn the_message_for_a_file_in_use_does_not_ask_to_reinstall() {
+    fn the_message_offers_no_installer_when_reinstalling_does_not_help() {
         let folder = Path::new(r"C:\Program Files\rdswitch");
         let exe = r"D:\Tools\rdswitch.exe";
         let dll = r"D:\Tools\x.dll";
-        let text = message(Path::new(exe), &in_use(dll), Remedy::TryAgain, folder, PAGE);
-        for part in [exe, dll] {
-            assert!(text.lines().any(|l| l.ends_with(part)), "{part}: {text}");
-        }
-        for absent in [folder.to_str().unwrap(), PAGE, "{"] {
-            assert!(!text.contains(absent), "{absent}: {text}");
+        for (problem, remedy) in [
+            (in_use(dll), Remedy::TryAgain),
+            (writable(dll), Remedy::FixLocation),
+        ] {
+            let text = message(Path::new(exe), &problem, remedy, folder, PAGE);
+            for part in [exe, dll] {
+                assert!(text.lines().any(|l| l.ends_with(part)), "{part}: {text}");
+            }
+            for absent in [folder.to_str().unwrap(), PAGE, "{"] {
+                assert!(!text.contains(absent), "{absent}: {text}");
+            }
         }
     }
 }

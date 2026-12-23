@@ -8,6 +8,7 @@
 //! - 更上層的資料夾：非管理員可以新增項目，但不能改名、刪除或更改既有的項目。
 //! - 磁碟根目錄：見 `OthersMay::VOLUME_ROOT`。
 //! - 路徑上不得有 symlink、junction、掛載點或 subst 磁碟代號：連結本身可能被改指到別處。
+//!   `verify_through_links` 另外接受安全的資料夾連結，見該函式。
 //!
 //! 避免「檢查後、執行前被替換」（TOCTOU）：由根目錄往下逐層開啟，檢查的是已開啟的 handle，
 //! 而且持有到 `TrustedExe` 被丟棄為止。持有期間檢查過的項目都無法改名或刪除，檔案也無法寫入；
@@ -15,7 +16,7 @@
 //!
 //! 任何一步查詢失敗都視為不可信（fail closed）。
 
-use super::securefs;
+use super::securefs::{self, Opened};
 use super::winacl::{self, AclError, OthersMay, Violation};
 use std::ffi::OsStr;
 use std::fmt;
@@ -27,10 +28,13 @@ use windows_sys::Win32::Foundation::ERROR_SHARING_VIOLATION;
 /// 執行檔會載入的檔案與資料夾的數量上限。官方版本約一百個；超過就無法在合理時間內逐一確認。
 const MAX_LOADED: usize = 4_096;
 
+/// 最多跟隨幾個資料夾連結。正常只有一個（例如 Program Files 被移到其他磁碟）；上限也避免循環。
+const MAX_LINKS: usize = 8;
+
 /// 不可信的位置與原因。
 #[derive(Debug)]
 pub struct Untrusted {
-    /// 有問題的檔案或資料夾：執行檔、它會載入的檔案，或某一層上層資料夾。
+    /// 有問題的檔案或資料夾：執行檔、它會載入的檔案、某一層上層資料夾，或經過的連結本身。
     pub path: PathBuf,
     pub reason: Reason,
 }
@@ -92,7 +96,7 @@ impl fmt::Display for Reason {
 #[derive(Debug)]
 pub struct TrustedExe {
     path: PathBuf,
-    /// 檢查過的所有項目：由根目錄到執行檔，以及執行檔會載入的檔案。
+    /// 檢查過的所有項目：由根目錄到執行檔、經過的連結，以及執行檔會載入的檔案。
     _held: Vec<File>,
 }
 
@@ -148,27 +152,100 @@ impl Position {
 /// 擁有者與 DACL 的檢查方式；由外部注入，讓其他規則可以在一般權限下測試。
 type AclCheck<'a> = &'a dyn Fn(&File, OthersMay) -> Result<(), AclError>;
 
-/// 確認 `path` 可以用系統管理員權限執行。只讀取檔案資訊，不執行也不修改任何東西。
-pub fn verify(path: &Path) -> Result<TrustedExe, Untrusted> {
-    verify_with(path, &winacl::verify)
+/// 路徑上的資料夾是連結時怎麼處理。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Links {
+    Refuse,
+    Follow,
 }
 
-fn verify_with(path: &Path, acl: AclCheck) -> Result<TrustedExe, Untrusted> {
+/// 確認 `path` 可以用系統管理員權限執行。只讀取檔案資訊，不執行也不修改任何東西。
+pub fn verify(path: &Path) -> Result<TrustedExe, Untrusted> {
+    verify_with(path, Links::Refuse, &winacl::verify)
+}
+
+/// 同 `verify`，但路徑上的資料夾可以是 junction 或 symlink，條件是非管理員無法改變它通往哪裡：
+/// - 連結所在的每一層上層資料夾符合一般規則，因此連結不能被改名、刪除或替換。
+/// - 連結本身由系統管理員擁有，非管理員只能讀取，因此不能改指到別處。
+/// - 連結的目標由它自己的磁碟根目錄開始，逐層做同樣完整的檢查；目標路徑上的連結也一樣。
+///
+/// 目標不在本機磁碟、是掛載點或連結太多時仍然拒絕。執行檔與它會載入的檔案不可以是連結。
+pub fn verify_through_links(path: &Path) -> Result<TrustedExe, Untrusted> {
+    verify_with(path, Links::Follow, &winacl::verify)
+}
+
+fn verify_with(path: &Path, links: Links, acl: AclCheck) -> Result<TrustedExe, Untrusted> {
     if !is_plain_local(path) {
         return Err(Untrusted::new(path, Reason::NotLocalPath));
     }
     // 之後每一層都會確認實際位置與這個路徑相同
-    let path = plain_path(path).map_err(|e| Untrusted::new(path, Reason::Unreadable(e)))?;
+    let mut path = plain_path(path).map_err(|e| Untrusted::new(path, Reason::Unreadable(e)))?;
+    let mut held = vec![];
+    for _ in 0..=MAX_LINKS {
+        match hold_levels(&path, links, acl, &mut held)? {
+            Some(target) => path = target,
+            None => {
+                held.extend(open_loaded_files(&path, acl, MAX_LOADED)?);
+                return Ok(TrustedExe { path, _held: held });
+            }
+        }
+    }
+    Err(Untrusted::new(&path, Reason::Redirected))
+}
+
+/// 由根目錄往下檢查並持有每一層：上層確認並鎖住之後，下一層才開啟，開到的就不會是被換過的位置。
+/// 可以跟隨的連結也檢查並持有，然後停下，回傳把它換成目標之後的完整路徑，由呼叫端重新檢查。
+fn hold_levels(
+    path: &Path,
+    links: Links,
+    acl: AclCheck,
+    held: &mut Vec<File>,
+) -> Result<Option<PathBuf>, Untrusted> {
     let levels: Vec<&Path> = path.ancestors().collect();
-    // 由根目錄往下：上層確認並鎖住之後，下一層才開啟，開到的就不會是被換過的位置
-    let mut held = levels
-        .iter()
-        .enumerate()
-        .rev()
-        .map(|(above, level)| open_checked(level, Position::of(level, above), acl))
-        .collect::<Result<Vec<_>, _>>()?;
-    held.extend(open_loaded_files(&path, acl, MAX_LOADED)?);
-    Ok(TrustedExe { path, _held: held })
+    for (above, level) in levels.iter().enumerate().rev() {
+        let position = Position::of(level, above);
+        if links == Links::Follow && !position.is_file() {
+            if let Some(link) = open_link(level, acl)? {
+                held.push(link); // 先持有才讀取目標，讀到的就是檢查過的那一個連結
+                return follow(level, path).map(Some);
+            }
+        }
+        held.push(open_checked(level, position, acl)?);
+    }
+    Ok(None)
+}
+
+/// `path` 是連結時檢查並開啟連結本身；不是連結時回傳 `None`。
+fn open_link(path: &Path, acl: AclCheck) -> Result<Option<File>, Untrusted> {
+    let refuse = |reason| Untrusted::new(path, reason);
+    let open =
+        |sharing| securefs::open_item(path, sharing).map_err(|e| refuse(Reason::Unreadable(e)));
+    if !matches!(open(securefs::Sharing::ReadWrite)?, Opened::Link(_)) {
+        return Ok(None);
+    }
+    // 目標記在連結本身的資料裡，有寫入資料或屬性的權限就能改寫：比照檔案，非管理員只能讀取，
+    // 持有期間也不允許寫入
+    let Opened::Link(link) = open(securefs::Sharing::ReadOnly)? else {
+        return Err(refuse(Reason::Redirected));
+    };
+    check_acl(path, &link, OthersMay::READ, acl)?;
+    Ok(Some(link))
+}
+
+/// `path` 經過 `link` 時，把 `link` 換成它的目標。
+fn follow(link: &Path, path: &Path) -> Result<PathBuf, Untrusted> {
+    let unsupported = || Untrusted::new(link, Reason::Redirected);
+    let target = fs::read_link(link).map_err(|_| unsupported())?;
+    let target = local_target(&target).ok_or_else(unsupported)?;
+    let rest = path.strip_prefix(link).map_err(|_| unsupported())?;
+    let path = target.join(rest);
+    plain_path(&path).map_err(|e| Untrusted::new(&path, Reason::Unreadable(e)))
+}
+
+/// 連結的目標；只接受本機磁碟上的完整路徑。網路位置、沒有磁碟代號的掛載點與相對路徑回傳 `None`。
+fn local_target(target: &Path) -> Option<PathBuf> {
+    let target = without_verbatim_prefix(target);
+    is_plain_local(&target).then_some(target)
 }
 
 /// 檢查並開啟 `exe` 會從自己的資料夾載入的所有檔案。那個資料夾必須已經檢查過並持有：
@@ -259,13 +336,18 @@ fn open_checked(path: &Path, position: Position, acl: AclCheck) -> Result<File, 
     if !expected {
         return Err(refuse(Reason::WrongType));
     }
-    acl(&file, position.others_may()).map_err(|e| {
-        refuse(match e {
+    check_acl(path, &file, position.others_may(), acl)?;
+    Ok(file)
+}
+
+fn check_acl(path: &Path, file: &File, others: OthersMay, acl: AclCheck) -> Result<(), Untrusted> {
+    acl(file, others).map_err(|e| {
+        let reason = match e {
             AclError::Violation(v) => Reason::Acl(v),
             AclError::Query(e) => Reason::Unreadable(e),
-        })
-    })?;
-    Ok(file)
+        };
+        Untrusted::new(path, reason)
+    })
 }
 
 /// 同一個路徑的一般形式：去掉 `\\?\`、展開 8.3 短檔名，不解析連結。路徑必須存在。
@@ -309,8 +391,24 @@ mod tests {
 
     const EXE: &str = "RustDesk.exe";
 
+    const USERS: &str = "S-1-5-32-545";
+
     fn accept(_: &File, _: OthersMay) -> Result<(), AclError> {
         Ok(())
+    }
+
+    fn verify_with(path: &Path, acl: AclCheck) -> Result<TrustedExe, Untrusted> {
+        super::verify_with(path, Links::Refuse, acl)
+    }
+
+    fn follow_with(path: &Path, acl: AclCheck) -> Result<TrustedExe, Untrusted> {
+        super::verify_with(path, Links::Follow, acl)
+    }
+
+    /// 開到的是不是連結本身（而不是它的目標）。
+    fn is_link(file: &File) -> bool {
+        use std::os::windows::fs::MetadataExt;
+        file.metadata().unwrap().file_attributes() & 0x400 != 0 // FILE_ATTRIBUTE_REPARSE_POINT
     }
 
     fn system_exe() -> PathBuf {
@@ -511,6 +609,155 @@ mod tests {
         assert!(t.exe().is_file());
     }
 
+    /// 連結在執行檔所在的資料夾，或更上層（例如 Program Files 本身）：
+    /// 回傳連結要指向的位置，以及執行檔在連結底下的相對路徑。
+    fn link_shapes(t: &Fixture) -> [(PathBuf, PathBuf); 2] {
+        [
+            (t.folder(), EXE.into()),
+            (t.0.clone(), Path::new("app").join(EXE)),
+        ]
+    }
+
+    /// 權限都符合的 junction 可以跟隨：檢查並持有連結本身、它的上層、實際位置的每一層與會載入的檔案。
+    /// 連結本身適用最嚴格的規則，持有期間不能移除、改名或改寫。
+    #[test]
+    fn a_safe_folder_link_is_followed_to_the_real_location() {
+        let t = Fixture::new("follow");
+        let loaded = t.add_loaded_files().len();
+        for (target, rest) in link_shapes(&t) {
+            let link = t.0.join("link");
+            junction(&link, &target);
+            let exe = link.join(rest);
+            let e = verify_with(&exe, &accept).unwrap_err();
+            assert!(matches!(e.reason, Reason::Redirected), "{e:?}");
+
+            let link_rules = RefCell::new(vec![]);
+            let trusted = follow_with(&exe, &|f, others| {
+                if is_link(f) {
+                    link_rules.borrow_mut().push(others);
+                }
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(trusted.path(), t.exe());
+            assert_eq!(link_rules.into_inner(), [OthersMay::READ]);
+            let levels = link.ancestors().count() + t.exe().ancestors().count();
+            assert_eq!(trusted.held_count(), levels + loaded);
+
+            assert!(fs::remove_dir(&link).is_err());
+            assert!(fs::rename(&link, t.0.join("renamed")).is_err());
+            assert!(open_link_for_writing(&link).is_err());
+            drop(trusted);
+            open_link_for_writing(&link).unwrap();
+            fs::remove_dir(&link).unwrap(); // 只移除 junction 本身
+        }
+        assert!(t.exe().is_file());
+    }
+
+    /// 以改寫目標所需的權限開啟連結本身。
+    fn open_link_for_writing(link: &Path) -> io::Result<File> {
+        use std::os::windows::fs::OpenOptionsExt;
+        fs::OpenOptions::new()
+            .write(true)
+            .custom_flags(0x0220_0000) // FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT
+            .open(link)
+    }
+
+    /// 連結指向另一個連結時，兩個連結、它們的上層與實際位置的每一層，任何一個不符合都要拒絕並指出。
+    #[test]
+    fn a_problem_on_either_side_of_any_link_is_refused_and_named() {
+        let t = Fixture::new("chain");
+        let (outer, inner) = (t.0.join("outer"), t.0.join("inner"));
+        junction(&inner, &t.0);
+        junction(&outer, &inner);
+        let exe = t.exe();
+        let expected: Vec<&Path> = [outer.as_path(), &inner, &exe]
+            .into_iter()
+            .flat_map(|p| p.ancestors().collect::<Vec<_>>().into_iter().rev())
+            .collect();
+        let through = outer.join("app").join(EXE);
+        for (bad, level) in expected.iter().enumerate() {
+            let calls = Cell::new(0);
+            let e = follow_with(&through, &|_, _| {
+                calls.set(calls.get() + 1);
+                if calls.get() <= bad {
+                    return Ok(());
+                }
+                Err(AclError::Violation(Violation::NoAcl))
+            })
+            .unwrap_err();
+            assert_eq!(&e.path, level);
+            assert!(matches!(e.reason, Reason::Acl(_)), "{e:?}");
+            assert_eq!(calls.get(), bad + 1);
+        }
+        let trusted = follow_with(&through, &accept).unwrap();
+        assert_eq!(trusted.path(), exe);
+        assert_eq!(trusted.held_count(), expected.len());
+    }
+
+    /// 使用者自己建立的 junction 可以被改指到別處。其他位置都當成符合，單獨確認連結本身的權限會被擋下。
+    #[test]
+    fn a_real_user_writable_link_is_refused() {
+        let t = Fixture::new("user-link");
+        for (target, rest) in link_shapes(&t) {
+            let link = t.0.join("link");
+            junction(&link, &target);
+            let e = follow_with(&link.join(rest), &|f, others| {
+                if is_link(f) {
+                    winacl::verify(f, others)
+                } else {
+                    Ok(())
+                }
+            })
+            .unwrap_err();
+            assert_eq!(e.path, link);
+            assert!(matches!(e.reason, Reason::Acl(_)), "{e:?}");
+            fs::remove_dir(&link).unwrap();
+        }
+    }
+
+    #[test]
+    fn links_are_followed_only_up_to_the_limit() {
+        let t = Fixture::new("many-links");
+        let mut target = t.folder();
+        for count in 1..=MAX_LINKS + 1 {
+            let link = t.0.join(format!("link{count}"));
+            junction(&link, &target);
+            let result = follow_with(&link.join(EXE), &accept);
+            if count <= MAX_LINKS {
+                assert_eq!(result.unwrap().path(), t.exe());
+            } else {
+                let e = result.unwrap_err();
+                assert!(matches!(e.reason, Reason::Redirected), "{e:?}");
+            }
+            target = link;
+        }
+        let endless = t.0.join("endless");
+        junction(&endless, &endless);
+        assert!(follow_with(&endless.join(EXE), &accept).is_err());
+    }
+
+    /// 只跟隨通往本機磁碟的連結；網路位置與掛載點的權限不由這裡檢查的項目決定。
+    #[test]
+    fn only_targets_on_local_disks_are_followed() {
+        for (target, local) in [
+            (r"\\?\D:\Program Files", Some(r"D:\Program Files")),
+            (r"D:\Program Files", Some(r"D:\Program Files")),
+            (r"\\?\D:\", Some(r"D:\")),
+            (r"\\192.0.2.1\share\Program Files", None),
+            (r"\\?\UNC\192.0.2.1\share\Program Files", None),
+            (r"\\?\Volume{00000000-0000-0000-0000-000000000000}\", None),
+            (r"\\.\D:\Program Files", None),
+            (r"..\Program Files", None),
+            (r"D:\a\..\Program Files", None),
+            (r"\Program Files", None),
+            ("", None),
+        ] {
+            let expected = local.map(PathBuf::from);
+            assert_eq!(local_target(Path::new(target)), expected, "{target}");
+        }
+    }
+
     /// 持有期間不能替換執行檔或任何上層，但可以執行；放開之後恢復。
     #[test]
     fn nothing_can_be_swapped_while_the_result_is_held() {
@@ -672,9 +919,11 @@ mod tests {
         let data = t.folder().join("data");
         let link = data.join("again");
         junction(&link, &data);
-        let e = verify_with(&t.exe(), &accept).unwrap_err();
-        assert!(matches!(e.reason, Reason::Redirected), "{e:?}");
-        assert_eq!(e.path, link);
+        for verify in [verify_with, follow_with] {
+            let e = verify(&t.exe(), &accept).unwrap_err();
+            assert!(matches!(e.reason, Reason::Redirected), "{e:?}");
+            assert_eq!(e.path, link);
+        }
         fs::remove_dir(&link).unwrap(); // 只移除 junction 本身
         verify_with(&t.exe(), &accept).unwrap();
     }
@@ -703,51 +952,118 @@ mod tests {
         assert_eq!(trusted.path(), t.exe());
     }
 
+    /// 在真正的 Program Files 建立測試用的安裝，需要系統管理員權限。
+    fn in_program_files(tag: &str) -> Fixture {
+        let name = format!("rdswitch-{tag}-test-{}", std::process::id());
+        let base = super::super::known_folder(&super::super::FOLDERID_PROGRAM_FILES)
+            .unwrap()
+            .join(name);
+        Fixture::create(&base).unwrap_or_else(|e| {
+            panic!(
+                "無法建立 {}，這個測試需要系統管理員權限：{e}",
+                base.display()
+            )
+        })
+    }
+
+    /// 執行 icacls；`/L` 表示更改連結本身，不是它的目標（一般檔案與資料夾不受影響）。
+    fn icacls(target: &Path, action: &str, principal: &str) {
+        run(
+            "icacls",
+            &[
+                target.as_ref(),
+                action.as_ref(),
+                principal.as_ref(),
+                "/L".as_ref(),
+            ],
+        );
+    }
+
+    fn allow_users(target: &Path) {
+        icacls(target, "/grant", &format!("*{USERS}:M"));
+    }
+
+    /// 逐一把 `targets` 開放給 Users 修改：每次都要拒絕並指出那個位置，恢復後又可信。
+    fn assert_refused_while_users_may_modify(
+        targets: impl IntoIterator<Item = PathBuf>,
+        verify: &dyn Fn() -> Result<TrustedExe, Untrusted>,
+    ) {
+        drop(verify().unwrap());
+        for target in targets {
+            allow_users(&target);
+            let e = verify().unwrap_err();
+            assert_eq!(e.path, target);
+            assert!(
+                matches!(&e.reason, Reason::Acl(Violation::Writable { sid, .. }) if sid == USERS),
+                "{e:?}"
+            );
+            icacls(&target, "/remove:g", &format!("*{USERS}"));
+            drop(verify().unwrap());
+        }
+    }
+
     /// 正式的檢查搭配真正的 Program Files：一般安裝可信；執行檔、它會載入的檔案、
     /// 所在資料夾或上層開放給 Users 修改後都要拒絕，恢復後又可信。
     /// CI 一定會執行，沒有權限就算失敗。本機要在系統管理員終端機執行：
-    /// `cargo test --lib program_files_is_trusted -- --ignored`
+    /// `cargo test --lib program_files_ -- --ignored`
     #[test]
     #[cfg_attr(
         not(ci),
         ignore = "需要系統管理員權限才能寫入 Program Files；CI 會執行"
     )]
     fn program_files_is_trusted_until_users_may_modify_it() {
-        let name = format!("rdswitch-trust-test-{}", std::process::id());
-        let base = super::super::known_folder(&super::super::FOLDERID_PROGRAM_FILES)
-            .unwrap()
-            .join(name);
-        let t = Fixture::create(&base).unwrap_or_else(|e| {
-            panic!(
-                "無法建立 {}，這個測試需要系統管理員權限：{e}",
-                base.display()
-            )
-        });
+        let t = in_program_files("trust");
         let mut targets = t.add_loaded_files();
         targets.extend([t.exe(), t.folder(), t.0.clone()]);
-        let users = "*S-1-5-32-545";
-        let grant = format!("{users}:M");
-        let allow_users = |target: &Path| {
-            run(
-                "icacls",
-                &[target.as_ref(), "/grant".as_ref(), grant.as_ref()],
-            );
-        };
         allow_users(&t.folder().join("readme.txt")); // 不會被載入，不影響結果
-        verify(&t.exe()).unwrap();
-        for target in targets {
-            allow_users(&target);
-            let e = verify(&t.exe()).unwrap_err();
-            assert_eq!(e.path, target);
-            assert!(
-                matches!(&e.reason, Reason::Acl(Violation::Writable { sid, .. }) if sid == "S-1-5-32-545"),
-                "{e:?}"
-            );
-            run(
-                "icacls",
-                &[target.as_ref(), "/remove:g".as_ref(), users.as_ref()],
-            );
-            verify(&t.exe()).unwrap();
+        assert_refused_while_users_may_modify(targets, &|| verify(&t.exe()));
+    }
+
+    /// 同上，但經過真正的 junction：連結本身與實際位置都只有系統管理員能更改時放行，
+    /// 其中任何一個開放給 Users 修改就拒絕。
+    #[test]
+    #[cfg_attr(
+        not(ci),
+        ignore = "需要系統管理員權限才能寫入 Program Files；CI 會執行"
+    )]
+    fn program_files_link_is_trusted_until_users_may_modify_it() {
+        /// 只移除 junction 本身；測試失敗時也要清除。
+        struct Link(PathBuf);
+        impl Drop for Link {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir(&self.0);
+            }
         }
+
+        let t = in_program_files("link");
+        let mut targets = t.add_loaded_files();
+        targets.extend([t.exe(), t.folder(), t.0.clone()]);
+        let link = Link(t.0.with_extension("junction"));
+        junction(&link.0, &t.0);
+        targets.insert(link.0.clone());
+
+        let exe = link.0.join("app").join(EXE);
+        let e = verify(&exe).unwrap_err();
+        assert!(matches!(e.reason, Reason::Redirected), "{e:?}");
+        assert_eq!(verify_through_links(&exe).unwrap().path(), t.exe());
+        assert_refused_while_users_may_modify(targets, &|| verify_through_links(&exe));
+    }
+
+    /// 上面兩個測試要靠 `icacls /L` 更改連結本身；這裡以一般權限確認它不會改到目標。
+    #[test]
+    fn icacls_changes_the_link_and_not_its_target() {
+        let t = Fixture::new("icacls");
+        let link = t.0.join("link");
+        junction(&link, &t.folder());
+        let acl_of = |p: &Path| {
+            let out = Command::new("icacls").arg(p).arg("/L").output().unwrap();
+            String::from_utf8_lossy(&out.stdout).replace(&*p.to_string_lossy(), "")
+        };
+        let before = [&link, &t.folder()].map(|p| acl_of(p));
+        allow_users(&link);
+        assert_ne!(acl_of(&link), before[0]);
+        assert_eq!(acl_of(&t.folder()), before[1]);
+        icacls(&link, "/remove:g", &format!("*{USERS}"));
+        assert_eq!(acl_of(&link), before[0]);
     }
 }

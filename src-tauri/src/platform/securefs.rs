@@ -825,7 +825,7 @@ mod imp {
         Ok(PathBuf::from(OsString::from_wide(&long)))
     }
 
-    pub fn open_in_place(path: &Path, sharing: Sharing) -> io::Result<Option<File>> {
+    pub fn open_item(path: &Path, sharing: Sharing) -> io::Result<Opened> {
         let share = match sharing {
             Sharing::ReadOnly => FILE_SHARE_READ,
             Sharing::ReadWrite => FILE_SHARE_READ | FILE_SHARE_WRITE,
@@ -835,14 +835,30 @@ mod imp {
             .share_mode(share)
             .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
             .open(path)?;
-        if is_link_or_reparse(&file.metadata()?) {
-            return Ok(None);
-        }
+        let is_link = is_link_or_reparse(&file.metadata()?);
         // 根目錄不另外解析（與 `expected_path` 不同）：subst 的磁碟代號也算是被導向別處
         let expected: Vec<u16> = path.as_os_str().encode_wide().collect();
         let actual = Win32Paths.final_path(&file)?;
-        Ok(same_win_path(&expected, &actual, &eq_ignore_case).then_some(file))
+        Ok(if !same_win_path(&expected, &actual, &eq_ignore_case) {
+            Opened::Elsewhere
+        } else if is_link {
+            Opened::Link(file)
+        } else {
+            Opened::InPlace(file)
+        })
     }
+}
+
+/// `open_item` 開到的東西。
+#[cfg(windows)]
+#[derive(Debug)]
+pub enum Opened {
+    /// 就在指定的位置，而且不是連結。
+    InPlace(File),
+    /// 指定的位置是 symlink、junction 或掛載點。開啟的是連結本身，不是它的目標。
+    Link(File),
+    /// 上層經過連結或磁碟代號對應，實際位置在別處。
+    Elsewhere,
 }
 
 /// 持有 handle 期間，其他程式還可以怎麼開啟同一個項目。一律不允許刪除與改名。
@@ -861,12 +877,21 @@ pub fn long_path(path: &Path) -> io::Result<std::path::PathBuf> {
     imp::long_path(path)
 }
 
-/// 開啟檔案或資料夾，並確認開到的就是 `path` 這個位置。經過 symlink、junction、掛載點或
-/// subst 磁碟代號而落在別處時回傳 `None`。`path` 必須是長檔名形式（見 `long_path`）。
-/// 持有期間這個項目與它的上層都無法改名或刪除。
+/// 開啟檔案、資料夾或連結本身（不跟隨連結），並分辨開到的是什麼。
+/// `path` 必須是長檔名形式（見 `long_path`）。持有期間這個項目與它的上層都無法改名或刪除。
+#[cfg(windows)]
+pub fn open_item(path: &Path, sharing: Sharing) -> io::Result<Opened> {
+    imp::open_item(path, sharing)
+}
+
+/// 同 `open_item`，但只接受不經過任何 symlink、junction、掛載點或 subst 磁碟代號的項目，
+/// 否則回傳 `None`。
 #[cfg(windows)]
 pub fn open_in_place(path: &Path, sharing: Sharing) -> io::Result<Option<File>> {
-    imp::open_in_place(path, sharing)
+    Ok(match open_item(path, sharing)? {
+        Opened::InPlace(file) => Some(file),
+        Opened::Link(_) | Opened::Elsewhere => None,
+    })
 }
 
 /// 確保私有資料夾存在且安全；見模組說明。回傳值必須持有到檔案寫完為止。
