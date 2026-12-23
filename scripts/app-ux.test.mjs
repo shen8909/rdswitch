@@ -198,3 +198,32 @@ test("檢查進行中新增的伺服器，結束後會補查", async () => {
   assert.deepEqual(checked.at(-1), ["c.example:21116"]);
   assert.ok(!app.$("groups").innerHTML.includes("st-wait"));
 });
+
+const uses = (app) => app.calls.filter(([c]) => c === "use_profile").length;
+
+test("切換完成前停用切換按鈕，無關的成功訊息不會提早解除", async () => {
+  const app = await boot();
+  await app.click(app.button("b", "use"));
+  const locked = () => app.$("groups").innerHTML.includes('data-act="use" aria-disabled="true"');
+  assert.ok(locked());
+  assert.equal(app.$("apply-btn").disabled, true);
+  app.events.toast({ payload: { ok: true, msg: "已切換到「zzz」" } });
+  assert.ok(locked());
+  await app.click(app.button("b", "use"));
+  assert.equal(uses(app), 1);
+  app.events.toast({ payload: { ok: true, msg: "已切換到「b」" } });
+  assert.ok(!locked());
+  assert.equal(app.$("apply-btn").disabled, false);
+});
+
+test("切換失敗訊息或指令本身失敗都會解除停用", async () => {
+  const app = await boot();
+  await app.click(app.button("b", "use"));
+  app.events.toast({ payload: { ok: false, msg: "失敗" } });
+  assert.ok(!app.$("groups").innerHTML.includes("aria-disabled"));
+
+  const broken = await boot({ use_profile: () => Promise.reject(new Error("ipc")) });
+  await broken.click(broken.button("b", "use"));
+  assert.ok(!broken.$("groups").innerHTML.includes("aria-disabled"));
+  assert.ok(broken.$("toast").textContent.includes("ipc"));
+});

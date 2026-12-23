@@ -16,7 +16,7 @@ const reach = new Map(); // 伺服器位址 -> 最近一次的連線檢查結果
 let checking = false;
 let recheckPending = false; // 檢查進行中又有人要求檢查（例如剛新增伺服器），結束後補查
 let lastCheck = 0;
-let busy = false;
+let switching = null; // 切換中的 profile 名稱；收到這次切換的結果才解除
 let menuFor = null; // 目前開啟「更多」選單的 profile 名稱
 let menuBtn = null;
 let armedDelete = false;
@@ -31,7 +31,7 @@ applyStaticI18n();
 
 // ---------- Toast ----------
 let toastTimer;
-function toast(text, err) {
+function toast(text, err, sticky) {
   const el = $("toast");
   clearTimeout(toastTimer);
   if (!text) {
@@ -41,7 +41,7 @@ function toast(text, err) {
   el.textContent = text;
   el.className = "toast" + (err ? " err" : "");
   el.hidden = false;
-  if (!err) toastTimer = setTimeout(() => (el.hidden = true), 5000); // 錯誤訊息保留，直到下一次操作
+  if (!err && !sticky) toastTimer = setTimeout(() => (el.hidden = true), 5000); // 錯誤與進行中訊息保留，直到下一則
 }
 
 // ---------- 內容沒變就不寫入 DOM ----------
@@ -121,7 +121,7 @@ function row(p) {
       <div class="srv" title="${esc(srv)}">${esc(srv)}</div>
     </div>
     ${stHtml(p.server)}
-    ${on ? `<span class="pill act">${esc(t("row.in_use"))}</span>` : `<button class="btn act" data-act="use" aria-label="${esc(t("row.switch_to", { name: p.name }))}">${esc(t("row.switch"))}</button>`}
+    ${on ? `<span class="pill act">${esc(t("row.in_use"))}</span>` : `<button class="btn act" data-act="use"${switching !== null ? ' aria-disabled="true"' : ""} aria-label="${esc(t("row.switch_to", { name: p.name }))}">${esc(t("row.switch"))}</button>`}
     ${p.builtin ? '<span class="more-ph"></span>' : `<button class="more" data-act="more" aria-haspopup="menu" aria-expanded="false" aria-label="${esc(t("row.more", { name: p.name }))}">${ICON.dots}</button>`}
   </li>`;
 }
@@ -183,6 +183,7 @@ function render() {
   setText($("fav-warn-err"), state.favorites_error || ""); // 後端字串只用 textContent，不當 HTML
   $("admin-warn").hidden = !state.needs_admin;
   $("service-warn").hidden = !state.service_unsupported;
+  $("apply-btn").disabled = switching !== null;
   $("autostart").checked = state.autostart;
   $("lang").value = state.lang_setting;
   $("platform-desc").textContent = { windows: "Windows", macos: "macOS", linux: "Linux" }[state.platform] || state.platform;
@@ -329,11 +330,17 @@ document.addEventListener("keydown", (e) => {
 window.addEventListener("resize", () => closeMenu(false)); // 視窗縮放時選單位置會失準，直接收起
 
 // ---------- 清單操作 ----------
+// 用 aria-disabled 而不是 disabled：按鈕保有鍵盤焦點，螢幕閱讀器仍能得知它暫時無法使用
 function startSwitch(name) {
-  if (busy) return;
-  busy = true;
-  toast(t("toast.switching", { name }));
-  invoke("use_profile", { name });
+  if (switching !== null) return;
+  switching = name;
+  toast(t("toast.switching", { name }), false, true);
+  render();
+  invoke("use_profile", { name }).catch((e) => {
+    switching = null;
+    render();
+    toast(String(e), true);
+  });
 }
 
 $("groups").addEventListener("click", async (e) => {
@@ -455,8 +462,13 @@ setInterval(() => {
 
 // ---------- 事件 ----------
 listen("toast", (ev) => {
-  busy = false;
-  toast(ev.payload.msg, !ev.payload.ok);
+  const { ok, msg } = ev.payload;
+  // 後端沒有標示事件屬於哪個操作：成功訊息要含切換中的名稱才算完成；失敗訊息無法分辨，一律解除
+  if (switching !== null && (!ok || msg.includes(switching))) {
+    switching = null;
+    render();
+  }
+  toast(msg, !ok);
 });
 listen("changed", load);
 listen("update-available", load); // 背景檢查找到新版本：重新取得狀態，橫幅會自動出現
