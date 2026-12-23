@@ -134,7 +134,7 @@ RDS_E2E_PROFILE=<已存在的 profile 名稱> cargo test --manifest-path src-tau
 
 正式宣布前，請用真實的 release 完整測試一次：安裝版本 *N*、發佈 *N+1*，確認橫幅出現且更新能順利安裝。（下面的自動化測試涵蓋簽章檢查，**不包含**真實的發佈來源，以及安裝與重新啟動這一步。）
 
-**簽章測試（Windows x64）。** `src-tauri/tests/updater_e2e.rs` 會讓真正的更新外掛對著本機的假發佈來源與一個真實簽章過的安裝檔運作，全程不安裝任何東西。它檢查：真實的更新能下載並逐位元組驗證通過；檔案被竄改、金鑰不符、假造較高的版本號都會被拒絕。沒有設定下列環境變數時會自動略過：
+**簽章測試（Windows x64）。** `src-tauri/tests/updater_e2e.rs` 會讓真正的更新外掛對著本機的假發佈來源與一個真實簽章過的安裝檔運作，全程不安裝任何東西。它檢查：真實的更新能下載並逐位元組驗證通過；檔案被竄改、金鑰不符、假造較高的版本號都會被拒絕。這些測試標了 `#[ignore]`；設定下列環境變數並加上 `--ignored` 才會執行：
 
 ```
 npx tauri signer generate --ci -w /tmp/test.key            # 一次性的測試金鑰，不是你的發佈金鑰
@@ -144,7 +144,7 @@ npx tauri signer generate --ci -w /tmp/other.key           # 另一組不相干�
 RDS_UPDATER_TEST_EXE=<簽章過的 *-setup.exe 路徑> \
 RDS_UPDATER_TEST_PUB=/tmp/test.key.pub \
 RDS_UPDATER_TEST_OTHER_PUB=/tmp/other.key.pub \
-cargo test --manifest-path src-tauri/Cargo.toml --test updater_e2e -- --nocapture
+cargo test --manifest-path src-tauri/Cargo.toml --test updater_e2e -- --ignored --nocapture
 ```
 
 另可設定 `RDS_UPDATER_TEST_UNVERSIONED_EXE`，指向用 `npx tauri signer sign` 簽的安裝檔副本（它不會記錄版本號），就能一併示範 `requireSignedVersion` 防的是什麼。

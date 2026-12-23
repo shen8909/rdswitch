@@ -134,7 +134,7 @@ Installers for all three platforms are built by `.github/workflows/release.yml` 
 
 Before announcing it, test the whole chain once on a real release: install version *N*, publish *N+1*, and confirm the banner appears and the update installs. (The automated tests below cover the signature checks, **not** the real feed or the installer/restart step.)
 
-**Signature tests (Windows x64).** `src-tauri/tests/updater_e2e.rs` runs the real updater plugin against a local fake feed and a real signed installer, without installing anything. It checks that a genuine update verifies and downloads byte-for-byte, and that a tampered file, a wrong key, and a forged higher version number are all rejected. It is skipped unless these variables are set:
+**Signature tests (Windows x64).** `src-tauri/tests/updater_e2e.rs` runs the real updater plugin against a local fake feed and a real signed installer, without installing anything. It checks that a genuine update verifies and downloads byte-for-byte, and that a tampered file, a wrong key, and a forged higher version number are all rejected. These tests are marked `#[ignore]`; set these variables and pass `--ignored` to run them:
 
 ```
 npx tauri signer generate --ci -w /tmp/test.key            # throw-away key, not your release key
@@ -144,7 +144,7 @@ npx tauri signer generate --ci -w /tmp/other.key           # an unrelated key
 RDS_UPDATER_TEST_EXE=<path to the signed *-setup.exe> \
 RDS_UPDATER_TEST_PUB=/tmp/test.key.pub \
 RDS_UPDATER_TEST_OTHER_PUB=/tmp/other.key.pub \
-cargo test --manifest-path src-tauri/Cargo.toml --test updater_e2e -- --nocapture
+cargo test --manifest-path src-tauri/Cargo.toml --test updater_e2e -- --ignored --nocapture
 ```
 
 Optionally set `RDS_UPDATER_TEST_UNVERSIONED_EXE` to a copy of the installer signed with `npx tauri signer sign` (which records no version) to also show what `requireSignedVersion` protects against.
