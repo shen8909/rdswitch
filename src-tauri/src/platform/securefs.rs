@@ -47,6 +47,25 @@ impl SecureDir {
         self.inner.create_file(name)
     }
 
+    /// 開啟這個資料夾內供跨行程上鎖的檔案（不存在就建立，已存在則沿用），不跟隨 symlink。
+    /// 一般使用者不可開啟它：Windows 上只要能讀取就能鎖住檔案，讓其他人等不到鎖。
+    /// Unix 為 0600；Windows 的 `strict` 另設只給系統管理員的 ACL，既有檔案的 ACL 不符就失敗。
+    pub fn open_lock_file(&self, name: &str, strict: bool) -> io::Result<File> {
+        check_leaf(name)?;
+        let file = self.inner.open_lock_file(name, strict)?;
+        let m = file.metadata()?;
+        if imp::is_link_or_reparse(&m) || !m.is_file() {
+            return Err(unsafe_path(Path::new(name), "not a regular file"));
+        }
+        Ok(file)
+    }
+
+    /// 資料夾本身的 handle，供對資料夾上鎖。
+    #[cfg(all(unix, not(target_os = "macos")))]
+    pub fn into_file(self) -> File {
+        self.inner.into_file()
+    }
+
     /// 刪除這個資料夾內的檔案（用於清掉寫到一半的檔案）。
     pub fn remove_file(&self, name: &str) -> io::Result<()> {
         check_leaf(name)?;
@@ -339,6 +358,9 @@ mod imp {
     /// 建立備份檔用的旗標：只寫、必須是新檔、不跟隨 symlink、exec 時關閉。
     const FILE_FLAGS: libc::c_int =
         libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    /// 上鎖用檔案的旗標：不存在就建立、不跟隨 symlink；O_NONBLOCK 避免 FIFO 讓開啟卡住。
+    const LOCK_FLAGS: libc::c_int =
+        libc::O_RDWR | libc::O_CREAT | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC;
     /// 新檔案的權限。openat 是 C 可變參數函式，mode 必須以 c_uint 傳遞
     /// （macOS 的 mode_t 是 u16，不能直接傳）。
     const FILE_MODE: libc::c_uint = 0o600;
@@ -482,6 +504,17 @@ mod imp {
             open_at(self.fd.as_raw_fd(), &name, FILE_FLAGS, FILE_MODE).map(File::from)
         }
 
+        /// 資料夾由自己擁有且為 0700（見 `prepare_private_dir`），`strict` 不需要額外處理。
+        pub fn open_lock_file(&self, name: &str, _strict: bool) -> io::Result<File> {
+            let name = cstring(name.as_bytes())?;
+            open_at(self.fd.as_raw_fd(), &name, LOCK_FLAGS, FILE_MODE).map(File::from)
+        }
+
+        #[cfg(not(target_os = "macos"))]
+        pub fn into_file(self) -> File {
+            File::from(self.fd)
+        }
+
         pub fn remove_file(&self, name: &str) -> io::Result<()> {
             let name = cstring(name.as_bytes())?;
             // SAFETY: name 是以 NUL 結尾的有效 C 字串；fd 由 self 持有，在呼叫期間有效。
@@ -565,6 +598,8 @@ mod imp {
     use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
     use std::os::windows::io::AsRawHandle;
     use std::path::{Component, PathBuf};
+
+    use crate::platform::winadminfile;
 
     const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
     const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
@@ -784,6 +819,22 @@ mod imp {
                 .create_new(true)
                 .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
                 .open(self.path.join(name))
+        }
+
+        /// 不給 FILE_SHARE_DELETE：開啟期間檔案不會被刪除後重建，所有行程鎖的都是同一個檔案。
+        pub fn open_lock_file(&self, name: &str, strict: bool) -> io::Result<File> {
+            let path = self.path.join(name);
+            if strict {
+                return winadminfile::open_or_create(&path);
+            }
+            fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(path)
         }
 
         pub fn remove_file(&self, name: &str) -> io::Result<()> {

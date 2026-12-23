@@ -16,6 +16,7 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 mod bounded;
+pub mod filelock;
 // 除了讀取 /proc 的部分，所有平台都編譯以便測試；實際只在 Linux 使用
 #[cfg_attr(any(windows, target_os = "macos"), allow(dead_code))]
 mod linuxgui;
@@ -30,6 +31,8 @@ mod rootstep;
 pub mod securefs;
 #[cfg(windows)]
 mod winacl;
+#[cfg(windows)]
+mod winadminfile;
 #[cfg(windows)]
 mod winexetrust;
 #[cfg(windows)]
@@ -47,6 +50,8 @@ pub const CONFIG_NAME: &str = "RustDesk2.toml";
 const TOOL_LIMIT: Duration = Duration::from_secs(10);
 /// 單次 `rustdesk --option` 的時限。正常不到一秒；留時間給剛開機、防毒軟體掃描等較慢的情況。
 const RUSTDESK_LIMIT: Duration = Duration::from_secs(15);
+/// 等其他行程變更設定的時限：足夠一次正常的切換；更久都沒做完就回報，由使用者決定何時再試。
+const OTHERS_LIMIT: Duration = Duration::from_secs(15);
 /// 等待使用者在系統的密碼或授權視窗回應的時限。
 const AUTHORIZATION_LIMIT: Duration = Duration::from_secs(5 * 60);
 
@@ -147,6 +152,39 @@ pub fn log_dir() -> (PathBuf, bool) {
             (PathBuf::from("/Library/Logs/rdswitch"), true)
         } else {
             (PathBuf::from("/var/log/rdswitch"), true)
+        }
+    }
+}
+
+/// 持有中的操作鎖；`None` 代表這個環境無法上鎖，且不影響其他使用者。
+pub type OperationLock = Option<filelock::Held<filelock::FileLock>>;
+
+/// 取得「變更設定」的跨行程鎖，在有限的時間內等待；丟棄回傳值時釋放。
+///
+/// 影響全機的環境（Windows、以 root 執行）無法上鎖就拒絕操作；一般權限的 Unix 只會變更自己的
+/// 設定（服務設定由提權腳本另外上鎖），無法上鎖時（例如家目錄在不支援檔案鎖的網路磁碟）記錄後照常執行。
+pub fn hold_operation_lock() -> Result<OperationLock, String> {
+    // 測試不可寫進真實的系統資料夾
+    if cfg!(test) {
+        return Ok(None);
+    }
+    let (dir, strict) = log_dir();
+    operation_lock_result(filelock::hold_operation(&dir, strict, OTHERS_LIMIT), strict)
+}
+
+fn operation_lock_result<T>(
+    lock: Result<T, filelock::LockError>,
+    strict: bool,
+) -> Result<Option<T>, String> {
+    match lock {
+        Ok(held) => Ok(Some(held)),
+        Err(filelock::LockError::Busy) => Err(tr("err.operation_busy")),
+        Err(filelock::LockError::Io(e)) if strict => {
+            Err(trf("err.operation_lock", &[("err", &e.to_string())]))
+        }
+        Err(filelock::LockError::Io(e)) => {
+            crate::logging::warn("platform", &format!("無法取得操作鎖，照常執行：{e}"));
+            Ok(None)
         }
     }
 }
@@ -991,6 +1029,7 @@ pub fn rustdesk_set_options_elevated(
         dumps,
         root_home: LINUX_ROOT_HOME,
         option_limit: RUSTDESK_LIMIT,
+        lock_wait: OTHERS_LIMIT,
     })?;
     // 通過驗證之前 pkexec 仍屬於使用者，逾時可以結束它，此時腳本還沒開始；通過之後它屬於 root，
     // 結束不了，會等腳本做完（腳本內的每一步都另有時限），不會在變更途中放手
@@ -1757,6 +1796,25 @@ mod exe_trust_tests {
 mod elevate_tests {
     use super::*;
 
+    /// 對方正在變更設定時一律拒絕；無法上鎖時，會影響全機的環境才拒絕。
+    #[test]
+    fn an_unavailable_operation_lock_fails_closed_where_settings_are_shared() {
+        use filelock::LockError::{Busy, Io};
+        let broken = || Io(std::io::Error::other("no locks"));
+        for strict in [true, false] {
+            assert_eq!(operation_lock_result(Ok(1), strict), Ok(Some(1)));
+            assert_eq!(
+                operation_lock_result::<()>(Err(Busy), strict),
+                Err(tr("err.operation_busy"))
+            );
+        }
+        assert_eq!(
+            operation_lock_result::<()>(Err(broken()), true),
+            Err(trf("err.operation_lock", &[("err", "no locks")]))
+        );
+        assert_eq!(operation_lock_result::<()>(Err(broken()), false), Ok(None));
+    }
+
     /// 兩個問題的安全方向相反：查不到時，不可執行管理員操作，但要做嚴格檢查。
     #[test]
     fn unknown_elevation_is_strict_in_both_directions() {
@@ -1842,6 +1900,7 @@ mod elevate_tests {
             dumps: &[],
             root_home: LINUX_ROOT_HOME,
             option_limit: RUSTDESK_LIMIT,
+            lock_wait: OTHERS_LIMIT,
         })
         .unwrap();
         assert!(script.contains("HOME='/root'; export HOME;"), "{script}");

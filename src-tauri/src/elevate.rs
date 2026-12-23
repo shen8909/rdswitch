@@ -15,6 +15,8 @@
 //!   root 自己的設定（pkexec 本身也會清空環境並把 HOME 設成目標使用者的家目錄，這裡再明確固定一次）。
 //! - 腳本中沒有任何寫入、複製、chown 或刪除檔案的指令；唯一的檔案存取是讀取 `dumps`
 //!   （root 擁有的服務設定），以 base64 印到 stdout。
+//! - 多個使用者可能同時切換：腳本在讀取任何設定之前先鎖住 root 的家目錄（唯讀開啟，不建立檔案）。
+//!   一般使用者開不了這個資料夾，不能佔住鎖。
 //! - 使用者設定檔的備份由本程式在提權前以一般權限完成；服務設定的備份由本程式以一般權限
 //!   寫入（見 profiles.rs）。
 
@@ -32,6 +34,8 @@ const MISMATCH: &str = "__RDSWITCH_MISMATCH__";
 const DISABLED_NOTE: &str = "rdswitch: RustDesk settings are disabled";
 /// RustDesk 沒有在時限內回應時，腳本印到 stderr 的一行。
 const TIMEOUT_NOTE: &str = "rdswitch: RustDesk did not respond in time";
+/// 其他人的切換一直沒做完時，腳本印到 stderr 的一行。
+const BUSY_NOTE: &str = "rdswitch: another switch is in progress";
 /// 逾時送出 TERM 之後，再等幾秒仍不結束就強制結束。
 const KILL_AFTER_SECS: u64 = 5;
 
@@ -76,6 +80,8 @@ pub struct Plan<'a> {
     pub root_home: &'a str,
     /// 每次執行 rustdesk 的時限。腳本以 root 執行，本程式無法從外部結束它，所以要由腳本自己限制。
     pub option_limit: Duration,
+    /// 等其他使用者的切換做完的時限。
+    pub lock_wait: Duration,
 }
 
 /// 安全的 PATH：腳本內的 base64 等指令不受呼叫者環境影響。
@@ -96,11 +102,23 @@ fn prelude(root_home: &str) -> String {
     )
 }
 
-/// 組出要以管理員身分執行的 shell 腳本：印出要備份的檔案、記下每個選項的原值、依序設定，
+/// 鎖住 root 的家目錄直到腳本結束，與其他使用者的提權切換、直接以 root 執行的本程式
+/// （`platform::hold_operation_lock`）互斥。逐秒重試而不用 `-w`：BusyBox 的 flock 沒有它。
+/// 沒有 `flock` 指令（util-linux）的系統無法上鎖，照常執行。
+fn exclusive(wait: Duration) -> String {
+    format!(
+        r#"if f=$(command -v flock); then exec 9<"$HOME"; n=0; until "$f" -n 9; do n=$((n+1)); if [ "$n" -gt {} ]; then echo {} >&2; exit 1; fi; sleep 1; done; fi"#,
+        wait.as_secs(),
+        sh_quote(BUSY_NOTE),
+    )
+}
+
+/// 組出要以管理員身分執行的 shell 腳本：等其他人的切換做完、印出要備份的檔案、記下每個選項的原值、依序設定，
 /// 最後逐項讀回比對。原值讀不到就中止（未做變更）；開始變更之後任何一步失敗，
 /// 由 EXIT trap 還原所有選項並讀回確認（讀不到也算還原失敗）；還原期間忽略中斷訊號。
 ///
 /// `rds_run <參數…>`：在時限內執行 rustdesk；逾時視為失敗，與其他失敗一樣會還原。
+/// 不把鎖（fd 9）傳給 rustdesk：它若留下背景行程，鎖會一直不釋放。
 /// 使用 coreutils 的 `timeout`（結束碼 124，或強制結束時的 137），沒有這個指令的系統則不限時。
 ///
 /// `rds_get <名稱>`：讀取一個選項；原始輸出必須恰為一行，且不是「設定已停用」的訊息
@@ -112,7 +130,7 @@ pub fn build_script(plan: &Plan) -> Result<String, String> {
         return Err(bad());
     }
     let exe = sh_quote(plan.exe);
-    let mut parts = vec![prelude(plan.root_home)];
+    let mut parts = vec![prelude(plan.root_home), exclusive(plan.lock_wait)];
     for (i, src) in plan.dumps.iter().enumerate() {
         if !valid_abs_path(src) {
             return Err(bad());
@@ -120,7 +138,7 @@ pub fn build_script(plan: &Plan) -> Result<String, String> {
         parts.push(format!("rds_dump {i} {}", sh_quote(src)));
     }
     parts.push(format!(
-        r#"rds_run() {{ if t=$(command -v timeout); then "$t" -k {KILL_AFTER_SECS} {limit} {exe} "$@" || {{ c=$?; case $c in 124|137) echo {note} >&2;; esac; return $c; }}; else {exe} "$@"; fi; }}"#,
+        r#"rds_run() {{ if t=$(command -v timeout); then "$t" -k {KILL_AFTER_SECS} {limit} {exe} "$@" 9<&- || {{ c=$?; case $c in 124|137) echo {note} >&2;; esac; return $c; }}; else {exe} "$@" 9<&-; fi; }}"#,
         limit = plan.option_limit.as_secs().max(1), // 0 代表不限時
         note = sh_quote(TIMEOUT_NOTE),
     ));
@@ -211,6 +229,7 @@ pub fn describe_failure(f: &Failure, changes: &[(&str, &str)]) -> String {
         Some(((key, expected), now)) => switch::mismatch(key, now, expected),
         None if f.stderr.lines().any(|l| l == DISABLED_NOTE) => tr("err.settings_disabled"),
         None if f.stderr.lines().any(|l| l == TIMEOUT_NOTE) => switch::timed_out(),
+        None if f.stderr.lines().any(|l| l == BUSY_NOTE) => tr("err.operation_busy"),
         None => logging::hide_message(
             trf(
                 "err.elevate_failed",
@@ -257,6 +276,7 @@ mod tests {
 
     const ROOT_HOME: &str = "/root";
     const LIMIT: Duration = Duration::from_secs(15);
+    const LOCK_WAIT: Duration = Duration::from_secs(2);
 
     /// 沒有備份的最簡單計畫。
     fn script(exe: &str, changes: &[(&str, &str)]) -> Result<String, String> {
@@ -266,6 +286,7 @@ mod tests {
             dumps: &[],
             root_home: ROOT_HOME,
             option_limit: LIMIT,
+            lock_wait: LOCK_WAIT,
         })
     }
 
@@ -276,6 +297,7 @@ mod tests {
             dumps,
             root_home,
             option_limit: LIMIT,
+            lock_wait: LOCK_WAIT,
         })
     }
 
@@ -350,10 +372,11 @@ mod tests {
         for v in ["XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME"] {
             assert!(UNSET_VARS.split(' ').any(|x| x == v), "{v}");
         }
-        // 固定之後才讀檔、執行 rustdesk
+        // 固定之後才上鎖，上鎖之後才讀檔、執行 rustdesk
+        let lock = s.find(r#"exec 9<"$HOME""#).unwrap();
         let dump = s.find("rds_dump 0 ").unwrap();
         let option = s.find("--option 'relay-server' 'x'").unwrap();
-        assert!(head.len() < dump && dump < option);
+        assert!(head.len() <= lock && lock < dump && dump < option);
     }
 
     /// root 不寫入、不改擁有者、不複製、不刪除任何檔案：腳本中沒有這類指令或輸出重導向。
@@ -464,7 +487,7 @@ mod tests {
         /// `fail-<第幾次寫入>` 讓那次寫入失敗、`ignore` 列出寫了也不生效的「名稱=值」、
         /// `noisy` 列出讀取時會先多印一行的選項名稱、`mute` 列出讀取時完全沒有輸出的選項名稱
         /// （寫入次數達到 `mute-after` 之後才生效）、`disabled` 內是寫入幾次之後設定被停用、`kill-<第幾次寫入>` 讓那次寫入時對腳本送出 TERM、
-        /// `hang-<第幾次寫入>` 讓那次寫入沒有回應（`hang-0`：讀取沒有回應）。
+        /// `linger` 讓每次寫入都留下一個背景行程、`hang-<第幾次寫入>` 讓那次寫入沒有回應（`hang-0`：讀取沒有回應）。
         fn new(tag: &str) -> Self {
             use std::os::unix::fs::PermissionsExt;
             let dir = std::env::temp_dir().join(format!("rds-elev-{tag}-{}", std::process::id()));
@@ -502,6 +525,7 @@ echo x >> "$D/plan/count"
 n=$(wc -l < "$D/plan/count" | tr -d ' ')
 if [ -e "$D/plan/kill-$n" ]; then kill -TERM "$(cat "$D/plan/pid")"; fi
 if [ -e "$D/plan/hang-$n" ]; then sleep 60; fi
+if [ -e "$D/plan/linger" ]; then sleep 5 </dev/null >/dev/null 2>&1 & fi
 if [ -e "$D/plan/fail-$n" ]; then echo "write $n refused" >&2; exit 3; fi
 if grep -qxF "$2=$3" "$D/plan/ignore" 2>/dev/null; then exit 0; fi
 printf '%s\n' "$3" > "$D/state/$2"
@@ -549,6 +573,7 @@ printf '%s\n' "$3" > "$D/state/$2"
                 dumps,
                 root_home: &self.home,
                 option_limit: self.option_limit,
+                lock_wait: LOCK_WAIT,
             })
             .unwrap();
             let s = format!("echo $$ > {}; {s}", sh_quote(&self.path("plan/pid")));
@@ -722,6 +747,38 @@ printf '%s\n' "$3" > "$D/state/$2"
         assert_eq!(sb.run_failing(), switch::timed_out());
         assert_eq!(sb.state(), values(&OLD));
         assert!(started.elapsed() < Duration::from_secs(30));
+    }
+
+    /// 其他人的切換還在進行：等到時限後放棄，不讀取也不變更任何設定；對方做完就能繼續。
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn real_shell_waits_for_another_switch_and_gives_up_at_the_limit() {
+        let sb = ShellSandbox::new("busy");
+        let other = std::fs::File::open(&sb.home).unwrap();
+        other.lock().unwrap();
+        assert_eq!(sb.run_failing(), tr("err.operation_busy"));
+        assert!(!sb.ran.exists());
+        assert_eq!(sb.state(), values(&OLD));
+
+        std::thread::scope(|s| {
+            let switching = s.spawn(|| sb.run(&NEW, &[]).status.success());
+            std::thread::sleep(Duration::from_millis(500));
+            other.unlock().unwrap();
+            assert!(switching.join().unwrap());
+        });
+        assert_eq!(sb.state(), values(&NEW));
+        other.try_lock().expect("腳本結束後必須釋放");
+    }
+
+    /// RustDesk 留下背景行程時，鎖仍要在腳本結束後釋放。
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn real_shell_does_not_leak_the_lock_to_rustdesk() {
+        let sb = ShellSandbox::new("leak");
+        sb.plan("linger", "");
+        assert!(sb.run(&NEW, &[]).status.success());
+        let home = std::fs::File::open(&sb.home).unwrap();
+        home.try_lock().expect("背景行程不可持有鎖");
     }
 
     /// 任何一個選項寫了卻沒生效都要發現，並還原。

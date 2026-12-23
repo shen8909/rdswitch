@@ -127,6 +127,8 @@ const TABLE: &[(&str, [&str; 4])] = &[
     ("toast.quit_waiting", ["正在等進行中的操作完成，之後會自動結束", "Waiting for the current operation to finish; the app will then quit", "正在等待进行中的操作完成，之后会自动退出", "実行中の処理が終わるのを待っています。完了後に自動的に終了します"]),
     ("err.closing", ["程式正在結束，沒有執行這個操作", "The app is closing, so this was not done", "程序正在退出，未执行此操作", "アプリを終了しているため、この操作は行われませんでした"]),
     ("err.previous_failed", ["前一個操作失敗，因此沒有繼續。請先確認錯誤，再試一次", "The previous operation failed, so this was not done. Check that error first, then try again.", "前一个操作失败，因此没有继续。请先确认错误，再试一次", "前の処理が失敗したため、続行しませんでした。先にエラーを確認してから、もう一度お試しください"]),
+    ("err.operation_busy", ["這台電腦上的另一個 rdswitch（可能是其他登入中的使用者）正在變更設定，因此沒有執行這個操作。請稍後再試", "Another rdswitch on this computer, possibly run by another signed-in user, is changing settings, so this was not done. Please try again shortly.", "这台电脑上的另一个 rdswitch（可能是其他已登录的用户）正在更改设置，因此未执行此操作。请稍后再试", "このコンピューター上の別の rdswitch（サインイン中の他のユーザーの可能性があります）が設定を変更しているため、この操作は行われませんでした。しばらくしてからもう一度お試しください"]),
+    ("err.operation_lock", ["無法確認這台電腦上是否有其他 rdswitch 正在變更設定，因此沒有執行這個操作：{err}", "Could not check whether another rdswitch on this computer is changing settings, so this was not done: {err}", "无法确认这台电脑上是否有其他 rdswitch 正在更改设置，因此未执行此操作：{err}", "このコンピューター上の別の rdswitch が設定を変更しているか確認できないため、この操作は行われませんでした：{err}"]),
     ("err.name_required", ["請輸入名稱", "Please enter a name", "请输入名称", "名前を入力してください"]),
     (
         "err.default_reserved",
