@@ -39,6 +39,8 @@ mod winaccount;
 #[cfg(windows)]
 mod winacl;
 #[cfg(windows)]
+mod windll;
+#[cfg(windows)]
 mod winexetrust;
 #[cfg(windows)]
 mod wininstall;
@@ -1016,6 +1018,13 @@ pub fn service_running() -> bool {
 /// 服務沒有執行，或無法確認時，回傳可翻譯的錯誤。
 pub fn ensure_service_running() -> Result<(), String> {
     service_state().ensure_running()
+}
+
+/// 必須在程式一開始、建立視窗之前呼叫：Windows 上此後只從系統資料夾尋找 DLL（見 windll.rs）。
+pub fn restrict_library_search() -> std::io::Result<()> {
+    #[cfg(windows)]
+    windll::restrict_search()?;
+    Ok(())
 }
 
 const NEED_ADMIN_MSG: &str = "privileges required";
