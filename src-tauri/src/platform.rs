@@ -665,12 +665,15 @@ fn start_unix_gui(stopped: &[GuiProcess]) -> Result<(), String> {
             .then_some(())
             .ok_or_else(|| format!("open {status}"))
     } else {
+        // 路徑只從通過信任檢查的 `RustdeskExe` 取出。這裡不會在 Windows 執行，取出後不需要
+        // 繼續持有它：Unix 版不鎖定檔案，靠的是整條路徑都只有 root 能更改
+        let trusted_exe = || rustdesk_exe().map(|exe| exe.path().to_path_buf());
         linuxgui::start(
             stopped
                 .iter()
                 .filter_map(|g| g.exe.as_deref()?.to_str().map(str::to_string)),
             stopped.iter().any(|g| g.tray),
-            runs_as_root().then_some(&rustdesk_exe as &dyn Fn() -> _),
+            runs_as_root().then_some(&trusted_exe as &dyn Fn() -> _),
         )
     }
 }
@@ -1499,7 +1502,7 @@ mod autostart_tests {
         let powershell = known_folder(&FOLDERID_SYSTEM)
             .unwrap()
             .join("WindowsPowerShell/v1.0/powershell.exe");
-        let out = command(&powershell.to_string_lossy())
+        let out = command(&powershell)
             .args(["-NoProfile", "-Command", script])
             .env("RDSWITCH_TEST_XML", &file.0)
             .output()
