@@ -1,5 +1,8 @@
-// 純函式，所有平台都編譯以便測試；實際只在 Windows 的開機排程使用
+// 帳號的比對規則為純函式，所有平台都編譯以便測試；實際只有 Windows 會換成另一個帳號
+#[cfg_attr(not(windows), allow(dead_code))]
+mod account;
 mod atomicfile;
+// 純函式，所有平台都編譯以便測試；實際只在 Windows 的開機排程使用
 #[cfg_attr(not(windows), allow(dead_code))]
 mod autostart;
 mod backup;
@@ -20,6 +23,7 @@ mod trust;
 mod updater;
 mod validate;
 
+use account::Restrictions;
 use i18n::{tr, trf};
 use profiles::Profile;
 use serde::Serialize;
@@ -72,8 +76,11 @@ fn toast(app: &AppHandle, ok: bool, msg: impl Into<String>) {
 }
 
 /// 目前生效的設定在畫面上的名稱：相符的 profile 名稱；都不相符時顯示伺服器位址。
-/// `current` 由呼叫端查詢一次後傳入（已安裝服務時每次查詢都要啟動 RustDesk）。
-fn current_label(ps: &[Profile], current: &Profile) -> String {
+/// `current` 由呼叫端查詢一次後傳入（已安裝服務時每次查詢都要啟動 RustDesk）；`None` 代表無法得知。
+fn current_label(ps: &[Profile], current: Option<&Profile>) -> String {
+    let Some(current) = current else {
+        return tr("tray.unknown");
+    };
     // Default 的四個欄位都是空的，所以目前沒有任何自訂時會比對到 Default
     if let Some(p) = ps.iter().find(|p| p.same_config(current)) {
         p.name.clone()
@@ -142,10 +149,16 @@ fn apply_autostart(app: &AppHandle, enabled: bool) -> Result<(), String> {
     }
 }
 
+/// 是不是目前生效的設定；無法得知目前設定時，沒有任何一個是。
+fn is_active(p: &Profile, current: Option<&Profile>) -> bool {
+    current.is_some_and(|c| p.same_config(c))
+}
+
 fn profile_item(
     app: &AppHandle,
     p: &Profile,
-    current: &Profile,
+    current: Option<&Profile>,
+    enabled: bool,
 ) -> tauri::Result<CheckMenuItem<Wry>> {
     let label = if profiles::is_default_name(&p.name) {
         trf("tray.default_item", &[("name", &p.name)])
@@ -153,11 +166,18 @@ fn profile_item(
         p.name.clone()
     };
     CheckMenuItemBuilder::with_id(format!("use:{}", p.name), label)
-        .checked(p.same_config(current))
+        .checked(is_active(p, current))
+        .enabled(enabled)
         .build(app)
 }
 
-fn build_menu(app: &AppHandle, current: &Profile) -> tauri::Result<Menu<Wry>> {
+/// 執行本程式的帳號不是登入者時的限制；沒有這個問題時不會查詢是否安裝服務。
+fn account_restrictions() -> Restrictions {
+    Restrictions::of(platform::account_issue(), platform::service_installed)
+}
+
+fn build_menu(app: &AppHandle, current: Option<&Profile>) -> tauri::Result<Menu<Wry>> {
+    let restricted = account_restrictions();
     // 讀取失敗時不能讓選單默默變空：退回內建 Default，並在選單最上方顯示錯誤
     let mut load_errors: Vec<String> = Vec::new();
     let ps = profiles::all().unwrap_or_else(|e| {
@@ -177,11 +197,11 @@ fn build_menu(app: &AppHandle, current: &Profile) -> tauri::Result<Menu<Wry>> {
 
     let fav_items = favs
         .iter()
-        .map(|p| profile_item(app, p, current))
+        .map(|p| profile_item(app, p, current, !restricted.switch))
         .collect::<tauri::Result<Vec<_>>>()?;
     let other_items = others
         .iter()
-        .map(|p| profile_item(app, p, current))
+        .map(|p| profile_item(app, p, current, !restricted.switch))
         .collect::<tauri::Result<Vec<_>>>()?;
 
     let update_item = match updater::pending_info(app) {
@@ -219,7 +239,15 @@ fn build_menu(app: &AppHandle, current: &Profile) -> tauri::Result<Menu<Wry>> {
     if let Some(it) = &update_item {
         mb = mb.item(it).separator();
     }
-    let mut mb = mb.item(&header).separator();
+    let mut mb = mb.item(&header);
+    if restricted.switch {
+        // 選單放不下完整說明，只指出要到主視窗看
+        let notice = MenuItemBuilder::with_id("switch-blocked", tr("tray.switch_blocked"))
+            .enabled(false)
+            .build(app)?;
+        mb = mb.item(&notice);
+    }
+    let mut mb = mb.separator();
     if fav_items.is_empty() {
         // 還沒有最愛：全部直接列出
         for it in &other_items {
@@ -242,8 +270,10 @@ fn build_menu(app: &AppHandle, current: &Profile) -> tauri::Result<Menu<Wry>> {
         }
     }
 
+    let autostart_on = autostart_enabled(app);
     let autostart = CheckMenuItemBuilder::with_id("autostart", tr("tray.autostart"))
-        .checked(autostart_enabled(app))
+        .checked(autostart_on)
+        .enabled(autostart_on || !restricted.autostart)
         .build(app)?;
 
     mb.separator()
@@ -258,7 +288,7 @@ fn build_menu(app: &AppHandle, current: &Profile) -> tauri::Result<Menu<Wry>> {
 fn refresh_tray(app: &AppHandle) {
     if let Some(tray) = app.tray_by_id(TRAY_ID) {
         let current = profiles::current();
-        match build_menu(app, &current) {
+        match build_menu(app, current.as_ref()) {
             Ok(m) => {
                 if let Err(e) = tray.set_menu(Some(m)) {
                     logging::error("tray", &format!("設定系統匣選單失敗：{e}"));
@@ -267,7 +297,7 @@ fn refresh_tray(app: &AppHandle) {
             Err(e) => logging::error("tray", &format!("建立系統匣選單失敗：{e}")),
         }
         let ps = profiles::all().unwrap_or_else(|_| vec![profiles::default_profile()]);
-        let what = current_label(&ps, &current);
+        let what = current_label(&ps, current.as_ref());
         let _ = tray.set_tooltip(Some(trf("tray.tooltip", &[("name", &what)])));
     }
     let _ = app.emit("changed", ());
@@ -325,6 +355,11 @@ struct State {
     needs_admin: bool,
     /// RustDesk 已安裝為系統服務，但這個平台不支援切換（macOS）；提升權限也無效。
     service_unsupported: bool,
+    /// 執行本程式的帳號不是（或無法確認是）登入者時，已翻譯的說明；前端據此顯示警告。
+    account_warning: Option<String>,
+    /// 因為上述原因停用切換，以及停用「開啟」開機自動啟動（仍可關閉）。
+    switch_blocked: bool,
+    autostart_blocked: bool,
     autostart: bool,
     /// 同名的開機排程會以最高權限執行別的程式：它的路徑。前端據此顯示警告與移除按鈕。
     autostart_foreign: Option<String>,
@@ -336,6 +371,8 @@ struct State {
     update: Option<updater::UpdateInfo>,
     /// 目前生效的 ID 伺服器位址（空字串 = 官方預設）；哪個 profile 使用中見 `ProfileView::active`。
     current: String,
+    /// 無法得知目前的設定（設定檔屬於另一個帳號）；此時 `current` 是空字串，不代表官方預設。
+    current_unknown: bool,
     profiles: Vec<ProfileView>,
     /// 最愛檔損毀（或無法讀取）時的已翻譯錯誤訊息；此時 `profiles` 的最愛一律視為空，
     /// 原檔不會被修改。前端據此顯示警告並停用星號。
@@ -379,7 +416,7 @@ struct ProfileView {
 fn build_profile_views(
     favorites: Result<Vec<String>, String>,
     profiles: Vec<Profile>,
-    current: &Profile,
+    current: Option<&Profile>,
 ) -> (Vec<ProfileView>, Option<String>) {
     let (fav, favorites_error) = match favorites {
         Ok(f) => (f, None),
@@ -390,7 +427,7 @@ fn build_profile_views(
         .map(|p| ProfileView {
             builtin: profiles::is_default_name(&p.name),
             favorite: fav.contains(&p.name),
-            active: p.same_config(current),
+            active: is_active(&p, current),
             profile: p,
         })
         .collect();
@@ -400,8 +437,10 @@ fn build_profile_views(
 #[tauri::command]
 fn get_state(app: AppHandle) -> Result<State, String> {
     let elevated = platform::elevation().allows_admin_operations();
+    let service = platform::service_installed();
+    let restricted = Restrictions::of(platform::account_issue(), || service);
     let warn = ServiceWarning::of(
-        platform::service_installed(),
+        service,
         platform::service_switch_supported(),
         elevated,
         platform::can_elevate_on_demand(),
@@ -410,13 +449,16 @@ fn get_state(app: AppHandle) -> Result<State, String> {
     let (profiles, favorites_error) = build_profile_views(
         profiles::load_favorites(),
         profiles::all().inspect_err(|e| logging::error("command", e))?,
-        &current,
+        current.as_ref(),
     );
     Ok(State {
         platform: std::env::consts::OS,
         elevated,
         needs_admin: warn == ServiceWarning::NeedsAdmin,
         service_unsupported: warn == ServiceWarning::Unsupported,
+        account_warning: restricted.warning,
+        switch_blocked: restricted.switch,
+        autostart_blocked: restricted.autostart,
         autostart: autostart_enabled(&app),
         autostart_foreign: foreign_autostart_task(),
         lang: i18n::get().code(),
@@ -424,7 +466,8 @@ fn get_state(app: AppHandle) -> Result<State, String> {
         lang_setting: settings::load().unwrap_or_default().language,
         version: app.package_info().version.to_string(),
         update: updater::pending_info(&app),
-        current: current.server,
+        current_unknown: current.is_none(),
+        current: current.map(|c| c.server).unwrap_or_default(),
         profiles,
         favorites_error,
     })
@@ -602,7 +645,7 @@ pub fn run() {
                 "app",
                 &format!("程式啟動，版本 {}", app.package_info().version),
             );
-            let menu = build_menu(&handle, &profiles::current())?;
+            let menu = build_menu(&handle, profiles::current().as_ref())?;
             TrayIconBuilder::with_id(TRAY_ID)
                 .icon(app.default_window_icon().expect("missing app icon").clone())
                 .tooltip("rdswitch")
@@ -701,7 +744,7 @@ mod tests {
         let (views, err) = build_profile_views(
             Ok(vec!["b".into()]),
             vec![prof("a"), prof("b")],
-            &Profile::default(),
+            Some(&Profile::default()),
         );
         assert_eq!(err, None);
         assert_eq!(
@@ -727,12 +770,13 @@ mod tests {
             with_key("new", "h:1", "NEW"),
         ];
         let active = |current: &Profile| -> Vec<bool> {
-            build_profile_views(Ok(vec![]), ps.clone(), current)
+            build_profile_views(Ok(vec![]), ps.clone(), Some(current))
                 .0
                 .iter()
                 .map(|v| v.active)
                 .collect()
         };
+        let current_label = |ps: &[Profile], current| current_label(ps, Some(current));
         let current = with_key("", "h:1", "NEW");
         assert_eq!(active(&current), [false, false, true]);
         assert_eq!(current_label(&ps, &current), "new");
@@ -748,12 +792,21 @@ mod tests {
         assert_eq!(current_label(&[], &Profile::default()), tr("tray.official"));
     }
 
+    /// 不知道目前的設定時不可猜：空白的設定檔會比對到 Default，看起來就像已經是官方預設。
+    #[test]
+    fn unknown_current_config_marks_nothing_as_active() {
+        let ps = vec![prof("Default"), with_key("lab", "h:1", "K")];
+        let (views, _) = build_profile_views(Ok(vec![]), ps.clone(), None);
+        assert!(views.iter().all(|v| !v.active));
+        assert_eq!(current_label(&ps, None), tr("tray.unknown"));
+    }
+
     #[test]
     fn corrupt_favorites_fall_back_to_empty_and_report_error() {
         let (views, err) = build_profile_views(
             Err("favorites.json 格式錯誤".into()),
             vec![prof("a"), prof("b")],
-            &Profile::default(),
+            Some(&Profile::default()),
         );
         assert_eq!(err.as_deref(), Some("favorites.json 格式錯誤"));
         assert_eq!(views.len(), 2, "profiles 仍要完整回傳");

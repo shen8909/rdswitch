@@ -1,6 +1,9 @@
 //! 平台設定適配層：所有「作業系統不同」的知識都集中在這個檔案，
 //! 其餘模組不得自行判斷作業系統。
 
+use crate::account::Issue;
+#[cfg(windows)]
+use crate::account::{self, Relation};
 #[cfg(windows)]
 use crate::autostart::TaskStatus;
 use crate::elevate;
@@ -26,6 +29,8 @@ mod macupdate;
 #[cfg(unix)]
 mod rootstep;
 pub mod securefs;
+#[cfg(windows)]
+mod winaccount;
 #[cfg(windows)]
 mod winacl;
 #[cfg(windows)]
@@ -154,6 +159,37 @@ pub fn account_label() -> String {
         // SAFETY: getuid 不接受參數、不會失敗，也沒有副作用。
         format!("uid:{}", unsafe { libc::getuid() })
     }
+}
+
+/// 執行本程式的帳號不是（或無法確認是）登入者時的原因。此時「每個帳號各自一份」的設定
+/// （`user_config_dir`、開機排程）屬於別人，不可代表登入者變更。
+pub fn account_issue() -> Option<Issue> {
+    #[cfg(windows)]
+    {
+        account_relation().issue(elevation().requires_strict_checks())
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+/// 確定的結果只查一次；查不到時下次再查（例如登入時桌面還沒準備好）。
+#[cfg(windows)]
+fn account_relation() -> Relation {
+    static SETTLED: std::sync::OnceLock<Relation> = std::sync::OnceLock::new();
+    static PROBLEMS: RefusalLog = RefusalLog::new();
+    if let Some(known) = SETTLED.get() {
+        return known.clone();
+    }
+    let relation = account::relation(&winaccount::CurrentSession);
+    PROBLEMS.observe(relation.log_message(), |m| {
+        crate::logging::warn("platform", m);
+    });
+    if relation.is_settled() {
+        return SETTLED.get_or_init(|| relation).clone();
+    }
+    relation
 }
 
 /// 系統的顯示語言（語系字串，如 `zh-TW`、`ja-JP`、`en_US.UTF-8`）；偵測不到回傳空字串。
@@ -746,7 +782,7 @@ fn unprotected_exe_message(u: &winexetrust::Untrusted) -> String {
     )
 }
 
-/// 把拒絕執行的原因寫入日誌。畫面每次更新都會重新檢查，同樣的原因只記一次，
+/// 把拒絕的原因寫入日誌。畫面每次更新都會重新檢查，同樣的原因只記一次，
 /// 才不會洗掉其他紀錄；通過檢查之後再次被拒絕會重新記錄。
 #[cfg(not(target_os = "macos"))]
 struct RefusalLog(std::sync::Mutex<Option<String>>);
@@ -1331,9 +1367,18 @@ impl Drop for TaskXmlFile {
     }
 }
 
+/// 建立或移除開機排程。排程會綁定執行本程式的帳號，因此不是登入者本人時拒絕建立；
+/// 移除不受限制，才能清掉先前綁錯帳號的排程。
 #[cfg(windows)]
 pub fn set_autostart(on: bool) -> Result<(), String> {
+    set_autostart_checked(on, account_issue)
+}
+
+/// `issue` 由呼叫端注入，才能不更換帳號就測試拒絕的情況。
+#[cfg(windows)]
+fn set_autostart_checked(on: bool, issue: impl FnOnce() -> Option<Issue>) -> Result<(), String> {
     let out = if on {
+        account::ensure_same(issue(), "err.account_autostart")?;
         let exe = autostart_command_path()?;
         let user = current_account()?;
         let task_failed = |e: &str| trf("err.task_failed", &[("err", e)]);
@@ -1621,6 +1666,16 @@ mod autostart_tests {
     fn user_writable_location_is_refused() {
         let e = autostart_command_path().unwrap_err();
         assert!(e.contains("Program Files"), "{e}");
+    }
+
+    /// 不是登入者本人（或無法確認）時，在檢查位置與呼叫排程工具之前就拒絕。
+    #[test]
+    fn startup_task_is_not_created_for_another_account() {
+        for issue in [Issue::Other, Issue::Unknown] {
+            let e = set_autostart_checked(true, || Some(issue)).unwrap_err();
+            let expected = account::ensure_same(Some(issue), "err.account_autostart").unwrap_err();
+            assert_eq!(e, expected);
+        }
     }
 }
 

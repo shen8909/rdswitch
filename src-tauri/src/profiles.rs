@@ -5,6 +5,7 @@
 //!   （實測：檔案已改，服務仍連舊伺服器）。必須用 `rustdesk --option`（需系統管理員/root）通知它。
 //! - 免安裝/無服務：關閉 GUI -> 備份 -> 原子寫入設定檔 -> 重啟 GUI。
 
+use crate::account::{self, Issue};
 use crate::atomicfile::AtomicWriter;
 use crate::backup;
 use crate::i18n::{path_error, tr, trf};
@@ -319,19 +320,27 @@ fn user_config() -> PathBuf {
 /// （設定檔可能與記憶體不一致）；任何一欄問不到就整組改用設定檔，不混用兩種來源。
 /// 只供顯示，不是切換與還原時的原值：RustDesk 被拒絕執行時這裡改用設定檔（原因已寫入日誌），
 /// 切換則由 `apply_via_cli` 直接回報錯誤。
-pub fn current() -> Profile {
+/// 只能看設定檔、而它屬於另一個帳號時回傳 `None`：不可把別人的設定顯示成登入者的。
+pub fn current() -> Option<Profile> {
     if platform::service_installed() && platform::elevation().allows_admin_operations() {
         // 四個欄位共用同一次檢查，並持有到全部問完
         let asked = platform::rustdesk_exe()
             .ok()
             .and_then(|exe| Profile::from_options(|k| platform::rustdesk_get_option(&exe, k).ok()));
-        if let Some(p) = asked {
-            return p;
+        if asked.is_some() {
+            return asked;
         }
     }
-    fs::read_to_string(user_config())
-        .map(|t| config_in(&t))
-        .unwrap_or_default()
+    own_config(platform::account_issue(), || {
+        fs::read_to_string(user_config())
+            .map(|t| config_in(&t))
+            .unwrap_or_default()
+    })
+}
+
+/// 使用者設定檔屬於登入者本人時才讀取。
+fn own_config(issue: Option<Issue>, read: impl FnOnce() -> Profile) -> Option<Profile> {
+    issue.is_none().then(read)
 }
 
 /// 設定檔內容中的四個欄位；沒有的選項視為官方預設（空字串）。
@@ -381,11 +390,30 @@ fn write_backup(tag: &str, data: &[u8]) -> Result<(), String> {
 
 pub fn apply(p: &Profile) -> Result<(), String> {
     validate_fields(p)?; // 不信任 profiles.json 的內容
-    if platform::service_installed() {
-        apply_via_cli(p)
-    } else {
-        apply_via_file(p)
+    apply_by_installation(
+        platform::service_installed(),
+        platform::account_issue,
+        || apply_via_cli(p),
+        || apply_via_file(p),
+    )
+}
+
+/// 依安裝型態選擇切換方式。
+///
+/// 設定檔在執行本程式的帳號底下：不是登入者本人時，要在關閉 RustDesk 視窗與寫檔之前就拒絕。
+/// 服務模式不受影響：`--option` 透過管道交給以 SYSTEM 執行的 RustDesk，改的是整台電腦共用的
+/// 服務設定，與呼叫者是哪個帳號無關（執行檔與權限的檢查照舊）。
+fn apply_by_installation(
+    service: bool,
+    issue: impl FnOnce() -> Option<Issue>,
+    via_cli: impl FnOnce() -> Result<(), String>,
+    via_file: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    if service {
+        return via_cli();
     }
+    account::ensure_same(issue(), "err.account_switch")?;
+    via_file()
 }
 
 /// 以 `rustdesk --option` 讀寫執行中服務的選項（需已提權）。
@@ -595,6 +623,50 @@ mod tests {
             server: server.into(),
             ..Default::default()
         }
+    }
+
+    /// 執行本程式的帳號不是登入者（或無法確認）：不可關閉視窗或寫檔，也不可回報成功。
+    #[test]
+    fn file_switch_is_refused_for_another_account() {
+        for issue in [Issue::Other, Issue::Unknown] {
+            let e = apply_by_installation(
+                false,
+                || Some(issue),
+                || panic!("沒有安裝服務，不可呼叫 --option"),
+                || panic!("不可動到另一個帳號的設定"),
+            )
+            .unwrap_err();
+            let expected = account::ensure_same(Some(issue), "err.account_switch").unwrap_err();
+            assert_eq!(e, expected);
+        }
+        // 同一個帳號照常切換，結果原樣傳回
+        let done = |result: Result<(), String>| {
+            apply_by_installation(false, || None, || panic!("沒有安裝服務"), || result)
+        };
+        assert_eq!(done(Ok(())), Ok(()));
+        assert_eq!(done(Err("disk full".into())), Err("disk full".into()));
+    }
+
+    /// 服務設定是整台電腦共用的，不受帳號影響。
+    #[test]
+    fn service_switch_does_not_depend_on_the_account() {
+        let r = apply_by_installation(
+            true,
+            || panic!("服務模式不需要查詢帳號"),
+            || Ok(()),
+            || panic!("已安裝服務，不可改設定檔"),
+        );
+        assert_eq!(r, Ok(()));
+    }
+
+    /// 另一個帳號的設定檔不可顯示成登入者目前的設定。
+    #[test]
+    fn config_of_another_account_is_not_shown_as_current() {
+        for issue in [Issue::Other, Issue::Unknown] {
+            assert_eq!(own_config(Some(issue), || panic!("不可讀取")), None);
+        }
+        let own = p("", "h:1");
+        assert_eq!(own_config(None, || own.clone()), Some(own.clone()));
     }
 
     #[test]
@@ -962,6 +1034,7 @@ mod e2e {
     fn switch_real_profile_and_restore() {
         let name = std::env::var("RDS_E2E_PROFILE").expect("set RDS_E2E_PROFILE");
         let target = find(&name).expect("profile");
+        let current = || super::current().expect("請以登入 Windows 的同一個帳號執行");
         let orig = Profile {
             name: "orig".into(),
             ..current()

@@ -65,6 +65,14 @@ When switching a portable / no-service RustDesk on Windows, the app reopens Rust
 
 Because that task runs the app with the highest privileges at every logon, the app only creates it when it is installed under `Program Files`, where regular users cannot replace the executable. The Windows installer therefore installs per machine (`Program Files`) in releases after 0.1.3. **If you installed 0.1.3 or earlier** (a per-user install under `%LOCALAPPDATA%`), "Start at login" is refused there: uninstall that version and install the new one; your profiles and settings in `%APPDATA%\rdswitch` are kept. A task left behind by the old version still points to the old location, so the new version shows "Start at login" as off, together with a warning and a button that removes the old task; turning the option on also replaces it. The task also runs on battery power and has no time limit; tasks created by 0.2.0 or earlier stop when the laptop is unplugged and after 72 hours, so turn the option off and on once to update them.
 
+If you sign in to Windows with one account and enter **another administrator's account** in the UAC prompt, the app runs as that administrator and would change that account's RustDesk settings and startup task instead of yours. The app therefore compares the two accounts (by SID); when they differ, or when it runs elevated and the signed-in account cannot be determined, it explains why in the main window and turns off what would act on the wrong account:
+
+- Portable / no-service RustDesk: switching is refused and nothing is changed. Change the server in RustDesk's own settings, or install RustDesk as a system service.
+- RustDesk installed as a system service: switching still works, because those settings belong to the computer rather than to an account.
+- "Start at login" cannot be turned on. A task that already exists can still be removed.
+
+Profiles and settings of this app are stored per account, so in this situation you see the administrator's.
+
 The settings that are switched: `custom-rendezvous-server`, `relay-server`, `api-server` and `key`. A backup of the previous config is written to the app data folder before every change.
 
 ## Server status
@@ -215,6 +223,7 @@ To add a language: add it to `Lang`/`ALL`/`TABLE` in `i18n.rs`, to `LANGS`/`DICT
 
 - Only verified on Windows. The macOS/Linux config paths, `--option`, service detection and the way RustDesk is closed/started have not been tested on real machines. With an installed service, switching needs root; on Linux the app asks for it with a `pkexec` password dialog at switch time. That path is implemented and its command building is unit-tested (including injection attempts), but the dialog itself has not been tried on a real Linux machine. On macOS, switching a RustDesk installed as a system service is not supported yet (see [How switching takes effect](#how-switching-takes-effect)).
 - The macOS update step that asks for an administrator has not been tried on a real Mac yet; its root script is covered by automated tests that run without administrator rights.
+- The check for a different administrator account in the UAC prompt is covered by automated tests with simulated accounts; it has not been tried with two real accounts yet.
 - Installers are not code-signed (Windows Authenticode / macOS notarization), so the OS will show a security warning.
 - Every switch needs administrator privileges when RustDesk runs as a service (on Windows: the UAC prompt at launch); there is no privileged helper yet.
 - UDP/relay/API reachability is only partly covered; see [Server status](#server-status).

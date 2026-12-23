@@ -126,7 +126,7 @@ function row(p) {
       <div class="srv" title="${esc(srv)}">${esc(srv)}</div>
     </div>
     ${stHtml(p.server)}
-    ${on ? `<span class="pill act">${esc(t("row.in_use"))}</span>` : `<button class="btn act" data-act="use"${switching !== null ? ' aria-disabled="true"' : ""} aria-label="${esc(t("row.switch_to", { name: p.name }))}">${esc(t("row.switch"))}</button>`}
+    ${on ? `<span class="pill act">${esc(t("row.in_use"))}</span>` : `<button class="btn act" data-act="use"${switching !== null || state.switch_blocked ? ' aria-disabled="true"' : ""}aria-label="${esc(t("row.switch_to", { name: p.name }))}">${esc(t("row.switch"))}</button>`}
     ${p.builtin ? '<span class="more-ph"></span>' : `<button class="more" data-act="more" aria-haspopup="menu" aria-expanded="false" aria-label="${esc(t("row.more", { name: p.name }))}">${ICON.dots}</button>`}
   </li>`;
 }
@@ -170,8 +170,9 @@ function liveText(name) {
 
 function render() {
   const cur = state.profiles.find((p) => p.active);
-  const curSrv = state.current || t("row.official");
-  const curName = cur ? cur.name : t("cur.custom");
+  // 無法得知目前的設定時，不可顯示成官方預設或自訂伺服器
+  const curSrv = state.current_unknown ? "" : state.current || t("row.official");
+  const curName = state.current_unknown ? t("cur.unknown") : cur ? cur.name : t("cur.custom");
   setText($("cur-live"), liveText(curName));
   setHtml($("cur-info"), `
     <span class="dot" aria-hidden="true"></span>
@@ -188,9 +189,14 @@ function render() {
   setText($("fav-warn-err"), state.favorites_error || ""); // 後端字串只用 textContent，不當 HTML
   $("admin-warn").hidden = !state.needs_admin;
   $("service-warn").hidden = !state.service_unsupported;
+  $("account-warn").hidden = !state.account_warning;
+  setText($("account-warn"), state.account_warning || ""); // 後端字串只用 textContent，不當 HTML
   renderTaskWarning();
-  $("apply-btn").disabled = switching !== null;
+  $("apply-btn").disabled = switching !== null || !!state.switch_blocked;
   $("autostart").checked = state.autostart;
+  // 已經開啟的仍可關閉，才能移除綁到另一個帳號的排程
+  $("autostart").disabled = !!state.autostart_blocked && !state.autostart;
+  $("autostart-blocked").hidden = !state.autostart_blocked;
   $("lang").value = state.lang_setting;
   $("platform-desc").textContent = { windows: "Windows", macos: "macOS", linux: "Linux" }[state.platform] || state.platform;
   $("version-desc").textContent = "v" + state.version;
@@ -380,6 +386,7 @@ window.addEventListener("resize", () => closeMenu(false)); // 視窗縮放時選
 // 用 aria-disabled 而不是 disabled：按鈕保有鍵盤焦點，螢幕閱讀器仍能得知它暫時無法使用
 function startSwitch(name) {
   if (switching !== null) return;
+  if (state.switch_blocked) return toast(state.account_warning, true); // 後端也會拒絕；這裡直接說明原因
   switching = name;
   toast(t("toast.switching", { name }), false, true);
   render();

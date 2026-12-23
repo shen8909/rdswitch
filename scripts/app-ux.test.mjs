@@ -232,6 +232,60 @@ test("切換失敗訊息或指令本身失敗都會解除停用", async () => {
   assert.ok(broken.$("toast").textContent.includes("ipc"));
 });
 
+const REASON = "登入帳號與執行帳號不同<b>";
+const otherAccount = {
+  account_warning: REASON,
+  switch_blocked: true,
+  autostart_blocked: true,
+  current: "",
+  current_unknown: true,
+  profiles: [profile("Default", "", { builtin: true }), profile("b", "b.example:21116")],
+};
+
+test("帳號不同：說明原因、停用切換，按了也不會送出指令", async () => {
+  const app = await boot();
+  assert.equal(app.$("account-warn").hidden, true);
+  await app.setState(otherAccount);
+  assert.equal(app.$("account-warn").hidden, false);
+  assert.equal(app.$("account-warn").textContent, REASON);
+  assert.equal(app.$("account-warn").innerHTML, ""); // 不當成 HTML
+  assert.equal(app.$("groups").innerHTML.match(/data-act="use" aria-disabled="true"/g).length, 2);
+  assert.equal(app.$("apply-btn").disabled, true);
+  await app.click(app.button("b", "use"));
+  assert.equal(uses(app), 0);
+  assert.equal(app.$("toast").textContent, REASON);
+  assert.equal(app.$("toast").className, "toast err");
+  await app.setState();
+  assert.equal(app.$("account-warn").hidden, true);
+  assert.equal(app.$("apply-btn").disabled, false);
+  assert.ok(!app.$("groups").innerHTML.includes("aria-disabled"));
+});
+
+test("無法得知目前的設定時，不顯示成官方預設或自訂伺服器", async () => {
+  const app = await boot();
+  await app.setState(otherAccount);
+  const shown = app.$("cur-info").innerHTML;
+  assert.ok(shown.includes("無法得知"), shown);
+  assert.ok(!shown.includes("官方預設") && !shown.includes("自訂伺服器"), shown);
+  assert.ok(!app.$("groups").innerHTML.includes("使用中"));
+});
+
+test("帳號不同但 RustDesk 是系統服務：只停用開機自動啟動，已開啟的仍可關閉", async () => {
+  const app = await boot();
+  const service = { account_warning: REASON, switch_blocked: false, autostart_blocked: true };
+  await app.setState(service);
+  assert.equal(app.$("account-warn").hidden, false);
+  assert.equal(app.$("autostart").disabled, true);
+  assert.equal(app.$("autostart-blocked").hidden, false);
+  await app.click(app.button("b", "use"));
+  assert.equal(uses(app), 1);
+  await app.setState({ ...service, autostart: true });
+  assert.equal(app.$("autostart").disabled, false);
+  await app.setState();
+  assert.equal(app.$("autostart").disabled, false);
+  assert.equal(app.$("autostart-blocked").hidden, true);
+});
+
 /** 開啟指定列的「更多」選單並按下其中一項。 */
 async function chooseMenu(app, name, item) {
   const opener = app.button(name, "more");
