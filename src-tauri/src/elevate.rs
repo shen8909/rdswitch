@@ -1,10 +1,14 @@
 //! 提升權限執行 `rustdesk --option` 的指令組裝與結果解析。
 //!
-//! 這裡全是純函式、不判斷作業系統、不啟動行程，方便測試；實際呼叫 pkexec 在 platform.rs。
+//! 這裡不判斷作業系統、不啟動行程，方便測試；實際呼叫 pkexec 在 platform.rs。
+//! 除了 `describe_failure` 會登記日誌遮蔽與還原的操作紀錄，其餘都是純函式。
 //! （macOS 暫不支援提權切換，見 `platform::ensure_service_switch_supported`。）
 //!
 //! 安全重點：值會被放進 shell 腳本，由系統以 root 身分執行。
 //! 所以要正確跳脫，並且拒絕控制字元與不合法的 option 名稱，不信任任何輸入。
+//!
+//! 四個選項視為一個整體：腳本先記下原值，寫入後逐項讀回比對，任何一步失敗就在同一次授權內
+//! 還原（否則還原時還要使用者再輸入一次密碼）。
 //!
 //! root 完全不接觸使用者可控的路徑：
 //! - 腳本固定 `HOME`（root 的家目錄）、清除 `XDG_*`，並 `cd /`，root 的 rustdesk 只會讀寫
@@ -14,10 +18,17 @@
 //! - 使用者設定檔的備份由本程式在提權前以一般權限完成；服務設定的備份由本程式以一般權限
 //!   寫入（見 profiles.rs）。
 
-use crate::i18n::tr;
+use crate::i18n::{tr, trf};
+use crate::logging;
+use crate::switch;
 
-/// 腳本輸出中，分隔「設定指令的輸出」與「讀回的值」的標記。
-pub const MARKER: &str = "__RDSWITCH_READBACK__";
+/// 腳本輸出中的標記（各自獨立一行）。
+/// 還原已執行：後面接 `ok`（完全還原）或 `fail`（可能新舊混合）。沒有出現代表變更前就中止。
+const ROLLBACK: &str = "__RDSWITCH_ROLLBACK__";
+/// 讀回的值不符：後面接選項的編號，下一行是讀回的值。
+const MISMATCH: &str = "__RDSWITCH_MISMATCH__";
+/// RustDesk 回報設定已停用時，腳本印到 stderr 的一行。
+const DISABLED_NOTE: &str = "rdswitch: RustDesk settings are disabled";
 
 /// 以單引號包住字串給 POSIX shell；字串內的單引號寫成 `'\''`。
 pub fn sh_quote(s: &str) -> String {
@@ -52,7 +63,6 @@ pub struct Plan<'a> {
     /// 要執行的 rustdesk（已通過 trust 檢查的絕對路徑）。
     pub exe: &'a str,
     pub changes: &'a [(&'a str, &'a str)],
-    pub readback_key: &'a str,
     /// 設定之前由 root 讀出並印到 stdout 的檔案（以 `parse_dump` 取回）；不存在就略過，
     /// 是 symlink 就中止。只應是 root 擁有的路徑（服務設定）。
     pub dumps: &'a [&'a str],
@@ -79,14 +89,19 @@ fn prelude(root_home: &str) -> String {
     )
 }
 
-/// 組出要以管理員身分執行的 shell 腳本：印出要備份的檔案、依序設定每個 option，
-/// 最後讀回 `readback_key`。任何一步失敗就中止（`set -e`），不會在半套狀態下繼續。
+/// 組出要以管理員身分執行的 shell 腳本：印出要備份的檔案、記下每個選項的原值、依序設定，
+/// 最後逐項讀回比對。原值讀不到就中止（未做變更）；開始變更之後任何一步失敗，
+/// 由 EXIT trap 還原所有選項並讀回確認（讀不到也算還原失敗）；還原期間忽略中斷訊號。
+///
+/// `rds_get <名稱>`：讀取一個選項；原始輸出必須恰為一行，且不是「設定已停用」的訊息
+/// （規則同 `switch::parse_reading`），否則視為讀不到。`$(...)` 會去掉所有行尾，分不出「空值」「零輸出」與「雜訊加空值」，
+/// 因此在輸出後面補一個 `x` 保留行尾，再自行檢查。
 pub fn build_script(plan: &Plan) -> Result<String, String> {
     let bad = || tr("err.elevate_bad_input");
-    let (exe, readback_key) = (plan.exe, plan.readback_key);
-    if !valid_abs_path(exe) || !valid_abs_path(plan.root_home) || !valid_key(readback_key) {
+    if !valid_abs_path(plan.exe) || !valid_abs_path(plan.root_home) || plan.changes.is_empty() {
         return Err(bad());
     }
+    let exe = sh_quote(plan.exe);
     let mut parts = vec![prelude(plan.root_home)];
     for (i, src) in plan.dumps.iter().enumerate() {
         if !valid_abs_path(src) {
@@ -94,43 +109,105 @@ pub fn build_script(plan: &Plan) -> Result<String, String> {
         }
         parts.push(format!("rds_dump {i} {}", sh_quote(src)));
     }
-    for (key, value) in plan.changes {
+    parts.push(format!(
+        r#"nl=$(printf '\nx'); nl=${{nl%x}}; rds_get() {{ v=$({exe} --option "$1" && printf x) || exit 1; case "$v" in *"${{nl}}x") v=${{v%"${{nl}}x"}};; *) v=$nl;; esac; case "$v" in *"$nl"*) echo "rdswitch: unexpected output for $1" >&2; exit 1;; esac; if [ "$v" = {disabled} ]; then echo {note} >&2; exit 1; fi; printf '%s\n' "$v"; }}"#,
+        disabled = sh_quote(switch::SETTINGS_DISABLED),
+        note = sh_quote(DISABLED_NOTE),
+    ));
+    let (mut snapshot, mut set, mut check) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut undo, mut undo_check) = (Vec::new(), Vec::new());
+    for (i, (key, value)) in plan.changes.iter().enumerate() {
         if !valid_key(key) || !clean(value) {
             return Err(bad());
         }
-        parts.push(format!(
-            "{} --option {} {}",
-            sh_quote(exe),
-            sh_quote(key),
-            sh_quote(value)
+        let (key, value) = (sh_quote(key), sh_quote(value));
+        snapshot.push(format!("o{i}=$(rds_get {key})"));
+        set.push(format!("{exe} --option {key} {value}"));
+        check.push(format!(
+            r#"r{i}=$(rds_get {key}); if [ "$r{i}" != {value} ]; then printf '%s\n' '{MISMATCH}{i}' "$r{i}"; exit 1; fi"#
+        ));
+        undo.push(format!(r#"{exe} --option {key} "$o{i}" || rb=fail"#));
+        undo_check.push(format!(
+            r#"if n=$(rds_get {key}) && [ "$n" = "$o{i}" ]; then :; else rb=fail; echo "rdswitch: could not restore" {key} >&2; fi"#
         ));
     }
-    parts.push(format!("echo {MARKER}"));
+    parts.extend(snapshot);
     parts.push(format!(
-        "{} --option {}",
-        sh_quote(exe),
-        sh_quote(readback_key)
+        r#"rds_rollback() {{ rc=$?; trap '' HUP INT TERM PIPE; trap - EXIT; set +e; rb=ok; {}; {}; echo "{ROLLBACK}$rb"; [ "$rc" -ne 0 ] || rc=1; exit "$rc"; }}"#,
+        undo.join("; "),
+        undo_check.join("; ")
     ));
+    parts.push("trap rds_rollback EXIT; trap 'exit 1' HUP INT TERM PIPE".into());
+    parts.extend(set);
+    parts.extend(check);
+    parts.push("trap - EXIT".into());
     Ok(parts.join("; "))
 }
 
-/// 提權腳本的結果。
-#[derive(Debug, PartialEq)]
-pub struct Outcome {
-    /// 讀回的值；讀不到為 None（呼叫端略過驗證）。
-    pub readback: Option<String>,
-    /// 與 `Plan::dumps` 一一對應；None 代表該檔案不存在。
-    pub dumps: Vec<Option<Vec<u8>>>,
+/// 與 `Plan::dumps` 一一對應的檔案內容；None 代表檔案不存在。
+pub type Dumps = Vec<Option<Vec<u8>>>;
+
+/// 解析成功的腳本輸出。任一個印出的檔案損毀就回傳 Err。
+pub fn parse_dumps(output: &str, count: usize) -> Result<Dumps, String> {
+    (0..count).map(|i| parse_dump(output, i)).collect()
 }
 
-/// 解析腳本輸出。任一個印出的檔案損毀就回傳 Err。
-pub fn parse_outcome(output: &str, dump_count: usize) -> Result<Outcome, String> {
-    Ok(Outcome {
-        readback: parse_readback(output),
-        dumps: (0..dump_count)
-            .map(|i| parse_dump(output, i))
-            .collect::<Result<_, _>>()?,
-    })
+/// 腳本失敗後的還原結果；None 代表沒有執行還原（變更前就中止）。
+fn parse_rollback(output: &str) -> Option<bool> {
+    output
+        .lines()
+        .rev()
+        .find_map(|l| l.strip_prefix(ROLLBACK))
+        .map(|r| r == "ok")
+}
+
+/// 讀回不符的選項：（編號, 讀回的值）。
+fn parse_mismatch(output: &str) -> Option<(usize, &str)> {
+    let mut lines = output.lines();
+    let index = lines.find_map(|l| l.strip_prefix(MISMATCH))?.parse().ok()?;
+    Some((index, lines.next()?))
+}
+
+/// 提權行程失敗時的資訊。
+pub struct Failure<'a> {
+    pub code: Option<i32>,
+    /// 供顯示的結束狀態。
+    pub status: &'a str,
+    pub stdout: &'a str,
+    pub stderr: &'a str,
+}
+
+/// stderr 來自帶著欄位值的腳本與 RustDesk：只顯示在畫面上，不寫進日誌。
+fn screen_only(stderr: &str) -> String {
+    match stderr.trim() {
+        "" => String::new(), // 空字串不可登記，否則日誌的每個位置都會被插入替代文字
+        text => logging::hide_message(text.to_string(), "（錯誤輸出不記入日誌）".into()),
+    }
+}
+
+/// 組出給使用者的錯誤：取消、執行失敗或讀回不符，並說明設定是否已還原（還原另留操作紀錄）。
+pub fn describe_failure(f: &Failure, changes: &[(&str, &str)]) -> String {
+    let rollback = parse_rollback(f.stdout);
+    if rollback.is_none() && is_cancelled(f.code) {
+        return tr("err.elevate_cancelled");
+    }
+    let mismatch = parse_mismatch(f.stdout).and_then(|(i, now)| Some((changes.get(i)?, now)));
+    let cause = match mismatch {
+        Some(((key, expected), now)) => switch::mismatch(key, now, expected),
+        None if f.stderr.lines().any(|l| l == DISABLED_NOTE) => tr("err.settings_disabled"),
+        None => logging::hide_message(
+            trf(
+                "err.elevate_failed",
+                &[("err", f.stderr.trim()), ("status", f.status)],
+            ),
+            format!("提升權限執行失敗（{}）", f.status),
+        ),
+    };
+    match rollback {
+        None => cause,
+        Some(true) => switch::finish_rollback("service", &cause, Ok(())),
+        Some(false) => switch::finish_rollback("service", &cause, Err(screen_only(f.stderr))),
+    }
 }
 
 /// 取回 `rds_dump` 印出的第 `index` 個檔案內容。沒有印出（檔案不存在）回傳 Ok(None)；
@@ -153,12 +230,6 @@ pub fn parse_dump(output: &str, index: usize) -> Result<Option<Vec<u8>>, String>
         .map_err(|e| e.to_string())
 }
 
-/// 從腳本輸出取出讀回的值。找不到標記、或值不只一行，回傳 None（呼叫端略過驗證，不誤報）。
-pub fn parse_readback(output: &str) -> Option<String> {
-    let after = output.split_once(MARKER)?.1.trim();
-    (!after.contains('\n')).then(|| after.to_string())
-}
-
 /// 使用者是否在密碼視窗按了取消（pkexec：結束碼 126 = 未授權或對話框被關閉）。
 pub fn is_cancelled(code: Option<i32>) -> bool {
     code == Some(126)
@@ -171,11 +242,10 @@ mod tests {
     const ROOT_HOME: &str = "/root";
 
     /// 沒有備份的最簡單計畫。
-    fn script(exe: &str, changes: &[(&str, &str)], key: &str) -> Result<String, String> {
+    fn script(exe: &str, changes: &[(&str, &str)]) -> Result<String, String> {
         build_script(&Plan {
             exe,
             changes,
-            readback_key: key,
             dumps: &[],
             root_home: ROOT_HOME,
         })
@@ -185,7 +255,6 @@ mod tests {
         build_script(&Plan {
             exe: "/usr/bin/rustdesk",
             changes: &[("relay-server", "x")],
-            readback_key: "relay-server",
             dumps,
             root_home,
         })
@@ -225,21 +294,30 @@ mod tests {
     }
 
     #[test]
-    fn script_sets_each_option_then_reads_back() {
+    fn script_snapshots_sets_then_checks_every_option() {
+        let exe = "/usr/share/rustdesk/rustdesk";
         let s = script(
-            "/usr/share/rustdesk/rustdesk",
+            exe,
             &[
                 ("custom-rendezvous-server", "203.0.113.5"),
                 ("relay-server", ""),
             ],
-            "custom-rendezvous-server",
         )
         .unwrap();
         assert!(s.starts_with("set -e; "));
-        assert!(s.contains("--option 'custom-rendezvous-server' '203.0.113.5'"));
-        assert!(s.contains("--option 'relay-server' ''"));
-        assert!(s.ends_with("--option 'custom-rendezvous-server'"));
-        assert!(s.contains(&format!("echo {MARKER}")));
+        let at = |needle: &str| s.find(needle).unwrap_or_else(|| panic!("{needle}: {s}"));
+        let order = [
+            at("o0=$(rds_get 'custom-rendezvous-server')"),
+            at("o1=$(rds_get 'relay-server')"),
+            at("trap rds_rollback EXIT"),
+            at("--option 'custom-rendezvous-server' '203.0.113.5'"),
+            at("--option 'relay-server' ''"),
+            at("r0=$(rds_get 'custom-rendezvous-server')"),
+            at("r1=$(rds_get 'relay-server')"),
+        ];
+        assert!(order.is_sorted(), "{order:?}");
+        assert!(s.ends_with("; trap - EXIT"));
+        assert!(script(exe, &[]).is_err());
     }
 
     /// HOME 與 PATH 在任何指令之前就被固定，XDG_* 被清除、工作目錄切到 `/`。
@@ -279,16 +357,15 @@ mod tests {
     fn script_rejects_control_characters_and_bad_keys() {
         let exe = "/usr/bin/rustdesk";
         let ok = [("relay-server", "x")];
-        assert!(script(exe, &ok, "relay-server").is_ok());
+        assert!(script(exe, &ok).is_ok());
         // 換行 / NUL / 其他控制字元
         for bad in ["a\nb", "a\rb", "a\0b", "a\tb", "a\u{1b}b"] {
-            assert!(script(exe, &[("relay-server", bad)], "relay-server").is_err());
-            assert!(script(&format!("/usr/bin/{bad}"), &ok, "relay-server").is_err());
+            assert!(script(exe, &[("relay-server", bad)]).is_err());
+            assert!(script(&format!("/usr/bin/{bad}"), &ok).is_err());
         }
         // option 名稱：夾帶指令、大寫、空字串
         for key in ["relay-server; rm -rf /", "Relay", "", "a b", "k'x", "k$(x)"] {
-            assert!(script(exe, &[(key, "v")], "relay-server").is_err(), "{key}");
-            assert!(script(exe, &ok, key).is_err(), "{key}");
+            assert!(script(exe, &[(key, "v")]).is_err(), "{key}");
         }
         // 執行檔必須是正規化的絕對路徑
         for bad_exe in [
@@ -299,7 +376,7 @@ mod tests {
             "/usr//bin/x",
             "/",
         ] {
-            assert!(script(bad_exe, &ok, "relay-server").is_err(), "{bad_exe:?}");
+            assert!(script(bad_exe, &ok).is_err(), "{bad_exe:?}");
         }
     }
 
@@ -332,59 +409,6 @@ mod tests {
         assert!(!valid_abs_path("/a\u{7f}"));
     }
 
-    /// 惡意的值放進完整腳本後，用真正的 sh 執行，確認不會執行夾帶的指令。
-    #[cfg(unix)]
-    #[test]
-    fn malicious_value_cannot_inject_a_command_through_the_full_script() {
-        let dir = std::env::temp_dir().join(format!("rds-elevate-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let fake = dir.join("fake rustdesk"); // 路徑含空白，同時驗證 exe 的跳脫
-        std::fs::write(&fake, "#!/bin/sh\necho \"ARGS:$*\"\n").unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let evidence = dir.join("INJECTED");
-
-        let nasty = format!("x'; touch '{}'; echo '", evidence.display());
-        let script = script(
-            &fake.to_string_lossy(),
-            &[("custom-rendezvous-server", &nasty)],
-            "custom-rendezvous-server",
-        )
-        .unwrap();
-        let out = std::process::Command::new("/bin/sh")
-            .arg("-c")
-            .arg(&script)
-            .output()
-            .unwrap();
-        let text = String::from_utf8_lossy(&out.stdout).to_string();
-        assert!(out.status.success(), "{text}");
-        assert!(!evidence.exists(), "夾帶的指令被執行了");
-        assert!(text.contains("ARGS:--option custom-rendezvous-server x'; touch"));
-        assert!(parse_readback(&text).is_some());
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn set_e_stops_after_the_first_failure() {
-        // 第一個指令失敗時，後面的指令（含讀回）不應執行
-        #[cfg(unix)]
-        {
-            let s = script(
-                "/nonexistent/rustdesk",
-                &[("relay-server", "x")],
-                "relay-server",
-            )
-            .unwrap();
-            let out = std::process::Command::new("/bin/sh")
-                .arg("-c")
-                .arg(&s)
-                .output()
-                .unwrap();
-            assert!(!out.status.success());
-            assert!(!String::from_utf8_lossy(&out.stdout).contains(MARKER));
-        }
-    }
-
     #[test]
     fn dump_parsing() {
         use base64::Engine;
@@ -392,15 +416,14 @@ mod tests {
         let enc = base64::engine::general_purpose::STANDARD.encode(data);
         // GNU base64 每 76 字元換行；也容忍 \r\n 或單獨的 \r
         let (a, b) = enc.split_at(10);
-        let out = format!(
-            "noise\r__RDSWITCH_DUMP_BEGIN_0__\r{a}\r\n{b}\r__RDSWITCH_DUMP_END_0__\r{MARKER}\rx"
-        );
+        let out =
+            format!("noise\r__RDSWITCH_DUMP_BEGIN_0__\r{a}\r\n{b}\r__RDSWITCH_DUMP_END_0__\rnoise");
         assert_eq!(parse_dump(&out, 0).unwrap().unwrap(), data);
         assert_eq!(parse_dump(&out, 1).unwrap(), None); // 沒有印出 = 檔案不存在
         assert!(parse_dump("__RDSWITCH_DUMP_BEGIN_0__\nQUJD", 0).is_err()); // 被截斷
         assert!(parse_dump("__RDSWITCH_DUMP_BEGIN_0__\n@@@\n__RDSWITCH_DUMP_END_0__", 0).is_err());
-        // 讀回的值不受備份內容影響
-        assert_eq!(parse_readback(&out), Some("x".into()));
+        assert_eq!(parse_dumps(&out, 2).unwrap(), [Some(data.to_vec()), None]);
+        assert!(parse_dumps("__RDSWITCH_DUMP_BEGIN_1__\nQUJD", 2).is_err());
     }
 
     /// 以真正的 /bin/sh 與假的 rustdesk 執行腳本的測試環境（不需要 root）。
@@ -416,7 +439,11 @@ mod tests {
 
     #[cfg(unix)]
     impl ShellSandbox {
-        /// 假的 rustdesk 會印出它看到的 HOME、XDG_CONFIG_HOME、PATH 與工作目錄。
+        /// 假的 rustdesk：每個選項存成 `state/<名稱>`；寫入時另外印出它看到的 HOME、
+        /// XDG_CONFIG_HOME、PATH 與工作目錄。`plan/` 內的檔案控制失敗情境：
+        /// `fail-<第幾次寫入>` 讓那次寫入失敗、`ignore` 列出寫了也不生效的「名稱=值」、
+        /// `noisy` 列出讀取時會先多印一行的選項名稱、`mute` 列出讀取時完全沒有輸出的選項名稱
+        /// （寫入次數達到 `mute-after` 之後才生效）、`disabled` 內是寫入幾次之後設定被停用、`kill-<第幾次寫入>` 讓那次寫入時對腳本送出 TERM。
         fn new(tag: &str) -> Self {
             use std::os::unix::fs::PermissionsExt;
             let dir = std::env::temp_dir().join(format!("rds-elev-{tag}-{}", std::process::id()));
@@ -426,35 +453,75 @@ mod tests {
             let dir = std::fs::canonicalize(&dir).unwrap();
             let ran = dir.join("RAN");
             let home = dir.join("root's home"); // 含單引號與空白，同時驗證 HOME 的跳脫
-            std::fs::create_dir_all(&home).unwrap();
-            let fake = dir.join("fake rustdesk");
-            std::fs::write(
-                &fake,
-                format!(
-                    "#!/bin/sh\necho \"ARGS:$*\"\n: > {}\necho \"ENV:HOME=$HOME;XDG=${{XDG_CONFIG_HOME-unset}};PATH=$PATH;PWD=$(pwd)\"\n",
-                    sh_quote(&ran.to_string_lossy())
-                ),
-            )
-            .unwrap();
+            for d in [&home, &dir.join("state"), &dir.join("plan")] {
+                std::fs::create_dir_all(d).unwrap();
+            }
+            let fake = dir.join("fake rustdesk"); // 路徑含空白，同時驗證 exe 的跳脫
+            let body = r#"#!/bin/sh
+D=@DIR@
+: > "$D/RAN"
+if [ -e "$D/plan/disabled" ]; then
+  n=0; if [ -e "$D/plan/count" ]; then n=$(wc -l < "$D/plan/count"); fi
+  if [ "$n" -ge "$(cat "$D/plan/disabled")" ]; then echo "Settings are disabled!"; exit 0; fi
+fi
+if [ $# -eq 2 ]; then
+  if grep -qxF "$2" "$D/plan/noisy" 2>/dev/null; then echo noise; fi
+  if grep -qxF "$2" "$D/plan/mute" 2>/dev/null; then
+    n=0; if [ -e "$D/plan/count" ]; then n=$(wc -l < "$D/plan/count"); fi
+    after=0; if [ -e "$D/plan/mute-after" ]; then after=$(cat "$D/plan/mute-after"); fi
+    if [ "$n" -ge "$after" ]; then exit 0; fi
+  fi
+  cat "$D/state/$2" 2>/dev/null || echo
+  exit 0
+fi
+echo "ARGS:$*"
+echo "ENV:HOME=$HOME;XDG=${XDG_CONFIG_HOME-unset};PATH=$PATH;PWD=$(pwd)"
+echo x >> "$D/plan/count"
+n=$(wc -l < "$D/plan/count" | tr -d ' ')
+if [ -e "$D/plan/kill-$n" ]; then kill -TERM $PPID; fi
+if [ -e "$D/plan/fail-$n" ]; then echo "write $n refused" >&2; exit 3; fi
+if grep -qxF "$2=$3" "$D/plan/ignore" 2>/dev/null; then exit 0; fi
+printf '%s\n' "$3" > "$D/state/$2"
+"#;
+            let body = body.replace("@DIR@", &sh_quote(&dir.to_string_lossy()));
+            std::fs::write(&fake, body).unwrap();
             std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
-            Self {
+            let sb = Self {
                 fake: fake.to_string_lossy().to_string(),
                 home: home.to_string_lossy().to_string(),
                 dir,
                 ran,
+            };
+            for (k, v) in OLD {
+                std::fs::write(sb.path(&format!("state/{k}")), format!("{v}\n")).unwrap();
             }
+            sb
         }
 
         fn path(&self, name: &str) -> String {
             self.dir.join(name).to_string_lossy().to_string()
         }
 
+        /// 設定失敗情境（見 `new`）。
+        fn plan(&self, name: &str, content: &str) {
+            std::fs::write(self.path(&format!("plan/{name}")), content).unwrap();
+        }
+
+        /// 目前四個選項的值。
+        fn state(&self) -> Vec<String> {
+            OLD.iter()
+                .map(|(k, _)| {
+                    let v = std::fs::read_to_string(self.path(&format!("state/{k}"))).unwrap();
+                    v.trim_end_matches('\n').to_string()
+                })
+                .collect()
+        }
+
         /// 以「呼叫者被竄改過」的環境執行，模擬攻擊者控制的 HOME / XDG / PATH。
-        fn run(&self, dumps: &[&str]) -> std::process::Output {
+        fn run(&self, changes: &[(&str, &str)], dumps: &[&str]) -> std::process::Output {
             let s = build_script(&Plan {
                 exe: &self.fake,
-                changes: &[("custom-rendezvous-server", "203.0.113.5")],
-                readback_key: "custom-rendezvous-server",
+                changes,
                 dumps,
                 root_home: &self.home,
             })
@@ -469,6 +536,41 @@ mod tests {
                 .output()
                 .unwrap()
         }
+
+        /// 執行後預期失敗，回傳給使用者看的錯誤訊息。
+        fn run_failing(&self) -> String {
+            let out = self.run(&NEW, &[]);
+            assert!(!out.status.success(), "{out:?}");
+            describe_failure(
+                &Failure {
+                    code: out.status.code(),
+                    status: &out.status.to_string(),
+                    stdout: &String::from_utf8_lossy(&out.stdout),
+                    stderr: &String::from_utf8_lossy(&out.stderr),
+                },
+                &NEW,
+            )
+        }
+    }
+
+    #[cfg(unix)]
+    const OLD: [(&str, &str); 4] = [
+        ("custom-rendezvous-server", "old.example.com:21116"),
+        ("relay-server", "it's $(old) relay"),
+        ("api-server", ""),
+        ("key", "OLDKEY="),
+    ];
+    #[cfg(unix)]
+    const NEW: [(&str, &str); 4] = [
+        ("custom-rendezvous-server", "203.0.113.5"),
+        ("relay-server", ""),
+        ("api-server", "https://new.example.com"),
+        ("key", "NEWKEY="),
+    ];
+
+    #[cfg(unix)]
+    fn values(options: &[(&str, &str)]) -> Vec<String> {
+        options.iter().map(|(_, v)| v.to_string()).collect()
     }
 
     #[cfg(unix)]
@@ -489,7 +591,7 @@ mod tests {
         std::fs::write(&svc, b"[options]\nk = 'v'\n\x00\xff").unwrap();
         let missing = sb.path("missing.toml");
 
-        let out = sb.run(&[&svc, &missing]);
+        let out = sb.run(&NEW, &[&svc, &missing]);
         let text = String::from_utf8_lossy(&out.stdout).to_string();
         assert!(
             out.status.success(),
@@ -505,7 +607,8 @@ mod tests {
         assert!(text.contains(&want), "{text}");
         assert!(!text.contains("attacker"), "{text}");
         assert!(sb.ran.exists());
-        // root 沒有在任何地方建立檔案（只有假的 rustdesk 自己的 RAN 標記）
+        assert_eq!(sb.state(), values(&NEW));
+        // root 沒有在任何地方建立檔案（只有假的 rustdesk 自己的檔案）
         let mut names: Vec<_> = std::fs::read_dir(&sb.dir)
             .unwrap()
             .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
@@ -513,7 +616,14 @@ mod tests {
         names.sort();
         assert_eq!(
             names,
-            ["RAN", "fake rustdesk", "root's home", "service.toml"]
+            [
+                "RAN",
+                "fake rustdesk",
+                "plan",
+                "root's home",
+                "service.toml",
+                "state"
+            ]
         );
         assert_eq!(std::fs::read_dir(&sb.home).unwrap().count(), 0);
     }
@@ -525,23 +635,214 @@ mod tests {
         let sb = ShellSandbox::new("dumplink");
         std::fs::write(sb.path("secret"), "secret").unwrap();
         std::os::unix::fs::symlink(sb.dir.join("secret"), sb.dir.join("svc.toml")).unwrap();
-        let out = sb.run(&[&sb.path("svc.toml")]);
+        let out = sb.run(&NEW, &[&sb.path("svc.toml")]);
         assert!(!out.status.success());
         assert!(!String::from_utf8_lossy(&out.stdout).contains("c2VjcmV0")); // "secret" 的 base64
         assert!(!sb.ran.exists());
     }
 
+    /// 惡意的值放進完整腳本後，確認不會執行夾帶的指令（含還原時的原值，見 `OLD`）。
+    #[cfg(unix)]
     #[test]
-    fn readback_parsing() {
-        assert_eq!(
-            parse_readback(&format!("noise\n{MARKER}\n203.0.113.5\n")),
-            Some("203.0.113.5".into())
+    fn real_shell_never_executes_injected_commands() {
+        let sb = ShellSandbox::new("inject");
+        let evidence = sb.path("INJECTED");
+        let nasty = format!("x'; touch '{evidence}'; echo '$(touch '{evidence}')");
+        let out = sb.run(&[("custom-rendezvous-server", &nasty)], &[]);
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(sb.state()[0], nasty);
+        // 惡意的值成為「原值」後，還原時同樣不可執行
+        sb.plan("fail-3", "");
+        assert!(!sb.run(&NEW, &[]).status.success());
+        assert_eq!(sb.state()[0], nasty);
+        assert!(
+            !std::path::Path::new(&evidence).exists(),
+            "夾帶的指令被執行了"
         );
-        // 清除成預設值：標記後面是空的
-        assert_eq!(parse_readback(&format!("{MARKER}\n")), Some(String::new()));
-        // 沒有標記、或值有多行：不驗證
-        assert_eq!(parse_readback("203.0.113.5"), None);
-        assert_eq!(parse_readback(&format!("{MARKER}\na\nb\n")), None);
+    }
+
+    /// 第 1 到 4 次寫入分別失敗：四個選項全部還原成原值（含空字串與特殊字元）。
+    #[cfg(unix)]
+    #[test]
+    fn real_shell_restores_everything_when_a_write_fails() {
+        for n in 1..=4 {
+            let sb = ShellSandbox::new(&format!("fail{n}"));
+            sb.plan(&format!("fail-{n}"), "");
+            let msg = sb.run_failing();
+            assert_eq!(sb.state(), values(&OLD), "第 {n} 次寫入失敗");
+            assert!(msg.contains(&format!("write {n} refused")), "{msg}");
+            assert!(msg.starts_with("切換失敗，已還原"), "{msg}");
+        }
+    }
+
+    /// 任何一個選項寫了卻沒生效都要發現，並還原。
+    #[cfg(unix)]
+    #[test]
+    fn real_shell_detects_a_mismatch_in_any_option_and_restores() {
+        for (i, (k, v)) in NEW.iter().enumerate() {
+            let sb = ShellSandbox::new(&format!("ignore{i}"));
+            sb.plan("ignore", &format!("{k}={v}\n"));
+            let msg = sb.run_failing();
+            assert_eq!(sb.state(), values(&OLD), "{k}");
+            assert_eq!(
+                msg,
+                switch::with_rollback(&switch::mismatch(k, OLD[i].1, v), Ok(()))
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn real_shell_reports_a_failed_rollback() {
+        let sb = ShellSandbox::new("rbfail");
+        sb.plan("fail-2", "");
+        sb.plan("fail-3", ""); // 還原第一個選項時也失敗
+        let msg = sb.run_failing();
+        assert!(msg.starts_with("切換失敗，而且無法完全還原"), "{msg}");
+        assert!(msg.contains("custom-rendezvous-server"), "{msg}");
+        // 其餘選項仍然還原
+        assert_eq!(sb.state()[0], NEW[0].1);
+        assert_eq!(sb.state()[1..], values(&OLD)[1..]);
+    }
+
+    /// 設定已停用（輸出剛好一行、結束碼 0）：不可當成原值；不做變更並說明原因。
+    #[cfg(unix)]
+    #[test]
+    fn real_shell_disabled_settings_are_not_taken_as_a_value() {
+        let sb = ShellSandbox::new("disabled");
+        sb.plan("disabled", "0");
+        assert_eq!(sb.run_failing(), tr("err.settings_disabled"));
+        assert_eq!(sb.state(), values(&OLD));
+
+        // 寫入兩次之後才停用：說明原因，而且不可聲稱已還原
+        let sb = ShellSandbox::new("disabled-later");
+        sb.plan("disabled", "2");
+        let msg = sb.run_failing();
+        assert!(msg.starts_with("切換失敗，而且無法完全還原"), "{msg}");
+        assert!(msg.contains(&tr("err.settings_disabled")), "{msg}");
+    }
+
+    /// 還原後讀不到值：即使原值是空字串，也不可當成「讀到空值、已還原」。
+    #[cfg(unix)]
+    #[test]
+    fn real_shell_unreadable_value_after_rollback_is_not_reported_as_restored() {
+        let sb = ShellSandbox::new("rbmute");
+        assert_eq!(OLD[2], ("api-server", ""));
+        sb.plan("fail-4", "");
+        sb.plan("mute", "api-server\n");
+        sb.plan("mute-after", "4");
+        let msg = sb.run_failing();
+        assert!(msg.starts_with("切換失敗，而且無法完全還原"), "{msg}");
+        assert!(msg.contains("could not restore api-server"), "{msg}");
+    }
+
+    /// 切換途中收到 TERM：還原；還原途中再收到 TERM：忽略，仍要還原完。
+    #[cfg(unix)]
+    #[test]
+    fn real_shell_restores_when_interrupted_by_signals() {
+        for kills in [&[2][..], &[2, 5, 6]] {
+            let sb = ShellSandbox::new(&format!("term{}", kills.len()));
+            for n in kills {
+                sb.plan(&format!("kill-{n}"), "");
+            }
+            let msg = sb.run_failing();
+            assert_eq!(sb.state(), values(&OLD), "{kills:?}");
+            assert!(msg.starts_with("切換失敗，已還原"), "{msg}");
+        }
+    }
+
+    /// 原值讀不到（輸出混入其他訊息、沒有輸出，或執行檔不存在）：在變更前中止，也不執行還原。
+    #[cfg(unix)]
+    #[test]
+    fn real_shell_aborts_before_any_change_when_the_snapshot_fails() {
+        // 雜訊加有值、雜訊加空值（不可把雜訊當成原值）、零輸出（不可當成空值）
+        for (mode, key) in [
+            ("noisy", "key"),
+            ("noisy", "api-server"),
+            ("mute", "key"),
+            ("mute", "api-server"),
+        ] {
+            let sb = ShellSandbox::new(&format!("{mode}-{key}"));
+            sb.plan(mode, &format!("{key}\n"));
+            let out = sb.run(&NEW, &[]);
+            assert!(!out.status.success(), "{mode} {key}");
+            let text = String::from_utf8_lossy(&out.stdout).to_string();
+            assert!(
+                !text.contains("ARGS:") && !text.contains(ROLLBACK),
+                "{text}"
+            );
+            assert_eq!(sb.state(), values(&OLD), "{mode} {key}");
+        }
+
+        let s = script("/nonexistent/rustdesk", &[("relay-server", "x")]).unwrap();
+        let out = std::process::Command::new("/bin/sh")
+            .args(["-c", &s])
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+        assert_eq!(parse_rollback(&String::from_utf8_lossy(&out.stdout)), None);
+    }
+
+    /// stderr 與讀回的值只顯示在畫面上，不論有沒有還原、還原是否成功，都不寫進日誌。
+    #[test]
+    fn failure_details_never_reach_the_log() {
+        let changes = [("key", "WantedKey")];
+        for stdout in [
+            "",
+            "__RDSWITCH_ROLLBACK__ok\n",
+            "__RDSWITCH_ROLLBACK__fail\n",
+            "__RDSWITCH_MISMATCH__0\nStaleKey\n__RDSWITCH_ROLLBACK__fail\n",
+        ] {
+            let e = describe_failure(
+                &Failure {
+                    code: Some(1),
+                    status: "exit 1",
+                    stdout,
+                    stderr: "rejected elevated.test:21116\nsecond line\n",
+                },
+                &changes,
+            );
+            assert!(e.contains("elevated.test") || e.contains("StaleKey"), "{e}");
+            let logged = logging::sanitize(&format!("profile.switch 失敗：{e}"));
+            for value in ["elevated.test", "second line", "WantedKey", "StaleKey"] {
+                assert!(!logged.contains(value), "{stdout:?}: {logged}");
+            }
+        }
+        assert_eq!(screen_only(" \n"), "");
+        assert_eq!(logging::sanitize("未受影響"), "未受影響");
+    }
+
+    #[test]
+    fn failure_messages_state_whether_settings_were_restored() {
+        let changes = [("relay-server", "new"), ("key", "K")];
+        let msg = |code, stdout: &str| {
+            describe_failure(
+                &Failure {
+                    code: Some(code),
+                    status: "S",
+                    stdout,
+                    stderr: "boom\n",
+                },
+                &changes,
+            )
+        };
+        let failed = trf("err.elevate_failed", &[("err", "boom"), ("status", "S")]);
+        assert_eq!(msg(126, ""), tr("err.elevate_cancelled"));
+        assert_eq!(msg(1, "noise"), failed);
+        // 已經開始變更之後的 126 不是「使用者取消、未做變更」
+        assert_eq!(
+            msg(126, "__RDSWITCH_ROLLBACK__ok\n"),
+            switch::with_rollback(&failed, Ok(()))
+        );
+        assert_eq!(
+            msg(
+                1,
+                "x\n__RDSWITCH_MISMATCH__1\nold\n__RDSWITCH_ROLLBACK__fail\n"
+            ),
+            switch::with_rollback(&switch::mismatch("key", "old", "K"), Err("boom".into()))
+        );
+        // 編號超出範圍：當成一般失敗，不可 panic
+        assert_eq!(msg(1, "__RDSWITCH_MISMATCH__9\nx\n"), failed);
     }
 
     #[test]

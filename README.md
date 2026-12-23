@@ -110,7 +110,7 @@ Files: `profiles.json`, `favorites.json`, `settings.json` (language), `backups/`
 | macOS / Linux | `logs/` inside the data folder |
 | root | `/Library/Logs/rdswitch` (macOS), `/var/log/rdswitch` (Linux) |
 
-`app_*.log` holds application and error records, `audit_*.log` records actions (switching, adding/editing/deleting profiles, favorites, language, autostart, updates). Records are JSON Lines with UTC timestamps. Profile names are logged, and action records include the OS account (`DOMAIN\user` on Windows, the uid elsewhere); server fields and keys are not logged. On Windows every user of the computer can read them.
+`app_*.log` holds application and error records, `audit_*.log` records actions (switching, adding/editing/deleting profiles, favorites, language, autostart, updates, plus restores after a failed switch and the clean-up of old config backups). Records are JSON Lines with UTC timestamps. Profile names are logged, and action records include the OS account (`DOMAIN\user` on Windows, the uid elsewhere); server fields and keys are not logged. On Windows every user of the computer can read them.
 
 Files rotate daily and at 10 MB, and old files are gzip-compressed. Application logs are kept for 30 days (200 MB at most), action logs for 180 days (300 MB at most). To change this, put a `logging.json` in the log folder and restart; values outside the allowed range are clamped, and if the file cannot be read or parsed the action log uses the maximum retention so nothing is deleted early:
 
@@ -153,7 +153,19 @@ Installers for all three platforms are built by `.github/workflows/release.yml` 
 4. Add the repository secrets `TAURI_SIGNING_PRIVATE_KEY` (the key's contents) and, if you set one, `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`.
 5. Bump the version in all five files (`package.json`, `package-lock.json`, `src-tauri/Cargo.toml`, `src-tauri/Cargo.lock`, `src-tauri/tauri.conf.json`; `node scripts/check-version.mjs` verifies them), push a `v*` tag, and **publish** the draft release the workflow creates. Clients only see published, non-draft, non-prerelease releases.
 
-Before announcing it, test the whole chain once on a real release: install version *N*, publish *N+1*, and confirm the banner appears and the update installs. (The automated tests below cover the signature checks, **not** the real feed or the installer/restart step.)
+Before announcing it, test the whole chain once with a prerelease, as described below. (The automated tests below cover the signature checks, **not** the real feed or the installer/restart step.)
+
+**Prereleases and testing an update on a real machine (Windows).** A prerelease such as `v0.3.0-rc.1` needs `0.3.0-rc.1` in all five files, identical to the tag; otherwise the build calls itself `0.3.0` and never receives the final `0.3.0`. The workflow marks any tag containing `-` as a prerelease. Installed copies ignore it, because `releases/latest` skips prereleases, so to test an update you build an "old" version that points at the prerelease feed:
+
+1. Push the tag, wait for the workflow, then publish the draft **as a prerelease** (assets of a draft cannot be downloaded anonymously): `gh release edit v0.3.0-rc.1 --draft=false --prerelease --latest=false`.
+2. Check out the currently released version in a separate folder: `git worktree add ../rdswitch-old v0.2.0`.
+3. Outside the repository, save `../rds-test-endpoint.json`:
+   ```json
+   { "plugins": { "updater": { "endpoints": ["https://github.com/shen8909/rdswitch/releases/download/v0.3.0-rc.1/latest.json"] } } }
+   ```
+4. In `../rdswitch-old`, run `npm ci --ignore-scripts`, then `npx tauri build --bundles nsis --config ../rds-test-endpoint.json`. No signing key is needed: the build keeps the official public key and produces no updater artifacts.
+5. Run the installer from `src-tauri/target/release/bundle/nsis/` (it replaces the installed rdswitch; profiles are kept). A few seconds after start the banner should offer `0.3.0-rc.1`. Choose *Update now*, then confirm that the app restarts, reports the new version and still has your profiles.
+6. The installed prerelease uses the official feed again, so it updates to `0.3.0` once that is published. Remove the test folder with `git worktree remove ../rdswitch-old`.
 
 **Signature tests (Windows x64).** `src-tauri/tests/updater_e2e.rs` runs the real updater plugin against a local fake feed and a real signed installer, without installing anything. It checks that a genuine update verifies and downloads byte-for-byte, and that a tampered file, a wrong key, and a forged higher version number are all rejected. These tests are marked `#[ignore]`; set these variables and pass `--ignored` to run them:
 
