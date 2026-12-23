@@ -21,6 +21,9 @@ const UNLIMITED_FILES: usize = 1_000_000;
 /// 寫入一行日誌的抽象。
 pub trait LineSink: Send + Sync {
     fn write_line(&self, line: &str) -> io::Result<()>;
+
+    /// 回傳時，先前寫入的內容已交給儲存裝置。
+    fn sync(&self) -> io::Result<()>;
 }
 
 /// 時鐘由呼叫端注入，方便測試。
@@ -182,6 +185,18 @@ impl<C: Fn() -> SystemTime + Send + Sync> LineSink for RotatingSink<C> {
         };
         rolled.and(pruned)
     }
+
+    fn sync(&self) -> io::Result<()> {
+        let mut st = self.lock();
+        st.writer.flush()?;
+        // 寫入權限只是 Windows 落盤的要求，這裡不寫任何內容
+        match OpenOptions::new().write(true).open(&st.current) {
+            Ok(file) => file.sync_all(),
+            // 還沒寫過任何紀錄
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -247,6 +262,18 @@ mod tests {
             .into_iter()
             .map(|f| f.path)
             .collect()
+    }
+
+    #[test]
+    fn syncing_works_before_and_after_the_first_record() {
+        let d = temp_dir("sync");
+        let (s, _) = sink(&d, policy(1 << 20, 1 << 22, false));
+        s.sync().unwrap();
+        s.write_line("kept").unwrap();
+        s.sync().unwrap();
+        assert_eq!(contents(&d.join("app_rCURRENT.log")), "kept\n");
+        drop(s);
+        std::fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]
