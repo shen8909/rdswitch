@@ -1,6 +1,6 @@
 //! 使用者設定（目前只有語言）。存在 app 資料目錄的 settings.json。
 
-use crate::i18n::trf;
+use crate::atomicfile::AtomicWriter;
 use crate::platform;
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -33,14 +33,6 @@ pub fn load() -> Settings {
 }
 
 pub fn save(s: &Settings) -> Result<(), String> {
-    let p = path();
-    if let Some(dir) = p.parent() {
-        fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-    }
-    fs::write(&p, serde_json::to_string_pretty(s).unwrap()).map_err(|e| {
-        trf(
-            "err.write_failed",
-            &[("path", &p.display().to_string()), ("err", &e.to_string())],
-        )
-    })
+    let text = serde_json::to_string_pretty(s).map_err(|e| e.to_string())?;
+    AtomicWriter::system().write(&path(), text.as_bytes())
 }

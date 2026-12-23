@@ -1,4 +1,5 @@
 // 純函式，所有平台都編譯以便測試；實際只在 Windows 的開機排程使用
+mod atomicfile;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod autostart;
 mod backup;
@@ -30,8 +31,15 @@ use tauri::{AppHandle, Emitter, Manager, WindowEvent, Wry};
 use tauri_plugin_autostart::ManagerExt as _;
 
 const TRAY_ID: &str = "main";
-/// 同一時間只允許一個會動到設定的操作。
+/// 同一時間只允許一個會動到設定的操作（切換，以及 profile、最愛、語言設定的「讀出-修改-寫回」）。
 static OP_LOCK: Mutex<()> = Mutex::new(());
+
+/// 持有 `OP_LOCK` 執行 `f`。切換可能持續數秒以上（例如等待使用者輸入密碼），
+/// 因此會用到它的前端命令都要標成 `async`，在背景執行緒等待，不可卡住主執行緒。
+fn exclusive<T>(f: impl FnOnce() -> T) -> T {
+    let _g = OP_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    f()
+}
 
 #[derive(Serialize, Clone)]
 struct Toast {
@@ -233,8 +241,7 @@ fn refresh_tray(app: &AppHandle) {
 }
 
 fn do_switch(name: &str) -> Result<(), String> {
-    let _g = OP_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    profiles::apply(&profiles::find(name)?)
+    exclusive(|| profiles::apply(&profiles::find(name)?))
 }
 
 /// 在背景執行緒切換，完成後以 toast 事件通知。
@@ -368,7 +375,7 @@ fn get_state(app: AppHandle) -> Result<State, String> {
     })
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn save_profile(
     app: AppHandle,
     mut profile: Profile,
@@ -378,21 +385,21 @@ fn save_profile(
     if profile.name.is_empty() {
         return Err(tr("err.name_required"));
     }
-    profiles::save_as(old_name.as_deref(), profile)?;
+    exclusive(|| profiles::save_as(old_name.as_deref(), profile))?;
     refresh_tray(&app);
     Ok(())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn delete_profile(app: AppHandle, name: String) -> Result<(), String> {
-    profiles::delete(&name)?;
+    exclusive(|| profiles::delete(&name))?;
     refresh_tray(&app);
     Ok(())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn set_favorite(app: AppHandle, name: String, favorite: bool) -> Result<(), String> {
-    profiles::set_favorite(&name, favorite)?;
+    exclusive(|| profiles::set_favorite(&name, favorite))?;
     refresh_tray(&app);
     Ok(())
 }
@@ -426,13 +433,15 @@ async fn check_servers(servers: Vec<String>) -> Result<Vec<probe::Reach>, String
 }
 
 /// 設定語言：`auto` 跟隨系統，或指定語言代碼。立即生效並重建系統匣選單。
-#[tauri::command]
+#[tauri::command(async)]
 fn set_language(app: AppHandle, lang: String) -> Result<(), String> {
     if lang != "auto" && i18n::Lang::from_code(&lang).is_none() {
         return Err(format!("unsupported language: {lang}"));
     }
-    settings::save(&settings::Settings {
-        language: lang.clone(),
+    exclusive(|| {
+        settings::save(&settings::Settings {
+            language: lang.clone(),
+        })
     })?;
     i18n::set(i18n::resolve(&lang));
     refresh_tray(&app);
@@ -532,7 +541,7 @@ pub fn run() {
 
 #[cfg(test)]
 mod tests {
-    use super::{build_profile_views, ServiceWarning as W};
+    use super::{build_profile_views, exclusive, ServiceWarning as W};
     use crate::profiles::Profile;
 
     fn prof(name: &str) -> Profile {
@@ -556,6 +565,28 @@ mod tests {
         // Linux 可用 pkexec、或已是 root
         assert_eq!(W::of(true, true, false, true), W::None);
         assert_eq!(W::of(true, true, true, false), W::None);
+    }
+
+    /// 同時進行的「讀出-修改-寫回」必須依序執行，否則後寫的會蓋掉先寫的變更。
+    #[test]
+    fn exclusive_serializes_read_modify_write() {
+        use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
+        static VALUE: AtomicU32 = AtomicU32::new(0);
+        let threads: Vec<_> = (0..8)
+            .map(|_| {
+                std::thread::spawn(|| {
+                    exclusive(|| {
+                        let v = VALUE.load(SeqCst);
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                        VALUE.store(v + 1, SeqCst);
+                    })
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
+        assert_eq!(VALUE.load(SeqCst), 8);
     }
 
     #[test]

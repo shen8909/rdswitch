@@ -45,6 +45,22 @@ impl SecureDir {
         check_leaf(name)?;
         self.inner.remove_file(name)
     }
+
+    /// 讓剛建立的檔案沿用同資料夾內 `name`（即將被取代的檔案）的權限與擁有者。
+    /// `name` 不存在、或不是一般檔案（含 symlink）時維持新檔案的預設權限（Unix 0600）。
+    /// Windows 的新檔案繼承資料夾的 ACL，不需要處理。
+    pub fn inherit_permissions(&self, name: &str, file: &File) -> io::Result<()> {
+        check_leaf(name)?;
+        self.inner.inherit_permissions(name, file)
+    }
+
+    /// 以資料夾內的 `from` 原子取代同資料夾的 `to`（不存在就建立）。
+    /// `to` 若是 symlink，取代的是連結本身，不會寫進它指向的檔案。
+    pub fn replace_file(&self, from: &str, to: &str) -> io::Result<()> {
+        check_leaf(from)?;
+        check_leaf(to)?;
+        self.inner.replace_file(from, to)
+    }
 }
 
 fn unsafe_path(path: &Path, reason: &str) -> io::Error {
@@ -309,6 +325,11 @@ mod imp {
     /// 新檔案的權限。openat 是 C 可變參數函式，mode 必須以 c_uint 傳遞
     /// （macOS 的 mode_t 是 u16，不能直接傳）。
     const FILE_MODE: libc::c_uint = 0o600;
+    /// 讀取既有檔案屬性用的旗標：不跟隨 symlink；O_NONBLOCK 避免 FIFO 讓開啟卡住。
+    const READ_FLAGS: libc::c_int =
+        libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC;
+    /// 沿用既有檔案權限時只保留 rwx 位元（不沿用 setuid/setgid/sticky）。
+    const PERM_MASK: u32 = 0o777;
     /// 資料夾權限：mkdirat 用 mode_t（Linux u32、macOS u16），std 的 API 用 u32。
     /// 分開宣告，避免在不同平台出現多餘或縮窄的型別轉換。
     const DIR_MODE: libc::mode_t = 0o700;
@@ -392,6 +413,25 @@ mod imp {
         Ok(OwnedFd::from(f))
     }
 
+    /// 見 `super::prepare_dir`。一般權限時跟隨 symlink（沒有跨越權限邊界，
+    /// 使用者可能刻意把設定資料夾連結到別處）。
+    pub fn prepare_dir(dir: &Path, strict: bool) -> io::Result<SecureDir> {
+        let fd = if strict {
+            walk_strict(dir)?
+        } else {
+            fs::DirBuilder::new()
+                .recursive(true)
+                .mode(DIR_PERM)
+                .create(dir)?;
+            let f = fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_DIRECTORY)
+                .open(dir)?;
+            OwnedFd::from(f)
+        };
+        Ok(SecureDir { inner: Dir { fd } })
+    }
+
     pub fn prepare_private_dir(dir: &Path, strict: bool) -> io::Result<SecureDir> {
         let fd = if strict {
             walk_strict(dir)?
@@ -425,6 +465,38 @@ mod imp {
             let name = cstring(name.as_bytes())?;
             // SAFETY: name 是以 NUL 結尾的有效 C 字串；fd 由 self 持有，在呼叫期間有效。
             if unsafe { libc::unlinkat(self.fd.as_raw_fd(), name.as_ptr(), 0) } == 0 {
+                Ok(())
+            } else {
+                Err(io::Error::last_os_error())
+            }
+        }
+
+        pub fn inherit_permissions(&self, name: &str, file: &File) -> io::Result<()> {
+            let name = cstring(name.as_bytes())?;
+            let old = match open_at(self.fd.as_raw_fd(), &name, READ_FLAGS, 0) {
+                Ok(fd) => File::from(fd),
+                // 不存在，或是 symlink（取代的是連結本身，不沿用目標的權限）
+                Err(e) if matches!(e.raw_os_error(), Some(libc::ENOENT | libc::ELOOP)) => {
+                    return Ok(())
+                }
+                Err(e) => return Err(e),
+            };
+            let (old, new) = (old.metadata()?, file.metadata()?);
+            if !old.is_file() {
+                return Ok(());
+            }
+            // 先改擁有者再放寬權限，避免中途讓不該有權限的人可讀
+            if (old.uid(), old.gid()) != (new.uid(), new.gid()) {
+                std::os::unix::fs::fchown(file, Some(old.uid()), Some(old.gid()))?;
+            }
+            file.set_permissions(fs::Permissions::from_mode(old.mode() & PERM_MASK))
+        }
+
+        pub fn replace_file(&self, from: &str, to: &str) -> io::Result<()> {
+            let (from, to) = (cstring(from.as_bytes())?, cstring(to.as_bytes())?);
+            let fd = self.fd.as_raw_fd();
+            // SAFETY: from、to 是以 NUL 結尾的有效 C 字串；fd 由 self 持有，在呼叫期間有效。
+            if unsafe { libc::renameat(fd, from.as_ptr(), fd, to.as_ptr()) } == 0 {
                 Ok(())
             } else {
                 Err(io::Error::last_os_error())
@@ -618,6 +690,11 @@ mod imp {
         prepare_private_dir_with(dir, strict, &Win32Paths)
     }
 
+    /// Windows 不調整資料夾權限，兩者的檢查相同。
+    pub fn prepare_dir(dir: &Path, strict: bool) -> io::Result<SecureDir> {
+        prepare_private_dir(dir, strict)
+    }
+
     /// `prepare_private_dir` 的本體；路徑查詢由呼叫端注入（測試用）。
     pub fn prepare_private_dir_with(
         dir: &Path,
@@ -672,6 +749,15 @@ mod imp {
         pub fn remove_file(&self, name: &str) -> io::Result<()> {
             fs::remove_file(self.path.join(name))
         }
+
+        pub fn inherit_permissions(&self, _name: &str, _file: &File) -> io::Result<()> {
+            Ok(())
+        }
+
+        pub fn replace_file(&self, from: &str, to: &str) -> io::Result<()> {
+            // 資料夾 handle 仍被持有，兩個路徑都還是同一個資料夾
+            fs::rename(self.path.join(from), self.path.join(to))
+        }
     }
 
     pub fn open_no_follow(path: &Path) -> io::Result<File> {
@@ -685,6 +771,13 @@ mod imp {
 /// 確保私有資料夾存在且安全；見模組說明。回傳值必須持有到檔案寫完為止。
 pub fn prepare_private_dir(dir: &Path, strict: bool) -> io::Result<SecureDir> {
     imp::prepare_private_dir(dir, strict)
+}
+
+/// 開啟（必要時建立）要在其中取代檔案的資料夾，例如 RustDesk 自己的設定資料夾。
+/// 與 `prepare_private_dir` 的差別：不收緊既有資料夾的權限，也不要求擁有者
+/// （資料夾可能屬於其他程式）。`strict` 時同樣拒絕路徑上任何一層的 symlink/junction。
+pub fn prepare_dir(dir: &Path, strict: bool) -> io::Result<SecureDir> {
+    imp::prepare_dir(dir, strict)
 }
 
 /// 讀取一般檔案，不跟隨最後一段的 symlink/junction。不存在時回傳 NotFound。

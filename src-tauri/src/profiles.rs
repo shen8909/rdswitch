@@ -5,6 +5,7 @@
 //!   （實測：檔案已改，服務仍連舊伺服器）。必須用 `rustdesk --option`（需系統管理員/root）通知它。
 //! - 免安裝/無服務：關閉 GUI -> 備份 -> 原子寫入設定檔 -> 重啟 GUI。
 
+use crate::atomicfile::AtomicWriter;
 use crate::backup;
 use crate::i18n::{tr, trf};
 use crate::platform::{self, CONFIG_NAME};
@@ -109,25 +110,9 @@ fn profiles_path() -> PathBuf {
     platform::app_data_dir().join("profiles.json")
 }
 
-fn write_private(path: &Path, data: &str) -> Result<(), String> {
-    if let Some(dir) = path.parent() {
-        fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-    }
-    fs::write(path, data).map_err(|e| {
-        trf(
-            "err.write_failed",
-            &[
-                ("path", &path.display().to_string()),
-                ("err", &e.to_string()),
-            ],
-        )
-    })?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600)); // 含公鑰，僅本人可讀
-    }
-    Ok(())
+fn write_json<T: Serialize + ?Sized>(path: &Path, value: &T) -> Result<(), String> {
+    let text = serde_json::to_string_pretty(value).map_err(|e| e.to_string())?;
+    AtomicWriter::system().write(path, text.as_bytes())
 }
 
 /// 使用者自訂的 profiles（不含內建的 Default）。
@@ -168,10 +153,7 @@ fn load_raw() -> Result<Vec<Profile>, String> {
 
 fn save(mut ps: Vec<Profile>) -> Result<(), String> {
     ps.sort_by(|a, b| a.name.cmp(&b.name));
-    write_private(
-        &profiles_path(),
-        &serde_json::to_string_pretty(&ps).unwrap(),
-    )
+    write_json(&profiles_path(), &ps)
 }
 
 pub fn find(name: &str) -> Result<Profile, String> {
@@ -249,10 +231,7 @@ pub fn delete(name: &str) -> Result<(), String> {
 }
 
 fn write_favorites(fav: &[String]) -> Result<(), String> {
-    write_private(
-        &favorites_path(),
-        &serde_json::to_string_pretty(fav).unwrap(),
-    )
+    write_json(&favorites_path(), fav)
 }
 
 // ---- 我的最愛（以名稱記錄，Default 也可以加入）----
@@ -463,49 +442,22 @@ fn apply_via_file(p: &Profile) -> Result<(), String> {
         }
     };
     let gui = GuiRestart::new(stopped);
-    write_config_file(&cfg, p, |c| backup(c, "user"))?;
+    write_config_file(&cfg, p, &AtomicWriter::system(), |c| backup(c, "user"))?;
     gui.restart()
         .map_err(|e| trf("err.start_gui_failed", &[("err", &e)]))
 }
 
-/// 備份 -> 寫暫存檔 -> 取代 -> 讀回驗證。失敗時會清掉暫存檔。
-/// `backup_fn` 由呼叫端注入，讓這段邏輯可以在暫存資料夾裡測試。
+/// 備份 -> 原子寫入 -> 讀回驗證。
+/// `writer` 與 `backup_fn` 由呼叫端注入，讓這段邏輯可以在暫存資料夾裡測試。
 fn write_config_file(
     cfg: &Path,
     p: &Profile,
+    writer: &AtomicWriter,
     backup_fn: impl FnOnce(&Path) -> Result<(), String>,
 ) -> Result<(), String> {
     let old = read_optional(cfg)?.unwrap_or_default();
     backup_fn(cfg)?;
-    if let Some(dir) = cfg.parent() {
-        fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-    }
-    let tmp = cfg.with_extension("toml.tmp");
-    let result = fs::write(&tmp, tomledit::set_options(&old, &p.changes()))
-        .map_err(|e| {
-            trf(
-                "err.write_failed",
-                &[
-                    ("path", &tmp.display().to_string()),
-                    ("err", &e.to_string()),
-                ],
-            )
-        })
-        .and_then(|()| {
-            fs::rename(&tmp, cfg).map_err(|e| {
-                trf(
-                    "err.replace_failed",
-                    &[
-                        ("path", &cfg.display().to_string()),
-                        ("err", &e.to_string()),
-                    ],
-                )
-            })
-        });
-    if result.is_err() {
-        let _ = fs::remove_file(&tmp); // 不留下殘缺的暫存檔
-    }
-    result?;
+    writer.write(cfg, tomledit::set_options(&old, &p.changes()).as_bytes())?;
     verify_written(cfg, p)
 }
 
@@ -663,6 +615,13 @@ b", "h:1"
         d
     }
 
+    fn writer() -> AtomicWriter<'static> {
+        AtomicWriter {
+            strict: false,
+            nonce: &backup::os_random_u64,
+        }
+    }
+
     #[test]
     fn write_config_file_updates_backs_up_and_verifies() {
         let dir = temp_dir("write-ok");
@@ -675,7 +634,7 @@ key = 'old'
         )
         .unwrap();
         let mut backed_up = false;
-        write_config_file(&cfg, &p("lab", "192.0.2.1:21116"), |c| {
+        write_config_file(&cfg, &p("lab", "192.0.2.1:21116"), &writer(), |c| {
             backed_up = c == cfg;
             Ok(())
         })
@@ -684,7 +643,7 @@ key = 'old'
         let o = tomledit::get_options(&fs::read_to_string(&cfg).unwrap());
         assert_eq!(o["custom-rendezvous-server"], "192.0.2.1:21116");
         assert!(!o.contains_key("key")); // 空欄位 = 移除
-        assert!(!cfg.with_extension("toml.tmp").exists());
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1, "不可留下暫存檔");
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -699,7 +658,12 @@ key = 'old'
 ",
         )
         .unwrap();
-        let r = write_config_file(&cfg, &p("lab", "h:1"), |_| Err("備份壞了".into()));
+        let r = write_config_file(
+            &cfg,
+            &p("lab", "h:1"),
+            &writer(),
+            |_| Err("備份壞了".into()),
+        );
         assert_eq!(r.unwrap_err(), "備份壞了");
         assert_eq!(
             fs::read_to_string(&cfg).unwrap(),
@@ -716,9 +680,9 @@ key = 'old'
         // 目標是「資料夾」，rename 檔案到資料夾上會失敗
         let cfg = dir.join(CONFIG_NAME);
         fs::create_dir_all(cfg.join("sub")).unwrap();
-        let r = write_config_file(&cfg, &p("lab", "h:1"), |_| Ok(()));
+        let r = write_config_file(&cfg, &p("lab", "h:1"), &writer(), |_| Ok(()));
         assert!(r.is_err());
-        assert!(!cfg.with_extension("toml.tmp").exists());
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1, "不可留下暫存檔");
         let _ = fs::remove_dir_all(&dir);
     }
 
