@@ -18,6 +18,12 @@ fn main() {
         println!("cargo:rustc-link-arg-tests=/MANIFEST:EMBED");
         println!("cargo:rustc-link-arg-tests=/MANIFESTINPUT:{dir}/windows-test.manifest");
         println!("cargo:rerun-if-changed=windows-test.manifest");
+
+        // 主程式以系統管理員權限執行，而 Windows 在任何程式碼執行之前就會載入相依的 DLL，
+        // 預設先找程式所在的資料夾。限制為只從 System32 載入（0x800 = LOAD_LIBRARY_SEARCH_SYSTEM32），
+        // 放在程式旁邊的同名 DLL 不會被載入。Windows 10 1607 起有效，更舊的版本會忽略。
+        // tests/dll_search.rs 檢查執行檔確實帶有這個值。
+        println!("cargo:rustc-link-arg-bins=/DEPENDENTLOADFLAG:0x800");
     }
 
     // 需要系統管理員權限的測試以 `cfg(ci)` 決定要不要執行：CI 以管理員執行，一定要真的跑；
