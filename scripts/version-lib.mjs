@@ -62,10 +62,10 @@ export function verify(entries, tag) {
     if (!SEMVER.test(t)) {
       problems.push(`標籤 "${tag}" 不是 vX.Y.Z（或 vX.Y.Z-rc.N）的格式`);
     } else if (version && versions.length === 1) {
-      // 預發行標籤（v1.2.3-rc.1）沿用同一個基礎版本號：安裝檔（尤其是 Windows 的 MSI）不接受
-      // 非數字的預發行識別碼，所以檔案裡維持 1.2.3，只有標籤帶 -rc.N。
-      const core = t.split(/[-+]/)[0];
-      if (t !== version && core !== version) {
+      // 預發行版的檔案版本號也要帶 -rc.N，與標籤完全相同。若檔案維持 1.2.3、只有標籤帶 -rc.N，
+      // 打包出的程式會自稱 1.2.3，裝了 rc 的電腦就收不到正式版 1.2.3 的更新。
+      // NSIS 接受預發行版本號（只有 VIProductVersion 會略去 -rc.N）；不接受的是 MSI，本專案不打包 MSI。
+      if (t !== version) {
         problems.push(`標籤 "${tag}" 與檔案中的版本 ${version} 不符（請先更新五個檔案的版本號再打標籤）`);
       }
     }

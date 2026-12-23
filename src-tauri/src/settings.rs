@@ -1,10 +1,12 @@
 //! 使用者設定（目前只有語言）。存在 app 資料目錄的 settings.json。
 
-use crate::i18n::trf;
+use crate::atomicfile::AtomicWriter;
+use crate::i18n::path_error;
 use crate::platform;
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::path::PathBuf;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(default)]
@@ -25,22 +27,77 @@ fn path() -> PathBuf {
     platform::app_data_dir().join("settings.json")
 }
 
-pub fn load() -> Settings {
-    fs::read_to_string(path())
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default()
+/// 檔案不存在 = 預設值；讀取或解析失敗必須回報，不可靜默當成預設值
+/// （否則下一次儲存會蓋掉原本的檔案）。
+pub fn load() -> Result<Settings, String> {
+    load_from(&path())
 }
 
-pub fn save(s: &Settings) -> Result<(), String> {
-    let p = path();
-    if let Some(dir) = p.parent() {
-        fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+fn load_from(path: &Path) -> Result<Settings, String> {
+    match fs::read_to_string(path) {
+        Ok(s) => serde_json::from_str(&s).map_err(|e| {
+            // 解析錯誤可能引用檔案內容：畫面照舊顯示，日誌只記行列
+            let place = format!("第 {} 行第 {} 欄", e.line(), e.column());
+            crate::logging::hide_message(
+                path_error("err.settings_format", path, e),
+                format!("settings.json 格式錯誤（{place}）"),
+            )
+        }),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(Settings::default()),
+        Err(e) => Err(path_error("err.read_failed", path, e)),
     }
-    fs::write(&p, serde_json::to_string_pretty(s).unwrap()).map_err(|e| {
-        trf(
-            "err.write_failed",
-            &[("path", &p.display().to_string()), ("err", &e.to_string())],
-        )
-    })
+}
+
+/// 儲存設定。現有檔案損毀或讀不到時拒絕寫入，保留原檔讓使用者處理（與最愛清單的作法一致）。
+pub fn save(s: &Settings) -> Result<(), String> {
+    save_to(&path(), s, &AtomicWriter::system())
+}
+
+fn save_to(path: &Path, s: &Settings, writer: &AtomicWriter) -> Result<(), String> {
+    load_from(path)?;
+    let text = serde_json::to_string_pretty(s).map_err(|e| e.to_string())?;
+    writer.write(path, text.as_bytes())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn corrupt_file_is_reported_and_never_overwritten() {
+        let dir = std::env::temp_dir().join(format!("rds-settings-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let path = dir.join("settings.json");
+        let writer = AtomicWriter {
+            strict: false,
+            nonce: &crate::backup::os_random_u64,
+        };
+        let ja = Settings {
+            language: "ja".into(),
+        };
+        // 不存在：預設值，可以建立；合法的檔案可以更新
+        assert_eq!(load_from(&path).unwrap(), Settings::default());
+        save_to(&path, &ja, &writer).unwrap();
+        assert_eq!(load_from(&path).unwrap(), ja);
+        save_to(&path, &Settings::default(), &writer).unwrap();
+        assert_eq!(load_from(&path).unwrap(), Settings::default());
+        // 解析錯誤引用的檔案內容不可寫進日誌
+        fs::write(&path, r#"{"language": 98761234}"#).unwrap();
+        let e = load_from(&path).unwrap_err();
+        assert!(e.contains("98761234"), "{e}");
+        assert!(!crate::logging::sanitize(&e).contains("98761234"));
+        // 損毀（被截斷、空檔、型別不符、不是 UTF-8）：回報錯誤，原檔一個位元組都不變
+        for bad in [
+            &b"{\"language\": \"ja"[..],
+            b"",
+            b"{\"language\": 1}",
+            b"\xff\xfe",
+        ] {
+            fs::write(&path, bad).unwrap();
+            assert!(load_from(&path).is_err(), "{bad:?}");
+            assert!(save_to(&path, &ja, &writer).is_err(), "{bad:?}");
+            assert_eq!(fs::read(&path).unwrap(), bad);
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

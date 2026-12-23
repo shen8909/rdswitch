@@ -128,11 +128,12 @@ impl Logger {
     fn to_files() -> io::Result<Self> {
         let (dir, strict) = platform::log_dir();
         let guard = securefs::prepare_private_dir(&dir, strict)?;
-        let (cfg, config_error) = match securefs::read_no_follow(&dir.join(config::FILE_NAME)) {
-            Ok(data) => config::parse(Some(&data)),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => config::parse(None),
-            Err(e) => (config::unusable(), Some(e.to_string())),
-        };
+        let (cfg, config_error) =
+            match securefs::read_no_follow(&dir.join(config::FILE_NAME), strict) {
+                Ok(data) => config::parse(Some(&data)),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => config::parse(None),
+                Err(e) => (config::unusable(), Some(e.to_string())),
+            };
         let clock: Clock = SystemTime::now;
         let logger = Logger {
             app: Box::new(RotatingSink::open(&dir, "app", cfg.app, clock)?),
