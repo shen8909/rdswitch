@@ -119,7 +119,7 @@ pub fn log_dir() -> (PathBuf, bool) {
     }
     #[cfg(not(windows))]
     {
-        if !is_elevated() {
+        if !elevation().requires_strict_checks() {
             (app_data_dir().join("logs"), false)
         } else if cfg!(target_os = "macos") {
             (PathBuf::from("/Library/Logs/rdswitch"), true)
