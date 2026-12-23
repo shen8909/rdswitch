@@ -293,6 +293,31 @@ const TABLE: &[(&str, [&str; 4])] = &[
         ],
     ),
     (
+        "err.unprotected_exe",
+        [
+            "無法確認 RustDesk 只有系統管理員能更改，因此拒絕以系統管理員權限執行：{path}（{reason}）。請將 RustDesk 重新安裝到 Program Files，或修正這個位置的權限後再試",
+            "Could not confirm that only administrators can change RustDesk, so it was not run with administrator privileges: {path} ({reason}). Reinstall RustDesk under Program Files, or correct the permissions of this location, and try again.",
+            "无法确认 RustDesk 只有系统管理员能更改，因此拒绝以管理员权限运行：{path}（{reason}）。请将 RustDesk 重新安装到 Program Files，或修正这个位置的权限后再试",
+            "RustDesk を変更できるのが管理者だけであることを確認できないため、管理者権限での実行を拒否しました：{path}（{reason}）。RustDesk を Program Files に再インストールするか、この場所のアクセス許可を修正してから再度お試しください",
+        ],
+    ),
+    ("trust.not_local", ["不是本機磁碟上的完整路徑", "not a full path on a local disk", "不是本机磁盘上的完整路径", "ローカルディスク上の完全なパスではありません"]),
+    (
+        "trust.redirected",
+        [
+            "路徑經過連結、掛載點或對應的磁碟代號，實際位置不同",
+            "the path goes through a link, mount point, or mapped drive letter and leads to a different location",
+            "路径经过链接、挂载点或映射的盘符，实际位置不同",
+            "パスがリンク、マウントポイント、または割り当てられたドライブ文字を経由しており、実際の場所が異なります",
+        ],
+    ),
+    ("trust.wrong_type", ["不是一般的檔案或資料夾", "not a regular file or folder", "不是普通的文件或文件夹", "通常のファイルまたはフォルダーではありません"]),
+    ("trust.owner", ["擁有者不是系統管理員：{sid}", "the owner is not an administrator: {sid}", "所有者不是系统管理员：{sid}", "所有者が管理者ではありません：{sid}"]),
+    ("trust.writable", ["非系統管理員可以更改它：{sid}", "it can be changed by non-administrators: {sid}", "非系统管理员可以更改它：{sid}", "管理者以外が変更できます：{sid}"]),
+    ("trust.no_acl", ["沒有設定權限，任何人都能更改", "no permissions are set, so anyone can change it", "没有设置权限，任何人都能更改", "アクセス許可が設定されておらず、誰でも変更できます"]),
+    ("trust.unknown_entry", ["含有無法判讀的權限設定", "it has a permission entry that cannot be interpreted", "含有无法解读的权限设置", "解釈できないアクセス許可の設定が含まれています"]),
+    ("trust.unreadable", ["無法確認權限：{err}", "its permissions could not be checked: {err}", "无法确认权限：{err}", "アクセス許可を確認できません：{err}"]),
+    (
         "err.mismatch",
         [
             "RustDesk 回報目前伺服器為「{now}」，與預期「{expected}」不符",
@@ -407,6 +432,16 @@ mod tests {
             "err.unelevated_no_desktop",
             "err.unelevated_desktop_is_admin",
             "err.unelevated_failed",
+            "err.untrusted_exe",
+            "err.unprotected_exe",
+            "trust.not_local",
+            "trust.redirected",
+            "trust.wrong_type",
+            "trust.owner",
+            "trust.writable",
+            "trust.no_acl",
+            "trust.unknown_entry",
+            "trust.unreadable",
         ] {
             assert!(TABLE.iter().any(|(k, _)| *k == key), "缺少鍵：{key}");
         }

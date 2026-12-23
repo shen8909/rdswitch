@@ -14,6 +14,8 @@ pub mod securefs;
 #[cfg(windows)]
 mod winacl;
 #[cfg(windows)]
+mod winexetrust;
+#[cfg(windows)]
 mod winlaunch;
 #[cfg(windows)]
 mod winproc;
@@ -24,9 +26,10 @@ mod winupdate;
 
 pub const CONFIG_NAME: &str = "RustDesk2.toml";
 
-/// 建立子行程指令；Windows 下不彈出主控台視窗。
+/// 建立子行程指令；Windows 下不彈出主控台視窗。路徑原樣傳遞，不經過有損的文字轉換，
+/// 確保執行的就是先前檢查過的那個檔案。
 #[allow(unused_mut)]
-fn command(program: &str) -> Command {
+fn command(program: impl AsRef<std::ffi::OsStr>) -> Command {
     let mut c = Command::new(program);
     #[cfg(windows)]
     {
@@ -197,6 +200,7 @@ pub fn elevation() -> Elevation {
 }
 
 /// RustDesk 在 Windows 的實際安裝路徑：優先讀服務登錄的 ImagePath（使用者可能裝在 D: 等非預設位置）。
+/// 只負責尋找；安裝位置可能讓一般使用者寫入，執行前必須經過 `winexetrust::verify`。
 #[cfg(windows)]
 fn windows_rustdesk_exe() -> Option<PathBuf> {
     let value =
@@ -474,18 +478,13 @@ fn request_gui_stop() -> Result<Vec<GuiProcess>, (Vec<GuiProcess>, String)> {
     Ok(stopped)
 }
 
-/// 要重新啟動的執行檔：優先用原本執行的那一個（免安裝版不在登錄或 Program Files），
-/// 已經不存在才退回安裝路徑。
+/// 原本執行的那一個 GUI 執行檔（免安裝版不在登錄或 Program Files）；已經不存在時回傳 `None`。
 #[cfg(windows)]
-fn gui_exe_to_restart(stopped: &[GuiProcess]) -> Result<PathBuf, String> {
-    let original = stopped
+fn original_gui_exe(stopped: &[GuiProcess]) -> Option<&std::path::Path> {
+    stopped
         .iter()
         .filter_map(|g| g.exe.as_deref())
-        .find(|p| p.is_file());
-    match original {
-        Some(p) => Ok(p.to_path_buf()),
-        None => rustdesk_exe(),
-    }
+        .find(|p| p.is_file())
 }
 
 /// 啟動程式的方式（執行檔、參數）；由呼叫端注入，讓重新啟動的規則可以不真的啟動程式就測試。
@@ -498,13 +497,21 @@ type Launcher<'a> = &'a dyn Fn(&std::path::Path, &[&str]) -> Result<(), winlaunc
 #[cfg(windows)]
 fn restart_windows_gui(stopped: &[GuiProcess], launch: Launcher) -> Result<(), String> {
     use winlaunch::LaunchError;
-    let exe = gui_exe_to_restart(stopped)?;
+    let installed; // 持有到啟動之後，確認過的檔案才不會被替換
+    let exe = match original_gui_exe(stopped) {
+        Some(p) => p,
+        // 退回安裝路徑時採用與管理員執行相同的檢查：沒有權限分離的桌面會以管理員權限啟動它
+        None => {
+            installed = rustdesk_exe()?;
+            installed.path()
+        }
+    };
     let args: &[&str] = if stopped.iter().any(|g| g.tray) {
         &["--tray"]
     } else {
         &[]
     };
-    launch(&exe, args).map_err(|e| match e {
+    launch(exe, args).map_err(|e| match e {
         LaunchError::NoDesktop => tr("err.unelevated_no_desktop"),
         LaunchError::DesktopElevated => tr("err.unelevated_desktop_is_admin"),
         LaunchError::Os(e) => trf("err.unelevated_failed", &[("err", &e.to_string())]),
@@ -546,23 +553,74 @@ fn start_unix_gui(tray: bool) -> Result<(), String> {
     }
 }
 
+/// 已確認一般使用者無法更改、可以用系統管理員/root 權限執行的 RustDesk。
+/// 只能由 `rustdesk_exe` 取得，因此以管理員權限執行的函式不會收到沒檢查過的路徑。
+/// 必須持有到執行結束：Windows 上它同時鎖住整條路徑，避免檢查後、執行前被替換。
+pub struct RustdeskExe {
+    #[cfg(windows)]
+    inner: winexetrust::TrustedExe,
+    #[cfg(not(windows))]
+    inner: PathBuf,
+}
+
+impl RustdeskExe {
+    fn path(&self) -> &std::path::Path {
+        #[cfg(windows)]
+        {
+            self.inner.path()
+        }
+        #[cfg(not(windows))]
+        {
+            &self.inner
+        }
+    }
+}
+
+/// 找出 RustDesk 執行檔的位置（還沒檢查是否可信）。
+#[cfg(windows)]
+fn locate_windows_rustdesk() -> Result<PathBuf, String> {
+    if let Some(p) = windows_rustdesk_exe() {
+        return Ok(p);
+    }
+    // 備援：Program Files 由 SHGetKnownFolderPath 取得，不使用可被使用者在
+    // HKCU\Environment 覆寫的環境變數 ProgramFiles（否則能讓管理員執行假的 RustDesk.exe）
+    let roots = protected_install_roots().map_err(|e| trf("err.run_rustdesk", &[("err", &e)]))?;
+    default_install_candidates(&roots)
+        .into_iter()
+        .find(|p| p.is_file())
+        .ok_or_else(|| tr("err.no_exe"))
+}
+
+/// 拒絕執行的說明：哪一層資料夾或檔案有問題、原因，以及使用者可以怎麼處理。
+#[cfg(windows)]
+fn unprotected_exe_message(u: &winexetrust::Untrusted) -> String {
+    use winacl::Violation;
+    use winexetrust::Reason;
+    let reason = match &u.reason {
+        Reason::NotLocalPath => tr("trust.not_local"),
+        Reason::Redirected => tr("trust.redirected"),
+        Reason::WrongType => tr("trust.wrong_type"),
+        Reason::Acl(Violation::Owner(sid)) => trf("trust.owner", &[("sid", sid)]),
+        Reason::Acl(Violation::Writable { sid, .. }) => trf("trust.writable", &[("sid", sid)]),
+        Reason::Acl(Violation::NoAcl) => tr("trust.no_acl"),
+        Reason::Acl(Violation::UnknownEntry) => tr("trust.unknown_entry"),
+        Reason::Unreadable(e) => trf("trust.unreadable", &[("err", &e.to_string())]),
+    };
+    trf(
+        "err.unprotected_exe",
+        &[("path", &u.path.display().to_string()), ("reason", &reason)],
+    )
+}
+
 /// RustDesk 可執行檔（含 `--option` 命令列介面）。找不到回傳 `err.no_exe`；
-/// Linux 上找到但位置不安全（可能被一般使用者替換）時也回傳錯誤，絕不退回 PATH 搜尋。
+/// 找到但可能被一般使用者更改或替換時也回傳錯誤，不改試其他位置，也絕不退回 PATH 搜尋。
 /// macOS 不以管理員權限執行 RustDesk（見 `ensure_service_switch_supported`），一律回傳錯誤。
-pub fn rustdesk_exe() -> Result<PathBuf, String> {
+pub fn rustdesk_exe() -> Result<RustdeskExe, String> {
     #[cfg(windows)]
     {
-        if let Some(p) = windows_rustdesk_exe() {
-            return Ok(p);
-        }
-        // 備援：Program Files 由 SHGetKnownFolderPath 取得，不使用可被使用者在
-        // HKCU\Environment 覆寫的環境變數 ProgramFiles（否則能讓管理員執行假的 RustDesk.exe）
-        let roots =
-            protected_install_roots().map_err(|e| trf("err.run_rustdesk", &[("err", &e)]))?;
-        default_install_candidates(&roots)
-            .into_iter()
-            .find(|p| p.is_file())
-            .ok_or_else(|| tr("err.no_exe"))
+        let inner = winexetrust::verify(&locate_windows_rustdesk()?)
+            .map_err(|u| unprotected_exe_message(&u))?;
+        Ok(RustdeskExe { inner })
     }
     #[cfg(target_os = "macos")]
     {
@@ -580,6 +638,7 @@ pub fn rustdesk_exe() -> Result<PathBuf, String> {
                     ],
                 )
             })?
+            .map(|inner| RustdeskExe { inner })
             .ok_or_else(|| tr("err.no_exe"))
     }
 }
@@ -655,8 +714,8 @@ pub fn service_installed() -> bool {
 const NEED_ADMIN_MSG: &str = "privileges required";
 
 /// 透過 `rustdesk --option <key> <value>` 設定執行中的 RustDesk（空字串 = 清除）。
-pub fn rustdesk_set_option(exe: &std::path::Path, key: &str, value: &str) -> Result<(), String> {
-    let out = command(&exe.to_string_lossy())
+pub fn rustdesk_set_option(exe: &RustdeskExe, key: &str, value: &str) -> Result<(), String> {
+    let out = command(exe.path())
         .args(["--option", key, value])
         .output()
         .map_err(|e| trf("err.run_rustdesk", &[("err", &e.to_string())]))?;
@@ -720,7 +779,7 @@ pub fn can_elevate_on_demand() -> bool {
 /// 交回本程式備份的檔案（root 擁有的服務設定）。root 不寫入任何使用者可控的路徑（見 elevate.rs）。
 /// 設定已執行但輸出無法解析時回傳 `Ok(Err(..))`，讓呼叫端知道變更已生效。
 pub fn rustdesk_set_options_elevated(
-    exe: &std::path::Path,
+    exe: &RustdeskExe,
     changes: &[(&str, &str)],
     readback_key: &str,
     dumps: &[&str],
@@ -729,7 +788,7 @@ pub fn rustdesk_set_options_elevated(
         return Err(tr("err.need_admin"));
     }
     let script = elevate::build_script(&elevate::Plan {
-        exe: &exe.to_string_lossy(),
+        exe: &exe.path().to_string_lossy(),
         changes,
         readback_key,
         dumps,
@@ -759,10 +818,7 @@ pub fn rustdesk_set_options_elevated(
 /// 向執行中的 RustDesk 詢問某個 option 目前的值；讀不到（權限或輸出被吞）回傳 None。
 pub fn rustdesk_get_option(key: &str) -> Option<String> {
     let exe = rustdesk_exe().ok()?;
-    let out = command(&exe.to_string_lossy())
-        .args(["--option", key])
-        .output()
-        .ok()?;
+    let out = command(exe.path()).args(["--option", key]).output().ok()?;
     if !out.status.success() {
         return None;
     }
@@ -902,7 +958,7 @@ fn system_tool(tool: SystemTool) -> Result<PathBuf, String> {
 /// 建立以 System32 絕對路徑執行的系統工具指令。
 #[cfg(windows)]
 fn system_command(tool: SystemTool) -> Result<Command, String> {
-    Ok(command(&system_tool(tool)?.to_string_lossy()))
+    Ok(command(system_tool(tool)?))
 }
 
 /// 以 SHGetKnownFolderPath 取得系統資料夾（來源是 HKLM 與系統設定，不是可被使用者
@@ -1118,6 +1174,61 @@ mod autostart_tests {
     }
 }
 
+/// 以管理員權限執行 RustDesk 之前的檢查；規則本身的測試在 `winexetrust`。
+#[cfg(all(test, windows))]
+mod exe_trust_tests {
+    use super::*;
+    use winacl::Violation;
+    use winexetrust::{Reason, Untrusted};
+
+    /// 每一種原因都要有說明，並指出有問題的位置，不可把翻譯鍵或變數名稱顯示給使用者。
+    #[test]
+    fn every_refusal_names_the_place_and_the_reason() {
+        let sid = "S-1-5-32-545";
+        let reasons = [
+            (Reason::NotLocalPath, ""),
+            (Reason::Redirected, ""),
+            (Reason::WrongType, ""),
+            (Reason::Acl(Violation::Owner(sid.into())), sid),
+            (
+                Reason::Acl(Violation::Writable {
+                    sid: sid.into(),
+                    mask: 2,
+                }),
+                sid,
+            ),
+            (Reason::Acl(Violation::NoAcl), ""),
+            (Reason::Acl(Violation::UnknownEntry), ""),
+            (
+                Reason::Unreadable(std::io::Error::other("模擬查詢失敗")),
+                "模擬查詢失敗",
+            ),
+        ];
+        let mut seen = std::collections::BTreeSet::new();
+        for (reason, detail) in reasons {
+            let path = PathBuf::from(r"D:\遠端 工具\RustDesk");
+            let message = unprotected_exe_message(&Untrusted { path, reason });
+            assert!(message.contains(r"D:\遠端 工具\RustDesk"), "{message}");
+            assert!(message.contains(detail), "{message}");
+            assert!(!message.contains("trust."), "{message}");
+            assert!(!message.contains(['{', '}']), "{message}");
+            assert!(seen.insert(message.clone()), "原因無法分辨：{message}");
+        }
+    }
+
+    /// 本機真正安裝的 RustDesk 不可被誤擋。只讀取檔案資訊，不執行也不修改 RustDesk。
+    /// `cargo test --lib the_installed_rustdesk_is_trusted -- --ignored --nocapture`
+    #[test]
+    #[ignore = "需要本機已把 RustDesk 安裝在只有系統管理員能更改的位置"]
+    fn the_installed_rustdesk_is_trusted() {
+        let located = locate_windows_rustdesk().unwrap();
+        eprintln!("安裝位置：{}", located.display());
+        let exe = rustdesk_exe().unwrap_or_else(|e| panic!("{e}"));
+        eprintln!("確認可信：{}", exe.path().display());
+        assert!(exe.path().is_file());
+    }
+}
+
 #[cfg(test)]
 mod elevate_tests {
     use super::*;
@@ -1310,7 +1421,7 @@ mod gui_tests {
         assert_eq!(stopped.len(), 1);
         assert_eq!(stopped[0].pid, tray.to_string());
         assert!(stopped[0].tray);
-        let exe = gui_exe_to_restart(&stopped).unwrap();
+        let exe = original_gui_exe(&stopped).unwrap();
         assert_eq!(
             std::fs::canonicalize(exe).unwrap(),
             std::fs::canonicalize(s.exe()).unwrap()
