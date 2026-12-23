@@ -190,7 +190,11 @@ const TABLE: &[(&str, [&str; 4])] = &[
     ),
     (
         "err.invalid_key",
-        ["「{field}」格式不正確：公鑰只能包含英數字與 + / = - _，長度上限 256 字元", "“{field}” is invalid: a public key may only contain letters, digits and + / = - _, at most 256 characters", "“{field}”格式不正确：公钥只能包含字母、数字与 + / = - _，长度上限 256 字符", "「{field}」の形式が正しくありません：公開鍵には英数字と + / = - _ のみ使用でき、256 文字以内で指定してください"],
+        ["「{field}」格式不正確：公鑰只能包含英數字與 + / = - _，不可以 - 開頭，長度上限 256 字元", "“{field}” is invalid: a public key may only contain letters, digits and + / = - _, must not start with -, at most 256 characters", "“{field}”格式不正确：公钥只能包含字母、数字与 + / = - _，不能以 - 开头，长度上限 256 字符", "「{field}」の形式が正しくありません：公開鍵には英数字と + / = - _ のみ使用でき、先頭に - は使えません。256 文字以内で指定してください"],
+    ),
+    (
+        "err.too_many_servers",
+        ["一次最多檢查 {max} 個伺服器", "At most {max} servers can be checked at once", "一次最多检查 {max} 个服务器", "一度に確認できるサーバーは {max} 台までです"],
     ),
     (
         "err.stop_gui_failed",
@@ -335,6 +339,19 @@ const TABLE: &[(&str, [&str; 4])] = &[
     (
         "err.update_missing",
         ["沒有可安裝的更新，請先檢查更新", "There is no update to install. Check for updates first.", "没有可安装的更新，请先检查更新", "インストールできる更新がありません。先に更新を確認してください"],
+    ),
+    (
+        "err.update_unsafe_staging",
+        [
+            "無法把安裝檔放到只有系統管理員可寫入的位置（{path}）：{err}。為避免安裝檔被其他程式替換，已中止更新",
+            "The installer could not be placed in a location that only administrators can write to ({path}): {err}. The update was stopped so that other programs cannot replace the installer.",
+            "无法把安装文件放到只有系统管理员可写入的位置（{path}）：{err}。为避免安装文件被其他程序替换，已中止更新",
+            "管理者だけが書き込める場所（{path}）にインストーラーを配置できませんでした：{err}。他のプログラムに置き換えられるのを防ぐため、更新を中止しました",
+        ],
+    ),
+    (
+        "err.update_launch",
+        ["無法啟動安裝程式：{err}", "Could not start the installer: {err}", "无法启动安装程序：{err}", "インストーラーを起動できませんでした：{err}"],
     ),
     ("err.empty_input", ["內容是空的", "The input is empty", "内容为空", "入力が空です"]),
     (
