@@ -1,7 +1,9 @@
-//! 以桌面使用者的一般權限啟動程式。本程式在 Windows 以系統管理員身分執行，
-//! 直接啟動的子行程會繼承管理員權杖，因此改用桌面 shell（檔案總管）的權杖。
+//! 以桌面使用者的權限啟動程式。本程式在 Windows 以系統管理員身分執行，
+//! 直接啟動的子行程會繼承管理員權杖，因此改用桌面 shell（檔案總管）的權杖，
+//! 結果與使用者自己在桌面上點兩下開啟相同。
 //!
-//! 任何一步失敗都回傳錯誤，沒有「改以管理員啟動」的退路。
+//! 任何一步失敗都回傳錯誤，不會退回以本程式自己的管理員權杖啟動。唯一會以管理員權限
+//! 執行的情況，是桌面本身就沒有權限分離（例如停用了 UAC），見 `desktop_rights`。
 
 use super::winproc::{self, Process};
 use std::ffi::c_void;
@@ -10,6 +12,9 @@ use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::{AsHandle, AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::Path;
 use std::ptr::null_mut;
+use windows_sys::Win32::Security::{
+    TokenElevationTypeDefault, TokenElevationTypeLimited, TOKEN_ELEVATION_TYPE,
+};
 use windows_sys::Win32::System::Environment::{CreateEnvironmentBlock, DestroyEnvironmentBlock};
 use windows_sys::Win32::System::Threading::{
     CreateProcessWithTokenW, ResumeThread, TerminateProcess, CREATE_SUSPENDED,
@@ -21,7 +26,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{GetShellWindow, GetWindowThrea
 pub enum LaunchError {
     /// 找不到桌面 shell，沒有可用的一般權限權杖。
     NoDesktop,
-    /// 桌面 shell 本身就握有管理員權限（例如停用了 UAC），用它的權杖等於以管理員啟動。
+    /// UAC 有分離權限，桌面 shell 卻握有管理員權限（例如檔案總管被另外以管理員啟動），
+    /// 用它的權杖等於替使用者提權。
     DesktopElevated,
     Os(io::Error),
 }
@@ -32,7 +38,42 @@ impl From<io::Error> for LaunchError {
     }
 }
 
-/// 以桌面使用者的一般權限啟動 `exe`（必須是絕對路徑）。
+/// 桌面使用者的權杖代表的權限。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DesktopRights {
+    /// 一般權限。
+    Normal,
+    /// 管理員權限，而且這個工作階段沒有更低的權限可用。
+    Unseparated,
+}
+
+/// 決定桌面使用者的權杖能不能用來啟動程式。
+///
+/// 已提升的權杖只有一種情況可以接受：種類是 `Default`，表示這個工作階段沒有權限分離
+/// （停用了 UAC，或使用內建的 Administrator 帳號）。這時使用者開啟的每個程式本來就是管理員，
+/// 沿用它不會讓任何程式得到原本沒有的權限（使用者已決定：照樣以管理員重新開啟）。
+/// 其他已提升或互相矛盾的組合一律拒絕。
+fn desktop_rights(
+    elevated: bool,
+    kind: TOKEN_ELEVATION_TYPE,
+) -> Result<DesktopRights, LaunchError> {
+    const DEFAULT: TOKEN_ELEVATION_TYPE = TokenElevationTypeDefault;
+    const LIMITED: TOKEN_ELEVATION_TYPE = TokenElevationTypeLimited;
+    match (elevated, kind) {
+        (false, DEFAULT | LIMITED) => Ok(DesktopRights::Normal),
+        (true, DEFAULT) => Ok(DesktopRights::Unseparated),
+        _ => Err(LaunchError::DesktopElevated),
+    }
+}
+
+fn rights_of(token: &OwnedHandle) -> Result<DesktopRights, LaunchError> {
+    desktop_rights(
+        winproc::token_is_elevated(token)?,
+        winproc::token_elevation_type(token)?,
+    )
+}
+
+/// 以桌面使用者的權限啟動 `exe`（必須是絕對路徑）。
 pub fn launch_as_desktop_user(exe: &Path, args: &[&str]) -> Result<(), LaunchError> {
     launch_with_token_of(&desktop_shell()?, exe, args)
 }
@@ -83,10 +124,8 @@ fn launch_with_token_of(source: &Process, exe: &Path, args: &[&str]) -> Result<(
     )?;
     // 檢查的就是接下來要使用的這一個權杖，檢查之後不可能被換掉
     let token = source.duplicate_primary_token()?;
-    if winproc::token_is_elevated(&token)? {
-        return Err(LaunchError::DesktopElevated);
-    }
-    // 不繼承本程式（管理員）的環境變數，改用該使用者自己的
+    let rights = rights_of(&token)?;
+    // 不繼承本程式的環境變數，改用該使用者自己的
     let environment = EnvironmentBlock::of(&token)?;
     let startup = STARTUPINFOW {
         cb: size_of::<STARTUPINFOW>() as u32,
@@ -112,15 +151,9 @@ fn launch_with_token_of(source: &Process, exe: &Path, args: &[&str]) -> Result<(
     if ok == 0 {
         return Err(io::Error::last_os_error().into());
     }
-    // SAFETY: 成功時兩個代碼都由本函式獨有、必須關閉。
-    let child = unsafe {
-        Suspended {
-            process: OwnedHandle::from_raw_handle(info.hProcess),
-            thread: OwnedHandle::from_raw_handle(info.hThread),
-            released: false,
-        }
-    };
-    child.release_if_unelevated()
+    // SAFETY: 建立成功，兩個代碼都有效且只交給它。
+    let child = unsafe { Suspended::from_info(&info) };
+    child.release_if(rights)
 }
 
 /// 尚未開始執行的子行程。沒有放行就會在離開作用域時結束，不留下停住的行程。
@@ -131,9 +164,23 @@ struct Suspended {
 }
 
 impl Suspended {
-    /// 執行任何一行程式碼之前，先以子行程實際拿到的權杖再確認一次。
-    fn release_if_unelevated(mut self) -> Result<(), LaunchError> {
-        if winproc::process_is_elevated(self.process.as_handle())? {
+    /// # Safety
+    /// `info` 必須來自成功建立的暫停行程，而且代碼的擁有權只交給這裡。
+    unsafe fn from_info(info: &PROCESS_INFORMATION) -> Self {
+        // SAFETY: 由呼叫端保證。
+        unsafe {
+            Self {
+                process: OwnedHandle::from_raw_handle(info.hProcess),
+                thread: OwnedHandle::from_raw_handle(info.hThread),
+                released: false,
+            }
+        }
+    }
+
+    /// 執行任何一行程式碼之前，先以子行程實際拿到的權杖再確認一次；權限與決定時不同就結束它。
+    fn release_if(mut self, expected: DesktopRights) -> Result<(), LaunchError> {
+        let token = winproc::process_token(self.process.as_handle())?;
+        if rights_of(&token)? != expected {
             return Err(LaunchError::DesktopElevated);
         }
         // SAFETY: thread 是有效的主執行緒代碼。
@@ -264,17 +311,69 @@ mod tests {
         assert!(!is_confirmed_shell(8, Some(8), 2, 1)); // 別的登入工作階段
     }
 
+    /// 以管理員執行只有一種情況可以接受：整個工作階段沒有權限分離。
+    #[test]
+    fn elevated_desktop_is_accepted_only_without_separation() {
+        use windows_sys::Win32::Security::TokenElevationTypeFull;
+        let rights = |elevated, kind| desktop_rights(elevated, kind).ok();
+        assert_eq!(
+            rights(true, TokenElevationTypeDefault),
+            Some(DesktopRights::Unseparated)
+        );
+        // UAC 啟用時的一般登入，以及標準使用者
+        for kind in [TokenElevationTypeLimited, TokenElevationTypeDefault] {
+            assert_eq!(rights(false, kind), Some(DesktopRights::Normal));
+        }
+        // UAC 分離出來的管理員權杖、互相矛盾或未知的組合都拒絕
+        for (elevated, kind) in [
+            (true, TokenElevationTypeFull),
+            (true, TokenElevationTypeLimited),
+            (false, TokenElevationTypeFull),
+            (true, 0),
+            (false, 0),
+            (true, 99),
+        ] {
+            assert!(
+                matches!(
+                    desktop_rights(elevated, kind),
+                    Err(LaunchError::DesktopElevated)
+                ),
+                "{elevated} {kind}"
+            );
+        }
+    }
+
+    /// 權限查不到時回報錯誤，不可當成「沒有權限分離」。
+    #[test]
+    fn unreadable_token_is_an_error() {
+        let file = std::fs::File::open(std::env::current_exe().unwrap()).unwrap();
+        let error = rights_of(&OwnedHandle::from(file)).unwrap_err();
+        assert!(matches!(error, LaunchError::Os(_)), "{error:?}");
+    }
+
+    fn own_rights() -> Result<DesktopRights, LaunchError> {
+        let me = Process::open(std::process::id()).unwrap().unwrap();
+        rights_of(&me.duplicate_primary_token().unwrap())
+    }
+
     /// 不能降權時一定失敗，而且什麼都沒有啟動：
-    /// - 以管理員執行測試（CI）：來源權杖是管理員，直接拒絕；
+    /// - 以 UAC 提權後的管理員執行測試：來源權杖是管理員，直接拒絕；
     /// - 以一般權限執行測試（本機）：系統拒絕建立行程（沒有 SeImpersonatePrivilege）。
+    ///
+    /// 沒有權限分離的環境（例如停用 UAC 的 CI）本來就允許啟動，沒有拒絕可以測，略過。
     #[test]
     fn refusal_never_starts_the_program() {
         const ERROR_PRIVILEGE_NOT_HELD: i32 = 1314;
         let not_privileged = |e: &LaunchError| matches!(e, LaunchError::Os(e) if e.raw_os_error() == Some(ERROR_PRIVILEGE_NOT_HELD));
+        let own = own_rights();
+        if matches!(own, Ok(DesktopRights::Unseparated)) {
+            eprintln!("略過：這個環境沒有權限分離");
+            return;
+        }
         let s = StandIn::new("refuse");
         let me = Process::open(std::process::id()).unwrap().unwrap();
         let error = launch_with_token_of(&me, &s.exe(), &["--tray"]).unwrap_err();
-        if winproc::current_process_is_elevated().unwrap() {
+        if own.is_err() {
             assert!(matches!(error, LaunchError::DesktopElevated), "{error:?}");
         } else {
             assert!(not_privileged(&error), "{error:?}");
@@ -289,27 +388,34 @@ mod tests {
             .is_empty());
     }
 
-    /// 真正的降權啟動。需要在「以系統管理員身分執行」的終端機、且有已登入的桌面時手動執行：
-    /// `cargo test --lib elevated_launches_with_normal_rights -- --ignored`
+    /// 真正的啟動。需要在「以系統管理員身分執行」的終端機、且有已登入的桌面時手動執行：
+    /// `cargo test --lib elevated_launches_with_desktop_rights -- --ignored --nocapture`
     /// 只啟動複製出來的 cmd.exe（會短暫出現主控台視窗），不接觸 RustDesk。
+    /// UAC 啟用時驗證降權；在停用 UAC 的電腦上執行，則是驗證「照樣以管理員開啟」的例外。
     #[test]
     #[ignore = "需要系統管理員權限與已登入的桌面"]
-    fn elevated_launches_with_normal_rights() {
+    fn elevated_launches_with_desktop_rights() {
         assert!(
             winproc::current_process_is_elevated().unwrap(),
             "請在系統管理員終端機執行"
         );
+        let shell = desktop_shell().unwrap().duplicate_primary_token().unwrap();
+        let expected = rights_of(&shell).unwrap();
+        eprintln!("桌面使用者的權限：{expected:?}");
         let s = StandIn::new("launch");
         launch_as_desktop_user(&s.exe(), &["--tray"]).unwrap();
         let p = winproc::in_current_session(&s.image_name)
             .unwrap()
             .remove(0);
-        let elevated = winproc::token_is_elevated(&p.duplicate_primary_token().unwrap());
+        let rights = p
+            .duplicate_primary_token()
+            .map_err(LaunchError::from)
+            .and_then(|token| rights_of(&token));
         let command = p.command_line();
         let image = p.image_path();
         p.terminate().unwrap(); // 先收尾再檢查，失敗時也不留下行程
         assert!(p.exited_within(Duration::from_secs(5)).unwrap());
-        assert!(!elevated.unwrap());
+        assert_eq!(rights.unwrap(), expected);
         assert!(command.unwrap().ends_with("--tray"));
         assert_eq!(
             std::fs::canonicalize(image.unwrap()).unwrap(),

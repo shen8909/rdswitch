@@ -488,8 +488,9 @@ fn gui_exe_to_restart(stopped: &[GuiProcess]) -> Result<PathBuf, String> {
 #[cfg(windows)]
 type Launcher<'a> = &'a dyn Fn(&std::path::Path, &[&str]) -> Result<(), winlaunch::LaunchError>;
 
-/// 執行檔可能位於一般使用者可寫入的位置（免安裝版），因此只能以一般權限啟動；
-/// 降權失敗就回報，絕不改以本程式的管理員權限啟動。
+/// 執行檔可能位於一般使用者可寫入的位置（免安裝版），因此以桌面使用者的權限啟動，
+/// 失敗就回報，不改以本程式的權杖啟動。桌面沒有權限分離（例如停用 UAC）時，
+/// 桌面使用者的權限本來就是管理員，見 `winlaunch`。
 #[cfg(windows)]
 fn restart_windows_gui(stopped: &[GuiProcess], launch: Launcher) -> Result<(), String> {
     use winlaunch::LaunchError;

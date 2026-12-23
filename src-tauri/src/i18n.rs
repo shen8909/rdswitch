@@ -220,10 +220,10 @@ const TABLE: &[(&str, [&str; 4])] = &[
     (
         "err.unelevated_desktop_is_admin",
         [
-            "Windows 桌面（檔案總管）本身以系統管理員權限執行（可能停用了 UAC），無法以一般權限啟動。為了安全，不會改以系統管理員身分啟動，請自行開啟 RustDesk",
-            "The Windows desktop (Explorer) itself runs with administrator privileges (UAC may be turned off), so RustDesk could not be started with normal privileges. For safety it was not started as administrator; please open RustDesk yourself.",
-            "Windows 桌面（资源管理器）本身以管理员权限运行（可能停用了 UAC），无法以普通权限启动。为了安全，不会改以管理员身份启动，请自行打开 RustDesk",
-            "Windows デスクトップ（エクスプローラー）自体が管理者権限で動作しているため（UAC が無効の可能性があります）、通常の権限で起動できませんでした。安全のため、管理者としては起動していません。RustDesk を手動で開いてください",
+            "Windows 桌面（檔案總管）目前以系統管理員權限執行，無法以一般權限啟動。為了安全，不會改以系統管理員身分啟動，請登出並重新登入 Windows，再開啟 RustDesk",
+            "The Windows desktop (Explorer) is currently running with administrator privileges, so RustDesk could not be started with normal privileges. For safety it was not started as administrator; please sign out of Windows, sign in again, and then open RustDesk.",
+            "Windows 桌面（资源管理器）目前以管理员权限运行，无法以普通权限启动。为了安全，不会改以管理员身份启动，请注销并重新登录 Windows，再打开 RustDesk",
+            "Windows デスクトップ（エクスプローラー）が現在、管理者権限で動作しているため、通常の権限で起動できませんでした。安全のため、管理者としては起動していません。Windows からサインアウトして再度サインインし、RustDesk を開いてください",
         ],
     ),
     (

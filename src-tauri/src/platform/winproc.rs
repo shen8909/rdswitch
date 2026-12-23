@@ -18,9 +18,10 @@ use windows_sys::Win32::Foundation::{
     INVALID_HANDLE_VALUE, UNICODE_STRING, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Security::{
-    DuplicateTokenEx, GetTokenInformation, SecurityImpersonation, TokenElevation, TokenPrimary,
-    TOKEN_ACCESS_MASK, TOKEN_ADJUST_DEFAULT, TOKEN_ADJUST_SESSIONID, TOKEN_ASSIGN_PRIMARY,
-    TOKEN_DUPLICATE, TOKEN_ELEVATION, TOKEN_QUERY,
+    DuplicateTokenEx, GetTokenInformation, SecurityImpersonation, TokenElevation,
+    TokenElevationType, TokenPrimary, TOKEN_ACCESS_MASK, TOKEN_ADJUST_DEFAULT,
+    TOKEN_ADJUST_SESSIONID, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_ELEVATION,
+    TOKEN_ELEVATION_TYPE, TOKEN_INFORMATION_CLASS, TOKEN_QUERY,
 };
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
@@ -290,11 +291,12 @@ fn unicode_string_in(buf: &[u64]) -> Option<Vec<u16>> {
 pub fn current_process_is_elevated() -> io::Result<bool> {
     // SAFETY: GetCurrentProcess 回傳永遠有效的虛擬代碼，不需要關閉。
     let me = unsafe { BorrowedHandle::borrow_raw(GetCurrentProcess()) };
-    process_is_elevated(me)
+    token_is_elevated(&process_token(me)?)
 }
 
-pub fn process_is_elevated(process: BorrowedHandle<'_>) -> io::Result<bool> {
-    token_is_elevated(&open_process_token(process, TOKEN_QUERY)?)
+/// 開啟行程的權杖，只供查詢。
+pub fn process_token(process: BorrowedHandle<'_>) -> io::Result<OwnedHandle> {
+    open_process_token(process, TOKEN_QUERY)
 }
 
 fn open_process_token(
@@ -311,26 +313,46 @@ fn open_process_token(
 }
 
 pub fn token_is_elevated(token: &OwnedHandle) -> io::Result<bool> {
-    const SIZE: u32 = size_of::<TOKEN_ELEVATION>() as u32;
-    let mut info = TOKEN_ELEVATION::default();
+    // SAFETY: TokenElevation 的內容就是 TOKEN_ELEVATION（只有一個整數欄位）。
+    let info: TOKEN_ELEVATION = unsafe { token_information(token, TokenElevation) }?;
+    Ok(info.TokenIsElevated != 0)
+}
+
+/// 權杖有沒有權限分離：`TokenElevationTypeFull`／`Limited` 是 UAC 分出來的一對，
+/// `Default` 表示這個帳號在這個工作階段只有一種權限。
+pub fn token_elevation_type(token: &OwnedHandle) -> io::Result<TOKEN_ELEVATION_TYPE> {
+    // SAFETY: TokenElevationType 的內容就是 TOKEN_ELEVATION_TYPE（整數）。
+    unsafe { token_information(token, TokenElevationType) }
+}
+
+/// 查詢固定大小的權杖資訊。
+///
+/// # Safety
+/// `T` 必須是 `class` 對應的型別，而且任何位元組組合都是有效的值（例如只含整數）。
+unsafe fn token_information<T: Default>(
+    token: &OwnedHandle,
+    class: TOKEN_INFORMATION_CLASS,
+) -> io::Result<T> {
+    let size = u32::try_from(size_of::<T>()).map_err(io::Error::other)?;
+    let mut info = T::default();
     let mut returned = 0u32;
-    // SAFETY: info 是可寫入的 TOKEN_ELEVATION，長度與傳入的 SIZE 一致。
+    // SAFETY: info 可寫入 size 個位元組；型別由呼叫端保證。
     let ok = unsafe {
         GetTokenInformation(
             token.as_raw_handle(),
-            TokenElevation,
+            class,
             (&raw mut info).cast(),
-            SIZE,
+            size,
             &mut returned,
         )
     };
     if ok == 0 {
         return Err(io::Error::last_os_error());
     }
-    if returned != SIZE {
-        return Err(io::Error::other("unexpected TokenElevation size"));
+    if returned != size {
+        return Err(io::Error::other("unexpected token information size"));
     }
-    Ok(info.TokenIsElevated != 0)
+    Ok(info)
 }
 
 /// 測試用的無害替身：把 cmd.exe 複製到含中文的路徑執行，不接觸真實的 RustDesk。
@@ -526,6 +548,8 @@ mod tests {
         let file = std::fs::File::open(std::env::current_exe().unwrap()).unwrap();
         assert!(open_process_token(file.as_handle(), TOKEN_QUERY).is_err());
         // 不是權杖的代碼：查不到提升狀態
-        assert!(token_is_elevated(&OwnedHandle::from(file)).is_err());
+        let not_a_token = OwnedHandle::from(file);
+        assert!(token_is_elevated(&not_a_token).is_err());
+        assert!(token_elevation_type(&not_a_token).is_err());
     }
 }
