@@ -44,6 +44,32 @@ pub fn rotated_files(dir: &Path, base: &str) -> io::Result<Vec<LogFile>> {
     Ok(out)
 }
 
+/// 逐一刪除：某個檔案刪不掉（被其他程式開著等）不影響其他檔案，最後一併回報。
+/// 刪除動作由呼叫端注入。
+pub fn remove_all(
+    paths: &[PathBuf],
+    mut remove: impl FnMut(&Path) -> io::Result<()>,
+) -> io::Result<()> {
+    let mut failed = 0usize;
+    let mut first = None;
+    for path in paths {
+        match remove(path) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => {
+                failed += 1;
+                first.get_or_insert(e);
+            }
+            _ => {}
+        }
+    }
+    match first {
+        None => Ok(()),
+        Some(e) => Err(io::Error::new(
+            e.kind(),
+            format!("{failed} file(s) could not be deleted: {e}"),
+        )),
+    }
+}
+
 /// 挑出要刪除的檔案。由新到舊累加大小：超過 `budget`，或比 `max_age` 舊的都刪除。
 pub fn select_expired(
     mut files: Vec<LogFile>,
@@ -76,6 +102,23 @@ mod tests {
             modified: UNIX_EPOCH + Duration::from_secs(secs),
             bytes,
         }
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_deleted_does_not_stop_the_cleanup() {
+        let paths = [PathBuf::from("locked"), "gone".into(), "old".into()];
+        let mut tried = Vec::new();
+        let result = remove_all(&paths, |p| {
+            tried.push(p.to_path_buf());
+            match p.to_str() {
+                Some("locked") => Err(io::ErrorKind::PermissionDenied.into()),
+                Some("gone") => Err(io::ErrorKind::NotFound.into()),
+                _ => Ok(()),
+            }
+        });
+        assert_eq!(tried, paths);
+        let e = result.unwrap_err();
+        assert!(e.to_string().starts_with("1 file(s)"), "{e}");
     }
 
     #[test]

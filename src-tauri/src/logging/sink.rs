@@ -36,6 +36,8 @@ struct State {
     /// 丟棄時關閉 writer。
     _handle: FileLogWriterHandle,
     dir: PathBuf,
+    /// 使用中的檔案。
+    current: PathBuf,
     base: &'static str,
     policy: Policy,
     last_write: Option<SystemTime>,
@@ -82,6 +84,7 @@ impl<C: Fn() -> SystemTime + Send + Sync> RotatingSink<C> {
                 writer,
                 _handle: handle,
                 dir: dir.to_path_buf(),
+                current,
                 base,
                 policy,
                 last_write,
@@ -128,10 +131,31 @@ impl State {
             .max_total_bytes
             .saturating_sub(self.policy.max_file_bytes);
         let files = retention::rotated_files(&self.dir, self.base)?;
-        for path in retention::select_expired(files, now, self.policy.retention, budget) {
-            std::fs::remove_file(path)?;
+        let expired = retention::select_expired(files, now, self.policy.retention, budget);
+        retention::remove_all(&expired, |p| std::fs::remove_file(p))
+    }
+
+    fn current_len(&self) -> u64 {
+        self.current.metadata().map(|m| m.len()).unwrap_or_default()
+    }
+
+    /// 輪替一直失敗時（例如檔案被其他程式鎖住），使用中的檔案不可無限長大：
+    /// 達到兩倍單檔上限就再試一次輪替，仍然太大便拒絕寫入並回報。
+    fn ensure_room(&mut self) -> io::Result<()> {
+        let hard_cap = self.policy.max_file_bytes.saturating_mul(2);
+        if self.current_len() < hard_cap {
+            return Ok(());
         }
-        Ok(())
+        // 空的寫入只會讓 writer 開檔，之後 rotate 才有作用
+        let _ = self.writer.write(&[])?;
+        self.writer.rotate().map_err(io::Error::other)?;
+        if self.current_len() < hard_cap {
+            Ok(())
+        } else {
+            Err(io::Error::other(
+                "current log file reached its hard limit and cannot be rotated",
+            ))
+        }
     }
 }
 
@@ -146,6 +170,7 @@ impl<C: Fn() -> SystemTime + Send + Sync> LineSink for RotatingSink<C> {
         let mut buf = Vec::with_capacity(line.len() + 1);
         buf.extend_from_slice(line.as_bytes());
         buf.push(b'\n');
+        st.ensure_room()?;
         st.writer.write_all(&buf)?;
         st.last_write = Some(now);
         st.bytes_since_prune = st.bytes_since_prune.saturating_add(buf.len() as u64);
@@ -306,6 +331,36 @@ mod tests {
         // 修改時間沿用最後一筆紀錄的時間
         let m = old[0].metadata().unwrap().modified().unwrap();
         assert_eq!(utc_day(m), utc_day(yesterday));
+        drop(s);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// 以「不給 FILE_SHARE_DELETE」開啟使用中的檔案，讓改名（輪替）失敗。只有 Windows 能這樣重現。
+    #[cfg(windows)]
+    #[test]
+    fn the_current_file_is_capped_while_rotation_keeps_failing() {
+        use std::os::windows::fs::OpenOptionsExt;
+        const SHARE_READ_WRITE: u32 = 0x1 | 0x2;
+        let d = temp_dir("hardcap");
+        let current = d.join("app_rCURRENT.log");
+        let (s, _) = sink(&d, policy(100, 1 << 20, false));
+        s.write_line("first").unwrap();
+        let lock = OpenOptions::new()
+            .read(true)
+            .share_mode(SHARE_READ_WRITE)
+            .open(&current)
+            .unwrap();
+
+        let line = "w".repeat(49);
+        let results: Vec<bool> = (0..20).map(|_| s.write_line(&line).is_ok()).collect();
+        assert!(results.contains(&false));
+        assert!(current.metadata().unwrap().len() <= 200 + 50);
+
+        // 鎖解除後恢復寫入
+        drop(lock);
+        s.write_line("after").unwrap();
+        assert!(contents(&current).ends_with("after\n"));
+        assert!(!rotated(&d).is_empty());
         drop(s);
         std::fs::remove_dir_all(&d).unwrap();
     }

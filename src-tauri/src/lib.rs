@@ -245,6 +245,8 @@ fn refresh_tray(app: &AppHandle) {
 fn do_switch(name: &str) -> Result<(), String> {
     let _g = OP_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     logging::audited("profile.switch", name, || {
+        // 切換途中行程可能被結束，先留下「已開始」
+        logging::audit("profile.switch", name, logging::Outcome::Started);
         profiles::apply(&profiles::find(name)?)
     })
 }

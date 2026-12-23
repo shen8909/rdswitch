@@ -1,5 +1,6 @@
 //! 日誌紀錄的格式（JSON Lines）與內容清理。純函式。
 
+use super::hidden;
 use regex::{Captures, Regex};
 use serde::{Deserialize, Serialize};
 use std::sync::LazyLock;
@@ -54,15 +55,21 @@ fn pattern(re: &str) -> Regex {
 /// 遮蔽可能的機密：`key=…` 之類的指派、網址中的帳密與查詢字串、長的 base64 字串
 /// （RustDesk 公鑰、token、簽章）。寧可多遮，不可漏記機密。
 fn redact(s: &str) -> String {
+    static BEARER: LazyLock<Regex> =
+        LazyLock::new(|| pattern(r"(?i)(\bbearer\s+|--password\s+)[A-Za-z0-9._~+/=!@#$%^&*-]+"));
+    // 名稱可以有前綴（permanent_password、api-key），也涵蓋 JSON 的 "key":"…"
     static ASSIGN: LazyLock<Regex> = LazyLock::new(|| {
-        pattern(r"(?i)\b(key|password|passwd|token|secret|authorization)(\s*[=:]\s*)\S+")
+        pattern(
+            r#"(?i)\b([\w-]*(?:key|password|passwd|token|secret|authorization))(["']?\s*[=:]\s*["']?)[^\s"']+"#,
+        )
     });
     static USERINFO: LazyLock<Regex> = LazyLock::new(|| pattern(r"(?i)(https?://)[^/\s@]+@"));
     static QUERY: LazyLock<Regex> =
         LazyLock::new(|| pattern(r"(?i)(https?://[^\s?#]+)[?#][^\s)]*"));
     static LONG: LazyLock<Regex> = LazyLock::new(|| pattern(r"[A-Za-z0-9+/_-]{32,}={0,2}"));
 
-    let s = ASSIGN.replace_all(s, "${1}${2}[redacted]");
+    let s = BEARER.replace_all(s, "${1}[redacted]");
+    let s = ASSIGN.replace_all(&s, "${1}${2}[redacted]");
     let s = USERINFO.replace_all(&s, "${1}[redacted]@");
     let s = QUERY.replace_all(&s, "${1}?[redacted]");
     LONG.replace_all(&s, |c: &Captures| {
@@ -90,9 +97,9 @@ fn truncate(mut s: String, max_chars: usize) -> String {
     s
 }
 
-/// 寫入日誌前的清理：中和控制字元、遮蔽機密、限制長度。
+/// 寫入日誌前的清理：換掉登記過的內容、中和控制字元、遮蔽機密、限制長度。
 pub fn sanitize(s: &str) -> String {
-    truncate(redact(&neutralize(s)), MAX_MESSAGE_CHARS)
+    truncate(redact(&neutralize(&hidden::apply(s))), MAX_MESSAGE_CHARS)
 }
 
 /// UTC、RFC 3339（結尾為 Z）。時間超出可表示範圍時退回 epoch。
@@ -120,6 +127,7 @@ struct AuditRecord<'a> {
     level: Level,
     module: &'static str,
     correlation_id: &'a str,
+    account: String,
     message: String,
     action: &'a str,
     target: String,
@@ -150,6 +158,7 @@ pub fn app_line(
 pub fn audit_line(
     time: SystemTime,
     correlation_id: &str,
+    account: &str,
     action: &str,
     target: &str,
     result: Outcome,
@@ -161,6 +170,8 @@ pub fn audit_line(
         level: Level::Info,
         module: "audit",
         correlation_id,
+        // 帳號由作業系統提供並已驗證格式，只需中和控制字元
+        account: neutralize(account),
         message: format!("{action} {target}"),
         action,
         target,
@@ -208,12 +219,14 @@ mod tests {
         let line = audit_line(
             UNIX_EPOCH,
             "c1",
+            "PC\\alice",
             "profile.delete",
             "lab\nx",
             Outcome::Failure,
         );
         let v: serde_json::Value = serde_json::from_str(&line.unwrap()).unwrap();
         assert_eq!(v["log_type"], "audit");
+        assert_eq!(v["account"], "PC\\alice");
         assert_eq!(v["action"], "profile.delete");
         assert_eq!(v["target"], "lab x");
         assert_eq!(v["result"], "failure");
@@ -234,6 +247,22 @@ mod tests {
             for secret in [key, "hunter2", "pw123", "abc123", "zzz"] {
                 assert!(!out.contains(secret), "{text} -> {out}");
             }
+        }
+    }
+
+    #[test]
+    fn prefixed_names_bearer_and_json_forms_are_redacted() {
+        for text in [
+            "permanent_password=Ab1",
+            "--option permanent_password: Ab1",
+            "api-key=Ab1",
+            r#"{"key":"Ab1"}"#,
+            "Authorization: Bearer Ab1.cd2",
+            "got bearer Ab1",
+            "rustdesk --password Ab1",
+        ] {
+            let out = sanitize(text);
+            assert!(!out.contains("Ab1"), "{text} -> {out}");
         }
     }
 

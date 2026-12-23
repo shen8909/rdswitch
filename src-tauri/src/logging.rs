@@ -7,10 +7,14 @@
 //!   資料夾另以 `platform::securefs` 檢查並在執行期間保持開啟。
 
 mod config;
+mod hidden;
 mod record;
 mod retention;
 mod sink;
 
+pub use hidden::{message as hide_message, secret};
+#[cfg(test)]
+pub use record::sanitize;
 pub use record::{Level, Outcome};
 
 use crate::platform::{self, securefs};
@@ -38,6 +42,8 @@ pub struct Logger {
     clock: Clock,
     /// 沒有在任何操作範圍內時使用的 correlation ID（代表本次執行）。
     session: String,
+    /// 寫進操作紀錄的作業系統帳號。
+    account: String,
     /// 持有期間日誌資料夾無法被改名或替換。
     _dir: Option<securefs::SecureDir>,
 }
@@ -85,6 +91,7 @@ impl AuditLog for Logger {
         let line = record::audit_line(
             (self.clock)(),
             &self.correlation_id(),
+            &self.account,
             action,
             target,
             result,
@@ -112,6 +119,7 @@ impl Logger {
             level: Level::Error,
             clock: SystemTime::now,
             session: new_correlation_id(),
+            account: String::new(),
             _dir: None,
         }
     }
@@ -120,12 +128,11 @@ impl Logger {
     fn to_files() -> io::Result<Self> {
         let (dir, strict) = platform::log_dir();
         let guard = securefs::prepare_private_dir(&dir, strict)?;
-        let (raw, read_error) = match securefs::read_no_follow(&dir.join(config::FILE_NAME)) {
-            Ok(data) => (Some(data), None),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => (None, None),
-            Err(e) => (None, Some(e.to_string())),
+        let (cfg, config_error) = match securefs::read_no_follow(&dir.join(config::FILE_NAME)) {
+            Ok(data) => config::parse(Some(&data)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => config::parse(None),
+            Err(e) => (config::unusable(), Some(e.to_string())),
         };
-        let (cfg, parse_error) = config::parse(raw.as_deref());
         let clock: Clock = SystemTime::now;
         let logger = Logger {
             app: Box::new(RotatingSink::open(&dir, "app", cfg.app, clock)?),
@@ -133,10 +140,12 @@ impl Logger {
             level: cfg.level,
             clock,
             session: new_correlation_id(),
+            account: platform::account_label(),
             _dir: Some(guard),
         };
-        if let Some(e) = read_error.or(parse_error) {
-            let message = format!("日誌設定檔無法使用，改用預設值：{e}");
+        if let Some(e) = config_error {
+            let message =
+                format!("日誌設定檔無法使用，改用預設值（操作紀錄保留期限暫用上限）：{e}");
             logger.log(Level::Warn, "logging", &message, None);
         }
         Ok(logger)
@@ -282,6 +291,7 @@ mod tests {
             level: Level::Info,
             clock: || UNIX_EPOCH,
             session: "session".into(),
+            account: "PC\\tester".into(),
             _dir: None,
         }
     }
@@ -304,6 +314,7 @@ mod tests {
             field(&audit.0.lock().unwrap()[0], "action"),
             "profile.create"
         );
+        assert_eq!(field(&audit.0.lock().unwrap()[0], "account"), "PC\\tester");
     }
 
     #[test]

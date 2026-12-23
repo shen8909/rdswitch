@@ -12,6 +12,8 @@ pub const FILE_NAME: &str = "logging.json";
 
 const MIB: u64 = 1024 * 1024;
 const DAY_SECS: u64 = 24 * 60 * 60;
+const MAX_AUDIT_DAYS: u64 = 3650;
+const MAX_AUDIT_TOTAL_MB: u64 = 2000;
 
 /// 一組日誌檔的輪替與保留規則。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -74,9 +76,9 @@ impl Raw {
                 500,
             ),
             audit: policy(
-                self.audit_retention_days.clamp(30, 3650),
+                self.audit_retention_days.clamp(30, MAX_AUDIT_DAYS),
                 self.audit_total_mb,
-                2000,
+                MAX_AUDIT_TOTAL_MB,
             ),
         }
     }
@@ -88,12 +90,23 @@ impl Default for LogConfig {
     }
 }
 
-/// `raw` 為設定檔內容（沒有檔案則為 None）。格式錯誤時回傳預設值與錯誤說明。
+/// 設定檔存在但讀不到或解析失敗時使用：不知道管理者要保留多久，
+/// 操作紀錄的天數與總量一律用允許的最大值，避免啟動時清理提早刪掉紀錄。
+pub fn unusable() -> LogConfig {
+    Raw {
+        audit_retention_days: MAX_AUDIT_DAYS,
+        audit_total_mb: MAX_AUDIT_TOTAL_MB,
+        ..Raw::default()
+    }
+    .into_config()
+}
+
+/// `raw` 為設定檔內容（沒有檔案則為 None）。格式錯誤時回傳 `unusable()` 與錯誤說明。
 pub fn parse(raw: Option<&[u8]>) -> (LogConfig, Option<String>) {
     match raw.map(serde_json::from_slice::<Raw>) {
         None => (LogConfig::default(), None),
         Some(Ok(r)) => (r.into_config(), None),
-        Some(Err(e)) => (LogConfig::default(), Some(e.to_string())),
+        Some(Err(e)) => (unusable(), Some(e.to_string())),
     }
 }
 
@@ -130,11 +143,13 @@ mod tests {
     }
 
     #[test]
-    fn invalid_file_falls_back_to_defaults_with_a_warning() {
+    fn invalid_file_never_shortens_the_audit_retention() {
         for bad in [&b"not json"[..], br#"{"retention":1}"#] {
             let (c, warn) = parse(Some(bad));
-            assert_eq!(c, LogConfig::default());
             assert!(warn.is_some());
+            assert_eq!(c.app, LogConfig::default().app);
+            assert_eq!(c.audit.retention.as_secs(), MAX_AUDIT_DAYS * DAY_SECS);
+            assert_eq!(c.audit.max_total_bytes, MAX_AUDIT_TOTAL_MB * MIB);
         }
     }
 }

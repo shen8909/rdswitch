@@ -86,6 +86,7 @@ fn validate_fields(p: &Profile) -> Result<(), String> {
         };
         trf(key, &[("field", field)])
     };
+    crate::logging::secret(&p.key); // 公鑰不可出現在日誌
     validate::host_port(&p.server).map_err(|e| msg(e, "server"))?;
     validate::host_port(&p.relay).map_err(|e| msg(e, "relay"))?;
     validate::api_url(&p.api).map_err(|e| msg(e, "api"))?;
@@ -157,7 +158,7 @@ fn load_raw() -> Result<Vec<Profile>, String> {
     }
     // 相容舊格式 {名稱: {server,relay,api,key}}
     let legacy: HashMap<String, Profile> = serde_json::from_str(&raw)
-        .map_err(|e| trf("err.profiles_format", &[("err", &e.to_string())]))?;
+        .map_err(|e| format_error("err.profiles_format", "profiles.json", &e))?;
     let mut v: Vec<Profile> = legacy
         .into_iter()
         .map(|(name, p)| Profile { name, ..p })
@@ -271,8 +272,24 @@ fn parse_favorites(raw: Option<&str>) -> Result<Vec<String>, String> {
     match raw {
         None => Ok(vec![]),
         Some(s) => serde_json::from_str(s)
-            .map_err(|e| trf("err.favorites_format", &[("err", &e.to_string())])),
+            .map_err(|e| format_error("err.favorites_format", "favorites.json", &e)),
     }
+}
+
+/// 解析錯誤可能引用檔案內容：畫面照舊顯示，日誌只記行列。
+fn format_error(key: &str, file: &str, e: &serde_json::Error) -> String {
+    crate::logging::hide_message(
+        trf(key, &[("err", &e.to_string())]),
+        format!("{file} 格式錯誤（第 {} 行第 {} 欄）", e.line(), e.column()),
+    )
+}
+
+/// 讀回值不符：畫面顯示兩個伺服器位址，日誌不記。
+fn mismatch(now: &str, expected: &str) -> String {
+    crate::logging::hide_message(
+        trf("err.mismatch", &[("now", now), ("expected", expected)]),
+        "RustDesk 回報的目前伺服器與預期不符".into(),
+    )
 }
 
 /// 讀取文字檔；不存在回傳 None，其他錯誤往上傳。
@@ -410,10 +427,7 @@ fn apply_via_cli(p: &Profile) -> Result<(), String> {
     // 讀回驗證（讀不到就略過，不誤報失敗）
     if let Some(now) = now {
         if now != p.server {
-            return Err(trf(
-                "err.mismatch",
-                &[("now", &now), ("expected", &p.server)],
-            ));
+            return Err(mismatch(&now, &p.server));
         }
     }
     Ok(())
@@ -516,10 +530,7 @@ fn verify_written(cfg: &Path, p: &Profile) -> Result<(), String> {
         .remove("custom-rendezvous-server")
         .unwrap_or_default();
     if now != p.server {
-        return Err(trf(
-            "err.mismatch",
-            &[("now", &now), ("expected", &p.server)],
-        ));
+        return Err(mismatch(&now, &p.server));
     }
     Ok(())
 }
@@ -527,6 +538,45 @@ fn verify_written(cfg: &Path, p: &Profile) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn errors_that_quote_field_values_are_logged_without_them() {
+        let logged = |e: &str| crate::logging::sanitize(&format!("profile.switch 失敗：{e}"));
+
+        // 讀回值不符
+        let dir = std::env::temp_dir().join(format!("rds-log-values-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let cfg = dir.join(CONFIG_NAME);
+        let actual = Profile {
+            server: "actual.example.com".into(),
+            ..Profile::default()
+        };
+        fs::write(&cfg, tomledit::set_options("", &actual.changes())).unwrap();
+        let expected = Profile {
+            server: "expected.example.com".into(),
+            ..Profile::default()
+        };
+        let e = verify_written(&cfg, &expected).unwrap_err();
+        assert!(e.contains("actual.example.com"), "畫面訊息不變：{e}");
+        let out = logged(&e);
+        assert!(!out.contains("actual.example.com"), "{out}");
+        assert!(!out.contains("expected.example.com"), "{out}");
+        fs::remove_dir_all(&dir).unwrap();
+
+        // serde 的錯誤會引用檔案內容
+        let e = parse_favorites(Some("[\"ok\", 98765432]")).unwrap_err();
+        assert!(e.contains("98765432"), "{e}");
+        let out = logged(&e);
+        assert!(!out.contains("98765432"), "{out}");
+        assert!(out.contains("第 1 行"), "{out}");
+
+        let serde =
+            serde_json::from_str::<HashMap<String, Profile>>(r#"{"lab":"private.example.com"}"#)
+                .unwrap_err();
+        let e = format_error("err.profiles_format", "profiles.json", &serde);
+        assert!(e.contains("private.example.com"), "{e}");
+        assert!(!logged(&e).contains("private.example.com"));
+    }
 
     fn p(name: &str, server: &str) -> Profile {
         Profile {

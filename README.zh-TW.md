@@ -107,9 +107,9 @@ Windows 版本帶有 `requireAdministrator` manifest，啟動時會跳 UAC。同
 | macOS／Linux | 資料資料夾下的 `logs/` |
 | 以 root 執行 | `/Library/Logs/rdswitch`（macOS）、`/var/log/rdswitch`（Linux） |
 
-`app_*.log` 是應用程式與錯誤日誌，`audit_*.log` 是操作紀錄（切換、Profile 增刪改、我的最愛、語言、開機自動啟動、更新）。格式為 JSON Lines、時間為 UTC；會記 Profile 名稱，不記伺服器欄位值或金鑰。Windows 上這台電腦的所有使用者都能讀取。
+`app_*.log` 是應用程式與錯誤日誌，`audit_*.log` 是操作紀錄（切換、Profile 增刪改、我的最愛、語言、開機自動啟動、更新）。格式為 JSON Lines、時間為 UTC；會記 Profile 名稱，操作紀錄另記作業系統帳號（Windows 為 `DOMAIN\user`，其他為 uid）；不記伺服器欄位值或金鑰。Windows 上這台電腦的所有使用者都能讀取。
 
-每天以及超過 10 MB 時輪替，舊檔以 gzip 壓縮；應用程式日誌保留 30 天（上限 200 MB），操作紀錄保留 180 天（上限 300 MB）。要調整就在日誌資料夾放 `logging.json`（重新啟動生效），超出允許範圍的值會被拉回範圍內：
+每天以及超過 10 MB 時輪替，舊檔以 gzip 壓縮；應用程式日誌保留 30 天（上限 200 MB），操作紀錄保留 180 天（上限 300 MB）。要調整就在日誌資料夾放 `logging.json`（重新啟動生效），超出允許範圍的值會被拉回範圍內；檔案讀不到或格式錯誤時，操作紀錄的保留天數與總量暫用上限，不會提早刪除：
 
 ```json
 { "level": "INFO", "max_file_mb": 10, "compress": true,
