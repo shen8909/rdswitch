@@ -61,6 +61,18 @@
 
 另測 Program Files 是連結（只在可還原的虛擬機做）：預期說明路徑經過連結、請改裝到實際位置，且不要刪除檔案；改裝後正常啟動。
 
+### 1e. 沒有 WebView2 的電腦
+
+只在可還原、能連上網路且沒有 WebView2 的虛擬機做（例如舊版 Windows 10）。
+
+1. 手動執行安裝檔，安裝期間觀察 `C:\Program Files\rdswitch-webview2` 與 `%TEMP%`。
+2. 還原虛擬機，中斷網路後再執行一次安裝檔。
+
+預期：
+
+- 步驟 1：`MicrosoftEdgeWebview2Setup.exe` 只出現在 `rdswitch-webview2`，不在 `%TEMP%`；安裝後該資料夾消失，程式正常啟動。
+- 步驟 2：顯示 WebView2 安裝失敗並中止，沒有安裝 rdswitch，也沒有留下 `rdswitch-webview2`。
+
 ## 2. RustDesk 關閉與重啟（Windows，免安裝／無服務）
 
 1. 未安裝 RustDesk 服務，啟動 RustDesk。
