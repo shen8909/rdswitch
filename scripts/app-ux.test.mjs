@@ -53,7 +53,11 @@ function fakeDom() {
       focus: () => (doc.activeElement = node),
       closest: () => null,
       contains: (x) => (buttons ?? []).includes(x),
-      querySelector: () => el(),
+      children: new Map(),
+      querySelector(selector) {
+        if (!node.children.has(selector)) node.children.set(selector, el());
+        return node.children.get(selector);
+      },
       querySelectorAll(selector) {
         buttons ??= [...html.matchAll(/<li class="row [^"]*" data-n="([^"]*)">([\s\S]*?)<\/li>/g)].flatMap(([, name, body]) =>
           [...body.matchAll(/<button [^>]*data-act="(\w+)"[^>]*>/g)].map(([, act]) => {
@@ -248,4 +252,17 @@ test("開關關閉狀態的非文字對比至少 3:1（淺色與深色）", () =
     assert.ok(ratio(track, grounds[i]) >= 3, `軌道對底色不足：${track}`);
     assert.ok(ratio("#ffffff", track) >= 3, `圓鈕對軌道不足：${track}`);
   });
+});
+
+test("刪除確認中重新載入狀態，選單仍顯示確認文字", async () => {
+  const app = await boot();
+  await app.click(app.button("b", "more"));
+  const del = app.$("menu").querySelector('[data-m="del"]');
+  del.dataset.m = "del";
+  await app.$("menu").listeners.click({ target: { closest: () => del } });
+  const armed = del.textContent;
+  del.textContent = "刪除"; // 模擬 applyStaticI18n 把文字蓋回去
+  await app.setState({});
+  assert.equal(del.textContent, armed);
+  assert.notEqual(armed, "刪除");
 });

@@ -188,6 +188,7 @@ function render() {
   $("lang").value = state.lang_setting;
   $("platform-desc").textContent = { windows: "Windows", macos: "macOS", linux: "Linux" }[state.platform] || state.platform;
   $("version-desc").textContent = "v" + state.version;
+  renderDeleteItem();
   renderUpdate();
 }
 
@@ -282,7 +283,12 @@ function closeMenu(restoreFocus) {
   }
   menuFor = menuBtn = null;
   armedDelete = false;
-  $("menu").querySelector('[data-m="del"]').textContent = t("menu.delete");
+  renderDeleteItem();
+}
+
+// 重新套用翻譯會把選單文字蓋回「刪除」，所以渲染後要依確認狀態重寫
+function renderDeleteItem() {
+  setText($("menu").querySelector('[data-m="del"]'), armedDelete ? t("menu.confirm_delete") : t("menu.delete"));
 }
 
 function openMenu(btn, name) {
@@ -308,7 +314,7 @@ $("menu").addEventListener("click", async (e) => {
   } else if (b.dataset.m === "del") {
     if (!armedDelete) {
       armedDelete = true; // 兩段式確認：再按一次才真的刪除
-      b.textContent = t("menu.confirm_delete");
+      renderDeleteItem();
       return;
     }
     closeMenu(false);
