@@ -104,6 +104,24 @@ Windows 上切換免安裝／無服務的 RustDesk 時，本程式會以**桌面
 
 檔案：`profiles.json`、`favorites.json`、`settings.json`（語言）、`backups/`。
 
+### 日誌
+
+| 執行情況 | 日誌資料夾 |
+|---|---|
+| Windows | `C:\Windows\Logs\rdswitch`（一般使用者只能讀取） |
+| macOS／Linux | 資料資料夾下的 `logs/` |
+| 以 root 執行 | `/Library/Logs/rdswitch`（macOS）、`/var/log/rdswitch`（Linux） |
+
+`app_*.log` 是應用程式與錯誤日誌，`audit_*.log` 是操作紀錄（切換、Profile 增刪改、我的最愛、語言、開機自動啟動、更新）。格式為 JSON Lines、時間為 UTC；會記 Profile 名稱，操作紀錄另記作業系統帳號（Windows 為 `DOMAIN\user`，其他為 uid）；不記伺服器欄位值或金鑰。Windows 上這台電腦的所有使用者都能讀取。
+
+每天以及超過 10 MB 時輪替，舊檔以 gzip 壓縮；應用程式日誌保留 30 天（上限 200 MB），操作紀錄保留 180 天（上限 300 MB）。要調整就在日誌資料夾放 `logging.json`（重新啟動生效），超出允許範圍的值會被拉回範圍內；檔案讀不到或格式錯誤時，操作紀錄的保留天數與總量暫用上限，不會提早刪除：
+
+```json
+{ "level": "INFO", "max_file_mb": 10, "compress": true,
+  "app_retention_days": 30, "app_total_mb": 200,
+  "audit_retention_days": 180, "audit_total_mb": 300 }
+```
+
 ## 建置
 
 需求：Node 18+、[rustup](https://rustup.rs)（精確的 Rust 版本與 `rustfmt`、`clippy` 都鎖定在 `rust-toolchain.toml`，用 `rustup install` 即可安裝），以及你的作業系統所需的 [Tauri 前置套件](https://tauri.app/start/prerequisites/)（Linux：`libwebkit2gtk-4.1-dev libayatana-appindicator3-dev`）。
