@@ -91,6 +91,13 @@ pub fn open_own(dir: &Path, strict: bool) -> io::Result<FileLock> {
     )
 }
 
+/// 開啟同一個帳號的行程共用的鎖，保護這個帳號自己的設定檔。`strict` 只決定路徑的檢查：
+/// 檔案放在使用者自己的資料夾，不可設成只有管理員能開啟。
+pub fn open_preferences(dir: &Path, strict: bool) -> io::Result<FileLock> {
+    let dir = securefs::prepare_private_dir(dir, strict)?;
+    FileLock::open(&dir, "preferences.lock", false)
+}
+
 /// 開啟全機共用的操作鎖。`dir` 由這裡建立，一般使用者連開啟它都不行：能以唯讀開啟資料夾的人
 /// 就能不給任何共用權限，讓其他人都開不了，所以不能放在可讀取的日誌資料夾。
 #[cfg(windows)]
@@ -101,12 +108,20 @@ pub fn open_shared(dir: &Path) -> io::Result<FileLock> {
 }
 
 /// 開啟全機共用的操作鎖，規則與 root 執行的切換腳本相同（見 `elevate::exclusive`），
-/// 兩邊才會鎖到同一個對象：優先用 root 的家目錄；一般使用者開得了它時改用 `lock_file`。
+/// 兩邊才會鎖到同一個對象：優先用 root 的家目錄；它是連結、不存在，或一般使用者開得了它時，
+/// 改用 `lock_file`。
 #[cfg(all(unix, not(target_os = "macos")))]
 pub fn open_shared(root_home: &Path, lock_file: &Path) -> io::Result<FileLock> {
-    let home = securefs::prepare_dir(root_home, true)?.into_file();
-    if is_private(&home)? {
-        return Ok(FileLock { file: home });
+    use std::os::unix::fs::OpenOptionsExt;
+    // 不建立資料夾，也不跟隨連結
+    let home = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(root_home);
+    if let Ok(file) = home {
+        if is_private(&file)? {
+            return Ok(FileLock { file });
+        }
     }
     let (Some(dir), Some(name)) = (lock_file.parent(), lock_file.file_name()) else {
         return Err(io::ErrorKind::InvalidInput.into());
@@ -181,6 +196,21 @@ mod tests {
             let again = hold(open_shared(&home, &lock).unwrap(), Duration::ZERO);
             assert!(matches!(again, Err(LockError::Busy)));
         }
+        // 是連結（即使指向安全的資料夾）或不存在時也一樣，而且不可把它建立出來
+        std::fs::remove_file(&lock).unwrap();
+        mode(&home, 0o700);
+        let link = d.path().join("link");
+        std::os::unix::fs::symlink(&home, &link).unwrap();
+        let missing = d.path().join("missing");
+        for unusable in [&link, &missing] {
+            open_shared(unusable, &lock).unwrap();
+            assert!(lock.exists());
+            std::fs::remove_file(&lock).unwrap();
+        }
+        assert!(!missing.exists());
+
+        mode(&home, 0o755);
+        std::fs::write(&lock, "").unwrap();
         mode(&lock, 0o644);
         assert!(open_shared(&home, &lock).is_err());
     }
@@ -196,6 +226,22 @@ mod tests {
             drop(first);
             assert!(waiter.join().unwrap());
         });
+    }
+
+    /// 提升權限時路徑檢查較嚴格，但鎖檔屬於使用者，不套用只給管理員的權限。
+    #[test]
+    fn the_preferences_lock_is_shared_by_the_same_account() {
+        let d = tempfile::tempdir().unwrap();
+        #[cfg(windows)]
+        let dir = securefs::long_path(d.path()).unwrap();
+        #[cfg(unix)]
+        let dir = d.path().canonicalize().unwrap();
+        for strict in [true, false] {
+            let open = || open_preferences(&dir, strict).unwrap();
+            let _held = hold(open(), Duration::ZERO).unwrap();
+            let second = hold(open(), Duration::ZERO);
+            assert!(matches!(second, Err(LockError::Busy)), "{strict}");
+        }
     }
 
     #[test]

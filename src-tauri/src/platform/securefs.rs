@@ -60,12 +60,6 @@ impl SecureDir {
         Ok(file)
     }
 
-    /// 資料夾本身的 handle，供對資料夾上鎖。
-    #[cfg(all(unix, not(target_os = "macos")))]
-    pub fn into_file(self) -> File {
-        self.inner.into_file()
-    }
-
     /// 刪除這個資料夾內的檔案（用於清掉寫到一半的檔案）。
     pub fn remove_file(&self, name: &str) -> io::Result<()> {
         check_leaf(name)?;
@@ -508,11 +502,6 @@ mod imp {
         pub fn open_lock_file(&self, name: &str, _strict: bool) -> io::Result<File> {
             let name = cstring(name.as_bytes())?;
             open_at(self.fd.as_raw_fd(), &name, LOCK_FLAGS, FILE_MODE).map(File::from)
-        }
-
-        #[cfg(not(target_os = "macos"))]
-        pub fn into_file(self) -> File {
-            File::from(self.fd)
         }
 
         pub fn remove_file(&self, name: &str) -> io::Result<()> {

@@ -192,7 +192,28 @@ pub fn hold_operation_lock() -> Result<OperationLock, String> {
     let held = lock
         .map_err(filelock::LockError::from)
         .and_then(|lock| filelock::hold(lock, OTHERS_LIMIT));
-    operation_lock_result(held, &path, strict)
+    operation_lock_result(held, &path, strict, |m| crate::logging::warn("platform", m))
+}
+
+/// 取得自己的設定檔（profile、最愛、語言）的鎖：同一個帳號可能同時有兩個工作階段，
+/// 兩邊各自讀出、修改、寫回時，後寫的會蓋掉先寫的。檔案都以原子方式取代，沒有鎖也不會損毀，
+/// 所以等不到或開不了時記錄後照常執行。
+pub fn hold_preferences_lock() -> OperationLock {
+    const LIMIT: Duration = Duration::from_secs(2);
+    // 測試不可寫進真實的資料夾
+    if cfg!(test) {
+        return None;
+    }
+    let dir = app_data_dir().join("lock");
+    let strict = elevation().requires_strict_checks();
+    filelock::open_preferences(&dir, strict)
+        .map_err(filelock::LockError::from)
+        .and_then(|lock| filelock::hold(lock, LIMIT))
+        .inspect_err(|e| {
+            let message = format!("無法取得個人設定的鎖，照常執行（{}）：{e}", dir.display());
+            crate::logging::warn("platform", &message);
+        })
+        .ok()
 }
 
 /// 開啟操作鎖；路徑供錯誤訊息使用，是可以放心刪除重建的那一個。
@@ -204,6 +225,7 @@ fn open_operation_lock(strict: bool) -> (PathBuf, std::io::Result<filelock::File
     }
     #[cfg(windows)]
     {
+        // 解除安裝時由 windows/hooks.nsh 移除，路徑要一致
         let dir = windows_dir().join("Logs").join("rdswitch-lock");
         let lock = filelock::open_shared(&dir);
         (dir, lock)
@@ -227,23 +249,28 @@ pub fn operation_lock_error(path: &str, reason: &str) -> String {
     trf("err.operation_lock", &[("path", path), ("err", reason)])
 }
 
+/// 不能取得鎖時一定留下紀錄：操作在開始之前就被拒絕，不會有操作紀錄。
 fn operation_lock_result<T>(
     lock: Result<T, filelock::LockError>,
     path: &std::path::Path,
     strict: bool,
+    warn: impl FnOnce(&str),
 ) -> Result<Option<T>, String> {
-    match lock {
-        Ok(held) => Ok(Some(held)),
-        Err(filelock::LockError::Busy) => Err(tr("err.operation_busy")),
-        Err(filelock::LockError::Io(e)) if strict => Err(operation_lock_error(
-            &path.display().to_string(),
-            &e.to_string(),
-        )),
-        Err(filelock::LockError::Io(e)) => {
-            crate::logging::warn("platform", &format!("無法取得操作鎖，照常執行：{e}"));
-            Ok(None)
-        }
-    }
+    let e = match lock {
+        Ok(held) => return Ok(Some(held)),
+        Err(e) => e,
+    };
+    let path = path.display().to_string();
+    let (outcome, result) = match &e {
+        filelock::LockError::Busy => ("拒絕這個操作", Err(tr("err.operation_busy"))),
+        filelock::LockError::Io(e) if strict => (
+            "拒絕這個操作",
+            Err(operation_lock_error(&path, &e.to_string())),
+        ),
+        filelock::LockError::Io(_) => ("照常執行", Ok(None)),
+    };
+    warn(&format!("無法取得操作鎖，{outcome}（{path}）：{e}"));
+    result
 }
 
 /// 操作紀錄用的作業系統帳號：Windows 為 `DOMAIN\user`，Unix 為 `uid:N`。
@@ -1582,6 +1609,22 @@ impl Drop for TaskXmlFile {
     }
 }
 
+/// 開啟開機自動啟動之前先確認帳號；要在取得操作鎖之前做（理由同 `profiles::ensure_account`）。
+#[cfg(windows)]
+pub fn ensure_autostart_account(on: bool) -> Result<(), String> {
+    autostart_allowed(on, account_issue)
+}
+
+/// 移除不受限制，也不必查詢帳號。
+#[cfg(windows)]
+fn autostart_allowed(on: bool, issue: impl FnOnce() -> Option<Issue>) -> Result<(), String> {
+    if on {
+        account::ensure_same(issue(), "err.account_autostart")
+    } else {
+        Ok(())
+    }
+}
+
 /// 建立或移除開機排程。排程會綁定執行本程式的帳號，因此不是登入者本人時拒絕建立；
 /// 移除不受限制，才能清掉先前綁錯帳號的排程。
 /// 建立前可能要等待帳號的查詢，不可在主執行緒呼叫。
@@ -1593,10 +1636,10 @@ pub fn set_autostart(on: bool) -> Result<(), String> {
 /// `issue` 由呼叫端注入，才能不更換帳號就測試拒絕的情況。
 #[cfg(windows)]
 fn set_autostart_checked(on: bool, issue: impl FnOnce() -> Option<Issue>) -> Result<(), String> {
+    autostart_allowed(on, issue)?;
     let mut task = system_command(SystemTool::Schtasks)?;
     // 暫存檔要保留到 schtasks 結束
     let _xml = if on {
-        account::ensure_same(issue(), "err.account_autostart")?;
         let exe = autostart_command_path()?;
         let user = current_account()?;
         let task_failed = |e: &str| trf("err.task_failed", &[("err", e)]);
@@ -2017,9 +2060,15 @@ mod elevate_tests {
         use filelock::LockError::{Busy, Io};
         let broken = || Io(std::io::Error::other("no locks"));
         let path = std::path::Path::new("the-lock");
-        let result = |lock, strict| operation_lock_result::<i32>(lock, path, strict);
+        let logged = std::cell::RefCell::new(Vec::new());
+        let result = |lock, strict| {
+            operation_lock_result::<i32>(lock, path, strict, |m| logged.borrow_mut().push(m.into()))
+        };
         for strict in [true, false] {
             assert_eq!(result(Ok(1), strict), Ok(Some(1)));
+        }
+        assert!(logged.borrow().is_empty());
+        for strict in [true, false] {
             assert_eq!(result(Err(Busy), strict), Err(tr("err.operation_busy")));
         }
         let refused = result(Err(broken()), true).unwrap_err();
@@ -2028,6 +2077,12 @@ mod elevate_tests {
             "{refused}"
         );
         assert_eq!(result(Err(broken()), false), Ok(None));
+        // 每一次取得不到都要留下紀錄，並指出是哪個鎖
+        let logged: Vec<String> = logged.into_inner();
+        assert_eq!(logged.len(), 4);
+        assert!(logged.iter().all(|m| m.contains("the-lock")), "{logged:?}");
+        assert!(logged[0].contains("拒絕") && logged[2].contains("拒絕"));
+        assert!(logged[3].contains("照常執行"));
     }
 
     /// 兩個問題的安全方向相反：查不到時，不可執行管理員操作，但要做嚴格檢查。
