@@ -7,7 +7,7 @@ use std::ffi::OsString;
 use std::io;
 use std::os::windows::ffi::OsStringExt;
 use std::os::windows::io::{AsHandle, AsRawHandle, BorrowedHandle, FromRawHandle, OwnedHandle};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
 use std::time::Duration;
 use windows_sys::Wdk::System::Threading::{
@@ -31,6 +31,10 @@ use windows_sys::Win32::System::Threading::{
     WaitForSingleObject, PROCESS_ACCESS_RIGHTS, PROCESS_NAME_WIN32,
     PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
 };
+
+/// 正在結束、但還沒完全退出的行程，查詢與結束都會失敗（例如「存取被拒」）；
+/// 等到它退出才能與真正的失敗分辨。與 `stop_gui` 等待 GUI 結束的上限相同。
+const EXITING_GRACE: Duration = Duration::from_secs(8);
 
 /// 開啟中的行程。代碼還在時作業系統不會把同一個 PID 給別的行程，
 /// 所以查詢與結束的一定是同一個行程（避免「查詢後、結束前 PID 被重複使用」）。
@@ -142,10 +146,23 @@ impl Process {
         Ok(unsafe { OwnedHandle::from_raw_handle(token) })
     }
 
+    /// 開啟到的是不是仍在執行、檔名與工作階段都相符的行程。清單快照與開啟之間 PID 可能已經
+    /// 給了別的行程，所以開啟後（PID 從此固定）要以作業系統的紀錄再比對一次。
+    fn is_still(&self, image_name: &str, session: u32) -> io::Result<bool> {
+        if self.exited_within(Duration::ZERO)? {
+            return Ok(false);
+        }
+        let matches = self.image_path().and_then(|path| {
+            Ok(has_file_name(&path, image_name) && session_of(self.pid)? == session)
+        });
+        match matches {
+            Err(e) if !self.exited_within(EXITING_GRACE)? => Err(e),
+            result => Ok(result.unwrap_or(false)), // 查詢失敗是因為它剛好結束
+        }
+    }
+
     /// 強制結束行程。已經自行結束也算成功（那正是我們要的結果）。
     pub fn terminate(&self) -> io::Result<()> {
-        /// 行程正在結束時 TerminateProcess 會回報「存取被拒」，稍等一下才能分辨
-        const EXITING_GRACE: Duration = Duration::from_secs(3);
         // self.handle 還開著，PID 不會被重複使用，這裡開到的一定是同一個行程
         let result = open_handle(self.pid, PROCESS_TERMINATE).and_then(|h| {
             // SAFETY: h 有效且具有 PROCESS_TERMINATE 權限。
@@ -174,12 +191,18 @@ pub fn in_current_session(image_name: &str) -> io::Result<Vec<Process>> {
             Err(e) => return Err(e),
         }
         if let Some(p) = Process::open(pid)? {
-            if !p.exited_within(Duration::ZERO)? {
+            if p.is_still(image_name, session)? {
                 found.push(p);
             }
         }
     }
     Ok(found)
+}
+
+/// 執行檔名是否為 `image_name`。不分大小寫的規則與 `pids_named` 相同。
+fn has_file_name(path: &Path, image_name: &str) -> bool {
+    path.file_name()
+        .is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case(image_name))
 }
 
 fn pids_named(image_name: &str) -> io::Result<Vec<u32>> {
@@ -405,6 +428,36 @@ mod tests {
         assert!(p.exited_within(Duration::from_secs(5)).unwrap());
         p.terminate().unwrap();
         assert!(in_current_session(&s.image_name).unwrap().is_empty());
+    }
+
+    /// PID 被別的行程重複使用時，開啟到的檔名或工作階段不符，必須略過（否則會關錯程式）。
+    #[test]
+    fn a_reused_pid_is_not_mistaken_for_the_target() {
+        let mut s = StandIn::new("reuse");
+        let pid = s.spawn("--tray");
+        let session = session_of(pid).unwrap();
+        let p = Process::open(pid).unwrap().unwrap();
+        assert!(p.is_still(&s.image_name, session).unwrap());
+        assert!(!p.is_still("rustdesk.exe", session).unwrap());
+        assert!(!p.is_still(&s.image_name, session + 1).unwrap());
+        p.terminate().unwrap();
+        assert!(p.exited_within(EXITING_GRACE).unwrap());
+        assert!(!p.is_still(&s.image_name, session).unwrap());
+    }
+
+    #[test]
+    fn file_name_must_match_exactly_except_for_case() {
+        let name = "rustdesk.exe";
+        assert!(has_file_name(Path::new(r"D:\遠端\RustDesk.EXE"), name));
+        for other in [
+            r"D:\rustdesk.exe\other.exe",
+            r"D:\my-rustdesk.exe",
+            r"D:\rustdesk.exe.bak",
+            r"D:\",
+            "",
+        ] {
+            assert!(!has_file_name(Path::new(other), name), "{other}");
+        }
     }
 
     /// 不存在的 PID 是「已結束」；沒有權限則是錯誤，兩者不可混為一談。
