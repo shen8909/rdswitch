@@ -30,6 +30,7 @@ use std::fmt;
 use std::fs::{self, File};
 use std::io;
 use std::path::{Component, Path, PathBuf, Prefix};
+use std::time::Duration;
 use windows_sys::Win32::Foundation::ERROR_SHARING_VIOLATION;
 
 /// 執行檔會載入的檔案與資料夾的數量上限。官方版本約一百個；超過就無法在合理時間內逐一確認。
@@ -37,6 +38,30 @@ const MAX_LOADED: usize = 4_096;
 
 /// 最多跟隨幾個資料夾連結。正常只有一個（例如 Program Files 被移到其他磁碟）；上限也避免循環。
 const MAX_LINKS: usize = 8;
+
+/// 檔案使用中時，每次重試之前等待的時間，合計 1.5 秒。
+/// 剛安裝完或剛開機時，防毒軟體可能正在處理這些檔案。
+const RETRY_DELAYS: [Duration; 4] = [
+    Duration::from_millis(100),
+    Duration::from_millis(200),
+    Duration::from_millis(400),
+    Duration::from_millis(800),
+];
+
+/// 使用中（見 `Untrusted::in_use`）才重試，每次都從頭完整檢查；其他結果直接採用。
+/// 最後仍在使用中就視為無法確認。`wait` 由外部注入，測試不需要真的等待。
+pub fn retry_while_in_use<T>(
+    verify: &dyn Fn() -> Result<T, Untrusted>,
+    wait: &dyn Fn(Duration),
+) -> Result<T, Untrusted> {
+    for delay in RETRY_DELAYS {
+        match verify() {
+            Err(problem) if problem.in_use() => wait(delay),
+            result => return result,
+        }
+    }
+    verify()
+}
 
 /// 不可信的位置與原因。
 #[derive(Debug)]
@@ -900,6 +925,61 @@ mod tests {
         for problem in [missing, refused, denied] {
             assert!(!problem.in_use(), "{problem:?}");
         }
+    }
+
+    fn in_use() -> Untrusted {
+        let e = io::Error::from_raw_os_error(ERROR_SHARING_VIOLATION.cast_signed());
+        Untrusted::new(Path::new(EXE), Reason::Unreadable(e))
+    }
+
+    fn writable() -> Untrusted {
+        let (sid, mask) = (USERS.into(), 0x2);
+        Untrusted::new(
+            Path::new(EXE),
+            Reason::Acl(Violation::Writable { sid, mask }),
+        )
+    }
+
+    /// 依序回傳 `results`（用完之後一律通過），記下等待的時間與檢查的次數。
+    fn run_retry(results: Vec<Untrusted>) -> (Result<(), Untrusted>, Vec<Duration>, usize) {
+        let results = RefCell::new(results.into_iter());
+        let (waits, attempts) = (RefCell::new(vec![]), Cell::new(0));
+        let result = retry_while_in_use(
+            &|| {
+                attempts.set(attempts.get() + 1);
+                results.borrow_mut().next().map_or(Ok(()), Err)
+            },
+            &|delay| waits.borrow_mut().push(delay),
+        );
+        (result, waits.into_inner(), attempts.get())
+    }
+
+    #[test]
+    fn a_file_in_use_is_checked_again_until_it_is_free() {
+        let (result, waits, attempts) = run_retry(vec![in_use(), in_use()]);
+        result.unwrap();
+        assert_eq!((waits.as_slice(), attempts), (&RETRY_DELAYS[..2], 3));
+    }
+
+    #[test]
+    fn a_file_that_stays_in_use_is_refused_after_a_bounded_wait() {
+        let endless = (0..100).map(|_| in_use()).collect();
+        let (result, waits, attempts) = run_retry(endless);
+        assert!(result.unwrap_err().in_use());
+        assert_eq!((waits.as_slice(), attempts), (&RETRY_DELAYS[..], 5));
+        assert!(waits.iter().sum::<Duration>() < Duration::from_secs(2));
+    }
+
+    /// 重試只處理使用中；不可信的結果立刻採用，也不會因為再試一次而變成通過。
+    #[test]
+    fn other_problems_are_refused_without_another_attempt() {
+        let (result, waits, attempts) = run_retry(vec![writable()]);
+        assert!(matches!(result.unwrap_err().reason, Reason::Acl(_)));
+        assert_eq!((waits.len(), attempts), (0, 1));
+
+        let (result, waits, attempts) = run_retry(vec![in_use(), writable()]);
+        assert!(matches!(result.unwrap_err().reason, Reason::Acl(_)));
+        assert_eq!((waits.len(), attempts), (1, 2));
     }
 
     #[test]

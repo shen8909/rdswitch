@@ -19,6 +19,8 @@ use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::{Component, Path, PathBuf, Prefix};
 use std::process::{Command, Stdio};
+use std::thread;
+use std::time::Duration;
 
 /// 暫存資料夾的名稱。放在 Program Files 底下，一般使用者無法事先建立或寫入；
 /// 不放在本程式的安裝資料夾內，避免解除安裝時因資料夾不是空的而留下。
@@ -125,9 +127,17 @@ pub struct Location {
 
 impl Location {
     /// `parent` 可以是連結或經過連結（例如 Program Files 被移到其他磁碟），規則見 `winexetrust`；
-    /// 之後一律使用檢查過的實際位置。
+    /// 之後一律使用檢查過的實際位置。資料夾正由其他程式使用時的重試與啟動時的檢查相同。
     pub fn in_folder(parent: &Path) -> Result<Self, Untrusted> {
-        winexetrust::verify_folder(parent).map(Self::new)
+        Self::checked(&|| winexetrust::verify_folder(parent), &thread::sleep)
+    }
+
+    /// 檢查與等待由呼叫端注入（測試用）。
+    fn checked(
+        verify: &dyn Fn() -> Result<TrustedFolder, Untrusted>,
+        wait: &dyn Fn(Duration),
+    ) -> Result<Self, Untrusted> {
+        winexetrust::retry_while_in_use(verify, wait).map(Self::new)
     }
 
     fn new(parent: TrustedFolder) -> Self {
@@ -289,6 +299,7 @@ pub fn installer_command(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::{Cell, RefCell};
     use std::os::windows::fs::OpenOptionsExt;
 
     const DATA: &[u8] = b"verified installer";
@@ -692,6 +703,52 @@ mod tests {
         drop(location);
         fs::remove_dir(&link).unwrap(); // 只移除 junction 本身
         assert!(real.is_dir());
+    }
+
+    /// 以允許刪除的存取權開啟資料夾；持有期間，檢查位置時會遇到共用衝突。
+    fn occupy(dir: &Path) -> File {
+        const DELETE: u32 = 0x0001_0000;
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        fs::OpenOptions::new()
+            .access_mode(DELETE)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(dir)
+            .unwrap()
+    }
+
+    #[test]
+    fn a_parent_in_use_is_checked_again_until_it_is_free() {
+        let t = TestDir::new("busy");
+        let parent = securefs::long_path(&t.0).unwrap();
+        let other = RefCell::new(Some(occupy(&parent)));
+        let waits = Cell::new(0);
+        let location = Location::checked(
+            &|| winexetrust::verify_folder_with(&parent, &|_, _| Ok(())),
+            &|_| {
+                waits.set(waits.get() + 1);
+                drop(other.borrow_mut().take()); // 另一個程式用完了
+            },
+        )
+        .unwrap();
+        assert_eq!(location.dir(), parent.join(FOLDER_NAME));
+        assert_eq!(waits.get(), 1);
+    }
+
+    #[test]
+    fn a_parent_that_stays_in_use_is_refused() {
+        let t = TestDir::new("stays-busy");
+        let parent = securefs::long_path(&t.0).unwrap();
+        let _other = occupy(&parent);
+        let waits = Cell::new(0);
+        let refused = Location::checked(
+            &|| winexetrust::verify_folder_with(&parent, &|_, _| Ok(())),
+            &|_| waits.set(waits.get() + 1),
+        )
+        .err()
+        .unwrap();
+        assert!(refused.in_use(), "{refused:?}");
+        assert_eq!(refused.path, parent);
+        assert!(waits.get() > 0);
     }
 
     /// 正式的檢查：一般使用者能更改上層資料夾時，不論有沒有經過連結都拒絕，也不建立任何東西。
