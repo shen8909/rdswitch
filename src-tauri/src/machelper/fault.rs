@@ -1,0 +1,102 @@
+//! 小工具的錯誤。
+//!
+//! `Code` 是給呼叫端（介面）的穩定代碼，由介面對應成四種語言的訊息；
+//! `detail` 只寫進系統日誌，不回傳給呼叫者——呼叫者沒有 root 權限，不該從錯誤訊息得知
+//! root 檔案的內容。`detail` 本身也不可放入檔案內容。
+
+use std::io;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Code {
+    /// 參數不是任何已知的指令。
+    Usage,
+    /// 不是以 root 執行。
+    NotRoot,
+    /// 無法確認呼叫者是一般使用者（SUDO_UID 缺少或不合法）。
+    BadCaller,
+    /// stdin 的內容不合格式。
+    BadRequest,
+    /// 另一個小工具正在執行。
+    Busy,
+    /// 小工具尚未安裝（沒有核准清單）。
+    NotInstalled,
+    /// 核准清單損毀、被竄改或權限不安全。
+    ListInvalid,
+    /// 呼叫者不是安裝時核准的使用者。
+    CallerMismatch,
+    /// 這個 ID 不在核准清單內。
+    NotApproved,
+    /// 核准清單已滿。
+    ListFull,
+    /// 找不到 RustDesk 的服務定義，或其權限不安全。
+    ServiceMissing,
+    /// 無法查詢 launchd 的狀態（例如使用者沒有登入圖形介面）。
+    LaunchdQuery,
+    /// root 設定檔無法讀取或權限不安全。
+    ConfigUnreadable,
+    /// root 設定檔不是能安全修改的 TOML。
+    ConfigInvalid,
+    StopFailed,
+    BackupFailed,
+    WriteFailed,
+    StartFailed,
+    /// 啟動後讀回的設定不是預期的伺服器。
+    VerifyFailed,
+    /// 安裝來源不存在或權限不安全。
+    StagedInvalid,
+    /// visudo 不接受產生的規則。
+    SudoersRejected,
+    InstallFailed,
+    UninstallFailed,
+}
+
+impl Code {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Usage => "usage",
+            Self::NotRoot => "not_root",
+            Self::BadCaller => "bad_caller",
+            Self::BadRequest => "bad_request",
+            Self::Busy => "busy",
+            Self::NotInstalled => "not_installed",
+            Self::ListInvalid => "list_invalid",
+            Self::CallerMismatch => "caller_mismatch",
+            Self::NotApproved => "not_approved",
+            Self::ListFull => "list_full",
+            Self::ServiceMissing => "service_missing",
+            Self::LaunchdQuery => "launchd_query",
+            Self::ConfigUnreadable => "config_unreadable",
+            Self::ConfigInvalid => "config_invalid",
+            Self::StopFailed => "stop_failed",
+            Self::BackupFailed => "backup_failed",
+            Self::WriteFailed => "write_failed",
+            Self::StartFailed => "start_failed",
+            Self::VerifyFailed => "verify_failed",
+            Self::StagedInvalid => "staged_invalid",
+            Self::SudoersRejected => "sudoers_rejected",
+            Self::InstallFailed => "install_failed",
+            Self::UninstallFailed => "uninstall_failed",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Fault {
+    pub code: Code,
+    /// 只供系統日誌使用的技術說明（英文），不含檔案內容。
+    pub detail: String,
+}
+
+impl Fault {
+    pub fn new(code: Code, detail: impl Into<String>) -> Self {
+        Self {
+            code,
+            detail: detail.into(),
+        }
+    }
+
+    /// 把 I/O 錯誤轉成 `code`；`what` 說明當時在做什麼。
+    pub fn io(code: Code, what: &str) -> impl FnOnce(io::Error) -> Self + '_ {
+        move |e| Self::new(code, format!("{what}: {e}"))
+    }
+}

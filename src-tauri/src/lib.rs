@@ -4,6 +4,11 @@ mod autostart;
 mod backup;
 mod elevate;
 mod i18n;
+// macOS root 小工具的核心，由 helper/main.rs 使用（docs/adr/0001）。主程式尚未接上，
+// 這裡只在測試時編譯，讓三個平台的 CI 都會檢查與測試。
+#[cfg(test)]
+#[allow(dead_code)]
+mod machelper;
 mod parse;
 mod platform;
 mod probe;

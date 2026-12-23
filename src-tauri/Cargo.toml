@@ -4,6 +4,8 @@ version = "0.2.0"
 description = "System-tray app for switching RustDesk servers"
 license = "MIT"
 edition = "2021"
+# 有兩個執行檔時，cargo run 與 tauri 以這個為主程式
+default-run = "rdswitch"
 
 [lib]
 name = "rdswitch_lib"
@@ -15,6 +17,17 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 name = "rdswitch"
 path = "src/main.rs"
 test = false
+
+# macOS 免密碼切換的 root 小工具（docs/adr/0001）。需要 `--features macos-helper` 才會建置，
+# 所以目前不會被打包。邏輯在 src/machelper，由 lib 的測試涵蓋。
+[[bin]]
+name = "rdswitch-helper"
+path = "helper/main.rs"
+required-features = ["macos-helper"]
+test = false
+
+[features]
+macos-helper = []
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
@@ -31,6 +44,11 @@ base64 = "0.23"
 regex = "1"
 # 備份檔名的隨機成分（作業系統的密碼學安全亂數）。這個版本原本就在相依樹中，由 Cargo.lock 鎖定。
 getrandom = "0.3.4"
+# 以下兩個只有 macOS 的 root 小工具使用（src/machelper）；版本原本就在相依樹中，由 Cargo.lock 鎖定。
+# 核准清單的 ID（SHA-256）
+sha2 = "0.11.1"
+# 確認逐行改寫後的設定檔「只有伺服器選項改變」；只需要解析
+toml = { version = "1.1.8", default-features = false, features = ["std", "parse", "serde"] }
 
 [dev-dependencies]
 # 更新流程的整合測試需要 mock 應用程式
