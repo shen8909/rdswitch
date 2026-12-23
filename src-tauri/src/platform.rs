@@ -12,6 +12,10 @@ use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 pub mod securefs;
+#[cfg(windows)]
+mod winacl;
+#[cfg(windows)]
+mod winupdate;
 
 pub const CONFIG_NAME: &str = "RustDesk2.toml";
 
@@ -921,6 +925,44 @@ pub fn set_autostart(on: bool) -> Result<(), String> {
             &[("err", String::from_utf8_lossy(&out.stderr).trim())],
         ))
     }
+}
+
+/// 更新安裝檔的暫存資料夾。放在 Program Files 底下，一般使用者無法事先建立或寫入；
+/// 不放在本程式的安裝資料夾內，避免解除安裝時因資料夾不是空的而留下。
+#[cfg(windows)]
+fn update_staging_dir() -> Result<PathBuf, String> {
+    Ok(known_folder(&FOLDERID_PROGRAM_FILES)?.join("rdswitch-update"))
+}
+
+/// 安裝與清除不可同時進行（清除會刪掉剛寫好、還沒啟動的安裝檔）。
+#[cfg(windows)]
+static UPDATE_STAGING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// 啟動已驗證簽章的更新安裝檔。成功後呼叫端必須立刻結束本程式，安裝程式才能替換檔案。
+#[cfg(windows)]
+pub fn launch_update_installer(installer: &[u8], start_minimized: bool) -> Result<(), String> {
+    use winupdate::{installer_command, Stage, StageError};
+    let _guard = UPDATE_STAGING.lock().unwrap_or_else(|e| e.into_inner());
+    let unsafe_staging =
+        |path: &str, e: &str| trf("err.update_unsafe_staging", &[("path", path), ("err", e)]);
+    let dir = update_staging_dir().map_err(|e| unsafe_staging("Program Files", &e))?;
+    Stage::new(&dir)
+        .run(installer, &mut |path| {
+            installer_command(path, start_minimized).spawn().map(|_| ())
+        })
+        .map_err(|e| match e {
+            StageError::Prepare(e) => unsafe_staging(&dir.display().to_string(), &e.to_string()),
+            StageError::Launch(e) => trf("err.update_launch", &[("err", &e.to_string())]),
+        })
+}
+
+/// 移除上次更新留下的安裝檔。安裝程式重新啟動本程式時可能還沒結束，刪不掉就留待下次。
+#[cfg(windows)]
+pub fn clean_update_staging() -> Result<(), String> {
+    let _guard = UPDATE_STAGING.lock().unwrap_or_else(|e| e.into_inner());
+    winupdate::Stage::new(&update_staging_dir()?)
+        .clean()
+        .map_err(|e| e.to_string())
 }
 
 /// 只讀取系統資訊、不建立排程工作，一般權限即可執行。
