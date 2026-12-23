@@ -390,7 +390,7 @@ pub mod test_support {
 
         /// 啟動一個停在標準輸入、帶有指定旗標的行程；回傳 PID。
         pub fn spawn(&mut self, flag: &str) -> u32 {
-            let child = super::super::command(&self.exe().to_string_lossy())
+            let child = super::super::command(self.exe())
                 .args(["/d", "/q", "/k", "rem", flag])
                 .stdin(Stdio::piped())
                 .stdout(Stdio::null())
@@ -538,7 +538,7 @@ mod tests {
     #[test]
     fn elevation_matches_the_integrity_level() {
         let whoami = super::super::windows_dir().join(r"System32\whoami.exe");
-        let out = super::super::command(&whoami.to_string_lossy())
+        let out = super::super::command(whoami)
             .args(["/groups", "/fo", "csv", "/nh"])
             .output()
             .unwrap();
