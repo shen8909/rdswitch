@@ -84,6 +84,12 @@ fn download_page(cfg: &serde_json::Value) -> Option<&str> {
     )
 }
 
+/// 手動下載的頁面；沒有設定更新來源時是空字串。只需要設定，應用程式建立之前也能使用。
+pub fn manual_page_in(config: &tauri::Config) -> &str {
+    let updater = config.plugins.0.get("updater");
+    updater.and_then(download_page).unwrap_or_default()
+}
+
 fn info_of(u: &Update) -> UpdateInfo {
     UpdateInfo {
         version: u.version.clone(),
@@ -129,7 +135,7 @@ pub async fn check(app: &AppHandle) -> Result<UpdateCheck, String> {
 }
 
 fn manual_page(app: &AppHandle) -> &str {
-    config(app).and_then(download_page).unwrap_or_default()
+    manual_page_in(app.config())
 }
 
 /// 下載、驗證簽章並安裝先前找到的更新，然後重新啟動。Windows 的安裝程式會自行結束並重新啟動本程式。
@@ -320,6 +326,17 @@ mod tests {
         );
         assert_eq!(download_page(&json!({ "endpoints": [] })), None);
         assert_eq!(download_page(&json!({})), None);
+    }
+
+    /// 拒絕啟動的說明在應用程式建立之前就要用到這個網址。
+    #[test]
+    fn the_shipped_config_alone_gives_the_releases_page() {
+        let shipped: tauri::Config =
+            serde_json::from_str(include_str!("../tauri.conf.json")).unwrap();
+        let page = manual_page_in(&shipped);
+        assert!(page.starts_with("https://github.com/"), "{page}");
+        assert!(page.ends_with("/releases/latest"), "{page}");
+        assert_eq!(manual_page_in(&tauri::Config::default()), "");
     }
 
     /// 專案實際發佈用的設定檔：確認 JSON 結構是外掛看得懂的（欄位名稱、型別），並反映目前是否已設定。
