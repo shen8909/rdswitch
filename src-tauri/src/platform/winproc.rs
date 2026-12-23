@@ -236,7 +236,8 @@ fn pids_named(image_name: &str) -> io::Result<Vec<u32>> {
     Ok(pids)
 }
 
-fn session_of(pid: u32) -> io::Result<u32> {
+/// 行程所屬的登入工作階段。
+pub fn session_of(pid: u32) -> io::Result<u32> {
     let mut session = 0u32;
     // SAFETY: session 是可寫入的區域變數。
     if unsafe { ProcessIdToSessionId(pid, &mut session) } == 0 {

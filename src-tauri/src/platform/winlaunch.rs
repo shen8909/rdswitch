@@ -38,19 +38,40 @@ pub fn launch_as_desktop_user(exe: &Path, args: &[&str]) -> Result<(), LaunchErr
 }
 
 fn desktop_shell() -> Result<Process, LaunchError> {
+    let pid = shell_pid().ok_or(LaunchError::NoDesktop)?;
+    let shell = Process::open(pid)?.ok_or(LaunchError::NoDesktop)?;
+    let sessions = [pid, std::process::id()].map(winproc::session_of);
+    let [shell_session, own_session] = sessions;
+    if is_confirmed_shell(pid, shell_pid(), shell_session?, own_session?) {
+        Ok(shell)
+    } else {
+        Err(LaunchError::NoDesktop)
+    }
+}
+
+/// 擁有桌面 shell 視窗的行程；沒有桌面時回傳 `None`。
+fn shell_pid() -> Option<u32> {
     let mut pid = 0u32;
     // SAFETY: 唯讀查詢；GetShellWindow 可能回傳 null，GetWindowThreadProcessId 對無效視窗回傳 0。
     let thread = unsafe {
         let window = GetShellWindow();
         if window.is_null() {
-            return Err(LaunchError::NoDesktop);
+            return None;
         }
         GetWindowThreadProcessId(window, &mut pid)
     };
-    if thread == 0 {
-        return Err(LaunchError::NoDesktop);
-    }
-    Process::open(pid)?.ok_or(LaunchError::NoDesktop)
+    (thread != 0 && pid != 0).then_some(pid)
+}
+
+/// 查到 PID 與開啟行程之間，檔案總管可能結束、PID 給了別的行程。開啟之後 PID 不會再變動，
+/// 此時 shell 視窗仍屬於同一個 PID，而且在同一個登入工作階段，才能確定開到的是桌面 shell。
+fn is_confirmed_shell(
+    opened: u32,
+    shell_now: Option<u32>,
+    shell_session: u32,
+    own_session: u32,
+) -> bool {
+    shell_now == Some(opened) && shell_session == own_session
 }
 
 fn launch_with_token_of(source: &Process, exe: &Path, args: &[&str]) -> Result<(), LaunchError> {
@@ -233,6 +254,14 @@ mod tests {
         }
         let long = format!(r"C:\{}\rustdesk.exe", "a".repeat(MAX_COMMAND_LINE));
         assert!(command_line(Path::new(&long), &[]).is_err());
+    }
+
+    #[test]
+    fn shell_must_still_own_the_pid_and_share_the_session() {
+        assert!(is_confirmed_shell(8, Some(8), 1, 1));
+        assert!(!is_confirmed_shell(8, Some(12), 1, 1)); // 檔案總管重新啟動，PID 已不同
+        assert!(!is_confirmed_shell(8, None, 1, 1)); // shell 視窗已消失
+        assert!(!is_confirmed_shell(8, Some(8), 2, 1)); // 別的登入工作階段
     }
 
     /// 不能降權時一定失敗，而且什麼都沒有啟動：
