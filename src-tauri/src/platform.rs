@@ -11,6 +11,9 @@ use std::process::Command;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
+// 除了讀取 /proc 的部分，所有平台都編譯以便測試；實際只在 Linux 使用
+#[cfg_attr(any(windows, target_os = "macos"), allow(dead_code))]
+mod linuxgui;
 pub mod securefs;
 
 pub const CONFIG_NAME: &str = "RustDesk2.toml";
@@ -202,7 +205,7 @@ const STOP_TIMEOUT: Duration = Duration::from_secs(8);
 const STOP_POLL: Duration = Duration::from_millis(200);
 
 /// 解析 `pgrep -xa` 的輸出為 (pid, 命令列)，排除 --service / --server 背景行程。
-#[cfg_attr(windows, allow(dead_code))] // Windows 以 PowerShell 查詢，不經過這裡；保留讓所有平台都能測試
+#[cfg_attr(any(windows, target_os = "macos"), allow(dead_code))] // 只在 Linux 使用；保留讓所有平台都能測試
 fn parse_gui_processes(pgrep_output: &str) -> Vec<(String, String)> {
     pgrep_output
         .lines()
@@ -218,7 +221,7 @@ fn parse_gui_processes(pgrep_output: &str) -> Vec<(String, String)> {
 /// 解析 macOS `ps -axo pid=,command=` 的輸出：只取執行檔名剛好是 `exe_name` 的行程，
 /// 並排除 --service / --server。macOS 的 `pgrep -a` 不會輸出命令列（意思是「含祖先行程」），
 /// 所以不能沿用 Linux 的 `pgrep -xa`。
-#[cfg_attr(windows, allow(dead_code))]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn parse_ps_gui_processes(ps_output: &str, exe_name: &str) -> Vec<(String, String)> {
     ps_output
         .lines()
@@ -280,24 +283,30 @@ fn running_gui() -> Result<Vec<String>, String> {
 
 #[cfg(not(windows))]
 fn running_gui() -> Result<Vec<String>, String> {
-    if cfg!(target_os = "macos") {
-        let out = command("ps")
-            .args(["-axo", "pid=,command="])
-            .output()
-            .map_err(|e| e.to_string())?;
-        if !out.status.success() {
-            return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
-        }
-        return Ok(
-            parse_ps_gui_processes(&String::from_utf8_lossy(&out.stdout), "RustDesk")
-                .into_iter()
-                .map(|(_, cmd)| cmd)
-                .collect(),
-        );
+    Ok(gui_processes()?.into_iter().map(|(_, cmd)| cmd).collect())
+}
+
+/// 執行中的 GUI 行程（pid、命令列）。
+#[cfg(target_os = "macos")]
+fn gui_processes() -> Result<Vec<(String, String)>, String> {
+    let out = command("ps")
+        .args(["-axo", "pid=,command="])
+        .output()
+        .map_err(|e| e.to_string())?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
     }
-    let name = "rustdesk";
+    Ok(parse_ps_gui_processes(
+        &String::from_utf8_lossy(&out.stdout),
+        "RustDesk",
+    ))
+}
+
+/// 執行中的 GUI 行程（pid、可用來重新啟動的命令列）。
+#[cfg(all(not(windows), not(target_os = "macos")))]
+fn gui_processes() -> Result<Vec<(String, String)>, String> {
     let out = command("pgrep")
-        .args(["-xa", name])
+        .args(["-xa", "rustdesk"])
         .output()
         .map_err(|e| e.to_string())?;
     // pgrep 找不到行程時結束碼為 1（stdout 為空），屬於正常；其他結束碼才是查詢失敗
@@ -306,7 +315,10 @@ fn running_gui() -> Result<Vec<String>, String> {
     }
     Ok(parse_gui_processes(&String::from_utf8_lossy(&out.stdout))
         .into_iter()
-        .map(|(_, cmd)| cmd)
+        .map(|(pid, cmd)| {
+            let cmd = linuxgui::resolve_command_line(&pid, cmd);
+            (pid, cmd)
+        })
         .collect())
 }
 
@@ -388,18 +400,10 @@ fn request_gui_stop() -> Result<Vec<String>, (Vec<String>, String)> {
 
 #[cfg(all(not(windows), not(target_os = "macos")))]
 fn request_gui_stop() -> Result<Vec<String>, (Vec<String>, String)> {
-    let out = command("pgrep")
-        .args(["-xa", "rustdesk"])
-        .output()
-        .map_err(|e| (vec![], e.to_string()))?;
-    if !out.status.success() && out.status.code() != Some(1) {
-        return Err((
-            vec![],
-            String::from_utf8_lossy(&out.stderr).trim().to_string(),
-        ));
-    }
+    // 啟動位置必須在關閉前查好：行程結束後 /proc 的資料與 AppImage 的掛載目錄都會消失
+    let running = gui_processes().map_err(|e| (vec![], e))?;
     let mut stopped = vec![];
-    for (pid, cmd) in parse_gui_processes(&String::from_utf8_lossy(&out.stdout)) {
+    for (pid, cmd) in running {
         let status = command("kill")
             .arg(&pid)
             .status()
@@ -455,11 +459,10 @@ pub fn start_gui(stopped: &[String]) -> Result<(), String> {
             .then_some(())
             .ok_or_else(|| format!("open {status}"))
     } else {
-        let mut c = command("rustdesk");
-        if tray {
-            c.arg("--tray");
-        }
-        c.spawn().map(|_| ()).map_err(|e| e.to_string())
+        linuxgui::start(
+            stopped.iter().filter_map(|c| exe_from_command_line(c)),
+            tray,
+        )
     }
 }
 
@@ -1157,6 +1160,71 @@ mod elevate_tests {
         if cfg!(all(unix, not(target_os = "macos"))) {
             assert!(service_config_dir().starts_with(LINUX_ROOT_HOME));
         }
+    }
+}
+
+/// 以假的 rustdesk 行程驗證 Linux 的關閉與重新啟動。會關閉執行測試者自己的 RustDesk，
+/// 因此預設不執行；請在容器或沒有開著 RustDesk 的環境以 `--ignored` 執行。
+#[cfg(all(test, unix, not(target_os = "macos")))]
+mod linux_gui_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::Path;
+
+    /// 名稱為 rustdesk、會一直執行的假行程；由獨立的執行緒回收，不會變成殭屍行程。
+    fn spawn_fake(dir: &Path, configure: impl FnOnce(&mut Command)) -> u32 {
+        std::fs::create_dir_all(dir).unwrap();
+        let exe = dir.join("rustdesk");
+        std::fs::copy("/bin/sleep", &exe).unwrap();
+        let mut c = Command::new(exe);
+        c.arg("60");
+        configure(&mut c);
+        let mut child = c.spawn().unwrap();
+        let pid = child.id();
+        std::thread::spawn(move || child.wait());
+        pid
+    }
+
+    fn wait_until(what: &str, done: impl Fn() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !done() {
+            assert!(Instant::now() < deadline, "逾時：{what}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn appimage_is_restarted_from_the_image_and_can_be_switched_again() {
+        let root = env::temp_dir().join(format!("rdswitch-gui-{}", std::process::id()));
+        let mount = root.join("mount");
+        let image = root.join("My Apps").join("rustdesk.AppImage");
+        let marker = root.join("started");
+        std::fs::create_dir_all(image.parent().unwrap()).unwrap();
+        std::fs::write(
+            &image,
+            format!("#!/bin/sh\necho \"run $*\" >> '{}'\n", marker.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&image, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        spawn_fake(&mount.join("usr/bin"), |c| {
+            c.env("APPDIR", &mount).env("APPIMAGE", &image);
+        });
+        wait_until("假的 GUI 啟動", || running_gui().unwrap().len() == 1);
+
+        let stopped = stop_gui().unwrap();
+        std::fs::remove_dir_all(&mount).unwrap(); // AppImage 結束後掛載目錄就消失
+        start_gui(&stopped).unwrap();
+        wait_until("由 AppImage 重新啟動", || {
+            std::fs::read_to_string(&marker).is_ok_and(|s| s == "run \n")
+        });
+        // 重新啟動的行程結束後不可留下殭屍行程，否則下次切換會逾時
+        wait_until("重新啟動的行程被回收", || {
+            running_gui().unwrap().is_empty()
+        });
+        assert!(stop_gui().unwrap().is_empty());
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }
 
