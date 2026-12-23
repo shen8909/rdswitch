@@ -26,16 +26,32 @@ jobs:
           - os: ubuntu-22.04
             args: ""
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 60 # 正常約 10 分鐘；卡住時不要耗到 GitHub 預設的 6 小時
     steps:
+      # 沒有簽章私鑰時，打包會在編譯完才失敗，所以一開始就檢查。
+      # 只傳入「有沒有設定」，不把私鑰交給這個步驟。密碼可以是空的，不檢查。
+      - name: 檢查簽章私鑰已設定
+        shell: bash
+        env:
+          HAS_SIGNING_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY != '' }}
+        run: |
+          if [ "$HAS_SIGNING_KEY" != "true" ]; then
+            echo "::error::缺少 secret TAURI_SIGNING_PRIVATE_KEY，無法簽署更新檔。設定方式見 README 的「發佈與啟用更新」"
+            exit 1
+          fi
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false # 之後的步驟不需要 git 憑證，不留在工作目錄
 
       - name: Linux 相依套件
         if: matrix.os == 'ubuntu-22.04'
+        # 與 ci.yml 相同：鏡像站偶爾會卡住很久，每次連線限時並重試，整個步驟再設上限
+        timeout-minutes: 10
         run: |
-          sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf
+          apt_opts=(-o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 -o DPkg::Lock::Timeout=120)
+          sudo apt-get "${apt_opts[@]}" update
+          sudo apt-get "${apt_opts[@]}" install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf
 
       # Rust 版本由 rust-toolchain.toml 決定（與本機、CI 相同）
       - name: Rust 工具鏈

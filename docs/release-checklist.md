@@ -14,7 +14,7 @@
 
 ## 1. Windows 更新（含 TEMP 掛鉤）
 
-預發行版的建立與發佈照 README 的「預發行版與實機更新測試」。
+預發行版的建立與發佈照 README 的「預發行版與實機更新測試」。發佈前先確認草稿的 `latest.json`：`version` 是 `0.3.0-rc.1`，`platforms` 同時有 `windows-x86_64`、`linux-x86_64-deb`、`linux-x86_64-rpm`、`linux-x86_64-appimage`、`darwin-aarch64`、`darwin-x86_64`。三個平台的作業各自下載、合併再上傳這個檔案，同時進行時可能互相覆蓋而缺少平台；缺少時重新執行該平台的作業。
 
 ### 1a. 由 0.2.0 升級（舊流程）
 
@@ -122,7 +122,17 @@ README 註明尚未在實體機器上測試。
 4. 重做步驟 3，在密碼視窗按取消。預期顯示「已取消授權，未做任何變更」。
 5. `systemctl stop rustdesk` 後切換。預期說明服務沒有執行並拒絕，不跳出密碼視窗。再啟動服務後切換，密碼視窗出現時停止服務，再輸入密碼：預期同樣拒絕，設定沒有變更。
 6. 開啟「開機自動啟動」後登出再登入。預期程式自動啟動。
-7. 照 README 的預發行版方式（打包目標改為該平台格式，清單需含該平台）驗證「立即更新」。預期版本更新、程式重新啟動、profile 仍在。
+7. 驗證「立即更新」。舊版**不可**用 `v0.2.0` 打包：更新由已安裝的舊版執行，那樣測到的是舊流程。`.deb` 與 `.rpm` 各做一次：
+   1. 在 Linux 上取出預發行版原始碼：`git clone --branch v0.3.0-rc.1 https://github.com/shen8909/rdswitch.git rdswitch-old`。
+   2. 照 1b 的步驟 1 建立設定檔（含 `"version": "0.2.9"`），放在該資料夾之外。
+   3. 在 `rdswitch-old` 執行 `npm ci --ignore-scripts`，再執行 `npx tauri build --bundles deb --config <該設定檔>`（rpm 改為 `--bundles rpm`）。
+   4. 安裝 `src-tauri/target/release/bundle/` 裡的套件並啟動，按「立即更新」。
+
+   預期：跳出系統密碼視窗；授權後版本變為 `0.3.0-rc.1`（`dpkg -s rdswitch`；`rpm -q rdswitch` 會顯示成 `0.3.0~rc.1`）、程式重新啟動、profile 仍在。在密碼視窗按取消時，版本不變。
+
+   `.AppImage` 用 `--bundles appimage` 再做一次，預期不跳出密碼視窗。
+
+   裝了預發行版 `.deb` 的電腦，之後手動改裝正式版時，`apt` 會當成降版（Debian 把 `0.3.0-rc.1` 排在 `0.3.0` 之後），要用 `sudo apt install --allow-downgrades ./<檔名>.deb`。程式內更新使用 `dpkg -i`，只會有警告；`.rpm` 沒有這個問題。
 
 ## 6. macOS
 
@@ -133,7 +143,7 @@ README 註明尚未在實體 Mac 上測試。
 3. 重設授權（`tccutil reset AppleEvents dev.rdswitch.app`）後再切換並拒絕授權。預期顯示錯誤，設定檔沒有被改寫。
 4. 已安裝服務的 RustDesk：切換。預期顯示暫不支援的說明，不要求管理員密碼。
 5. 開啟「開機自動啟動」後登出再登入。預期程式自動啟動。
-6. 照第 5 節步驟 7 驗證「立即更新」。
+6. 照第 5 節步驟 7 驗證「立即更新」，打包目標改為 `--bundles app`，安裝方式改為把產出的 `rdswitch.app` 放進「應用程式」。
 
 ## 收尾
 
