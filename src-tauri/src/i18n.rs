@@ -462,6 +462,46 @@ const TABLE: &[(&str, [&str; 4])] = &[
         "err.update_launch",
         ["無法啟動安裝程式：{err}", "Could not start the installer: {err}", "无法启动安装程序：{err}", "インストーラーを起動できませんでした：{err}"],
     ),
+    (
+        "err.update_tampered",
+        [
+            "安裝前發現更新檔與通過簽章驗證的內容不同，已中止更新，未做任何變更",
+            "The update file no longer matched the content whose signature was verified. The update was stopped; nothing was changed.",
+            "安装前发现更新文件与通过签名验证的内容不同，已中止更新，未做任何更改",
+            "インストール前に、更新ファイルが署名を検証した内容と異なることを検出しました。更新を中止し、変更は行っていません",
+        ],
+    ),
+    (
+        "err.update_no_pkexec",
+        [
+            "這個版本由系統套件（deb／rpm）安裝，更新需要系統管理員授權，但找不到 pkexec，無法自動安裝。請到 {url} 下載新版套件後自行安裝",
+            "This copy was installed from a system package (deb/rpm), so updating needs administrator authorization, but pkexec was not found. Download the new package from {url} and install it yourself.",
+            "这个版本由系统软件包（deb／rpm）安装，更新需要系统管理员授权，但找不到 pkexec，无法自动安装。请到 {url} 下载新版软件包后自行安装",
+            "このアプリはシステムパッケージ（deb／rpm）でインストールされており、更新には管理者の認証が必要ですが、pkexec が見つかりません。{url} から新しいパッケージをダウンロードしてインストールしてください",
+        ],
+    ),
+    (
+        "err.update_location",
+        [
+            "App 所在的位置無法安全地自動更新（{path}：{err}）。請到 {url} 下載新版後自行安裝",
+            "The app cannot be updated safely where it is ({path}: {err}). Download the new version from {url} and install it yourself.",
+            "App 所在的位置无法安全地自动更新（{path}：{err}）。请到 {url} 下载新版后自行安装",
+            "アプリの場所では安全に自動更新できません（{path}：{err}）。{url} から新しいバージョンをダウンロードしてインストールしてください",
+        ],
+    ),
+    (
+        "err.update_not_restored",
+        [
+            "無法放入新版，舊版也沒能放回原位。舊版保留在 {path}，請儘快移回",
+            "The new version could not be put in place and the previous one could not be put back. The previous version is kept at {path}; move it back soon.",
+            "无法放入新版，旧版也没能放回原位。旧版保留在 {path}，请尽快移回",
+            "新しいバージョンを配置できず、以前のバージョンも元に戻せませんでした。以前のバージョンは {path} にあります。早めに元の場所へ戻してください",
+        ],
+    ),
+    (
+        "update.auth_prompt",
+        ["rdswitch 要安裝更新。", "rdswitch wants to install an update.", "rdswitch 要安装更新。", "rdswitch が更新をインストールしようとしています。"],
+    ),
     ("err.empty_input", ["內容是空的", "The input is empty", "内容为空", "入力が空です"]),
     (
         "err.unrecognized",
