@@ -23,7 +23,7 @@ mod updater;
 mod validate;
 
 use cache::Cache;
-use gate::OPERATIONS;
+use gate::{Closing, OPERATIONS};
 use i18n::{tr, trf};
 use profiles::Profile;
 use serde::Serialize;
@@ -41,6 +41,9 @@ use tauri_plugin_autostart::ManagerExt as _;
 const TRAY_ID: &str = "main";
 /// 作業系統直接要求結束（例如 macOS 的 Cmd+Q）時，最多等進行中的操作多久。
 const EXIT_WAIT: Duration = Duration::from_secs(90);
+/// 從選單結束時，最多等安裝更新多久：密碼視窗的 5 分鐘，加上安裝的時間。
+/// 之後不等也安全：安裝由系統的安裝程式自行做完，見 `linuxupdate` 與 `macupdate`。
+const INSTALL_WAIT: Duration = Duration::from_secs(7 * 60);
 
 /// 要啟動外部程式才能得知的狀態。查詢可能要數秒，不可在主執行緒進行。
 #[derive(Clone)]
@@ -334,11 +337,12 @@ fn quit(app: &AppHandle) {
         toast(app, true, tr("toast.quit_waiting"));
     }
     let app = app.clone();
-    std::thread::spawn(move || {
-        if OPERATIONS.close() {
+    std::thread::spawn(move || match OPERATIONS.close(INSTALL_WAIT) {
+        Closing::Closed => app.exit(0),
+        Closing::Failed => logging::warn("app", "等待期間有操作失敗，取消結束以顯示錯誤"),
+        Closing::Abandoned => {
+            logging::warn("app", "安裝更新太久沒有完成，不再等待；安裝程式會自行做完");
             app.exit(0);
-        } else {
-            logging::warn("app", "等待期間有操作失敗，取消結束以顯示錯誤");
         }
     });
 }

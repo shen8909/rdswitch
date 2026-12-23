@@ -1194,6 +1194,7 @@ fn root_step_error(e: rootstep::RootStepError) -> String {
     use rootstep::RootStepError as E;
     match e {
         E::Cancelled => tr("err.elevate_cancelled"),
+        E::TimedOut => tr("err.update_auth_timeout"),
         E::Tampered => tr("err.update_tampered"),
         E::Start(e) => trf("err.update_launch", &[("err", &e.to_string())]),
         E::Failed { status, stderr } => trf(
@@ -1218,7 +1219,10 @@ pub fn ensure_update_supported(download_page: &str) -> Result<(), String> {
 #[cfg(all(unix, not(target_os = "macos")))]
 pub fn install_update_package(data: &[u8]) -> Option<Result<(), String>> {
     let package = linuxupdate::Package::current()?;
-    Some(linuxupdate::install(package, data, PKEXEC, SH).map_err(root_step_error))
+    Some(
+        linuxupdate::install(package, data, PKEXEC, SH, AUTHORIZATION_LIMIT)
+            .map_err(root_step_error),
+    )
 }
 
 /// 以已驗證簽章的 .app.tar.gz 替換執行中的 App；需要授權時由 root 核對並安裝。

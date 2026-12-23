@@ -6,6 +6,7 @@
 //!
 //! 不能「先檢查權限，可寫才交給外掛」：檢查之後權限或旗標可以再被改掉，外掛就會走回它的授權步驟。
 
+use super::bounded;
 use super::rootstep::{self, Fingerprint, RootStepError};
 use crate::elevate::{sh_quote, valid_abs_path, SAFE_PATH};
 use crate::trust::{self, NodeFacts};
@@ -14,6 +15,7 @@ use std::io::{self, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::Duration;
 
 /// root 的家目錄：只有 root 可讀寫，且與 /Applications 在同一個磁碟卷宗，能以改名的方式搬移。
 pub const ROOT_WORK: &str = "/private/var/root";
@@ -23,6 +25,8 @@ const SH: &str = "/bin/sh";
 const LOCALE: &str = "en_US.UTF-8";
 /// osascript 回報「使用者取消」的錯誤編號。
 const USER_CANCELED: i32 = -128;
+/// 以使用者身分解壓的時限；正常只要幾秒。
+const UNPACK_LIMIT: Duration = Duration::from_secs(120);
 
 /// 以參數傳入指令與提示文字，不把它們拼進 AppleScript。
 const APPLESCRIPT: [&str; 3] = [
@@ -63,7 +67,7 @@ swap() {
 if [ -L "$5" ] || [ ! -d "$5" ]; then fail 66 "not an app folder: $5"; fi
 work=$(/usr/bin/mktemp -d "$1/rdswitch-update.XXXXXXXXXX")
 trap '/bin/rm -rf "$work"' EXIT
-trap 'exit 129' HUP INT TERM
+trap 'exit 129' HUP INT TERM PIPE
 /usr/bin/head -c "$4" < "$2" > "$work/update.tar.gz"
 sum=$(/usr/bin/shasum -a 256 "$work/update.tar.gz")
 if [ "${sum%% *}" != "$3" ]; then fail 65 "checksum mismatch"; fi
@@ -133,7 +137,7 @@ pub fn install(
         .open(&package)?
         .write_all(archive)?;
     let staged = dir.join("new.app");
-    extract(&package, &staged)?;
+    extract(&package, &staged, UNPACK_LIMIT)?;
     match replace(bundle, &staged, &SYSTEM_MOVES) {
         Ok(()) => {
             // 讓 Finder 與 LaunchServices 重新讀取 App；失敗不影響更新
@@ -165,16 +169,17 @@ fn staging_dir(bundle: &Path, temp: &Path) -> io::Result<tempfile::TempDir> {
 }
 
 /// 以使用者身分解壓到新建立的 `dest`，去掉壓縮檔裡最外層的資料夾名稱。
-fn extract(package: &Path, dest: &Path) -> io::Result<()> {
+/// 只寫入暫存資料夾，逾時中止不影響現有的 App。
+fn extract(package: &Path, dest: &Path, limit: Duration) -> io::Result<()> {
     fs::create_dir(dest)?;
-    let out = Command::new(SH)
+    let mut unpack = Command::new(SH);
+    unpack
         .env_clear()
         .env("PATH", SAFE_PATH)
         .env("LC_ALL", LOCALE)
         .args(["-c", UNPACK, "rdswitch-unpack"])
-        .args([package, dest])
-        .stdin(Stdio::null())
-        .output()?;
+        .args([package, dest]);
+    let out = bounded::output(&mut unpack, limit).map_err(|e| io::Error::other(e.to_string()))?;
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
         return Err(io::Error::other(format!("tar: {stderr}")));
@@ -284,6 +289,10 @@ fn swap(_a: &Path, _b: &Path) -> io::Result<()> {
 ///
 /// App 的上層必須全部由 root 控制（只另外允許 admin 群組可寫）；否則一般使用者能在
 /// 授權後改變路徑指向的位置。
+///
+/// 刻意不設時限：osascript 一直屬於使用者，隨時結束得了，但結束它不保證 root 腳本也停止，
+/// 會變成一邊回報「已取消」、一邊仍在安裝。授權視窗由使用者自行取消；腳本以一次對調替換 App，
+/// 本程式不再等待而結束時，也不會留下只裝了一半的 App。
 pub fn install_as_root(
     bundle: &Path,
     package: &Path,
@@ -440,6 +449,20 @@ mod tests {
         let (head, rest) = SCRIPT.split_once("swap() {\n").unwrap();
         let (_, tail) = rest.split_once("\n}\n").unwrap();
         format!("{head}swap() {{\n{body}\n}}\n{tail}")
+    }
+
+    /// 解壓卡住時要在時限內放棄，而且只動到暫存資料夾。
+    #[test]
+    fn a_hung_extraction_is_abandoned() {
+        let s = Sandbox::new();
+        let fifo = s.path("temp/update.tar.gz");
+        let made = Command::new("mkfifo").arg(&fifo).status().unwrap();
+        assert!(made.success());
+        let e = extract(&fifo, &s.path("temp/new.app"), Duration::from_millis(300)).unwrap_err();
+        // 開啟再關閉另一端，讓留下的 tar 讀到結尾而自行結束
+        drop(fs::OpenOptions::new().read(true).write(true).open(&fifo));
+        assert_eq!(e.to_string(), crate::i18n::tr("err.command_timeout"));
+        assert_eq!(s.version(), "old");
     }
 
     struct Sandbox {

@@ -5,6 +5,7 @@
 //! 雜湊由本程式從「已通過簽章驗證、還在記憶體裡的內容」算出，放在提權指令的參數裡；
 //! 授權之後就無法再改變。
 
+use super::bounded::RunError;
 use sha2::{Digest, Sha256};
 use std::io;
 use std::process::Output;
@@ -36,6 +37,8 @@ impl Fingerprint {
 pub enum RootStepError {
     /// 使用者沒有授權。
     Cancelled,
+    /// 使用者遲遲沒有授權，已取消；提權腳本沒有開始。
+    TimedOut,
     /// root 收到的內容與已驗證簽章的內容不同。
     Tampered,
     /// 授權程式（pkexec、osascript）無法啟動。
@@ -44,6 +47,21 @@ pub enum RootStepError {
         status: String,
         stderr: String,
     },
+}
+
+/// 執行授權程式的結果；有結束狀態時一律交給 `check` 判斷，錯誤只剩「沒有開始」的情況。
+pub fn finished(result: Result<Output, RunError>) -> Result<Output, RootStepError> {
+    match result {
+        Ok(out) => Ok(out),
+        // 只缺說明文字，成敗仍以結束碼為準
+        Err(RunError::OutputHeld(status)) => Ok(Output {
+            status,
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+        }),
+        Err(RunError::TimedOut) => Err(RootStepError::TimedOut),
+        Err(RunError::Io(e)) => Err(RootStepError::Start(e)),
+    }
 }
 
 /// 由授權程式的結果判斷。`code` 是提權腳本的結束碼，`cancelled` 是「使用者沒有授權」。
@@ -84,6 +102,21 @@ mod tests {
         );
         assert_eq!(f.len, 3);
         assert_ne!(f, Fingerprint::of(b"abd"));
+    }
+
+    /// 只有逾時能說「沒有開始」；已經結束的步驟要依結束碼判斷，不可當成沒有執行。
+    #[test]
+    fn a_finished_step_is_judged_by_its_exit_code() {
+        let held = |code: i32| finished(Err(RunError::OutputHeld(output(code, "").status)));
+        assert!(check(&held(0).unwrap(), Some(0), false).is_ok());
+        assert!(matches!(
+            check(&held(2).unwrap(), Some(2), false),
+            Err(RootStepError::Failed { .. })
+        ));
+        assert!(matches!(
+            finished(Err(RunError::TimedOut)),
+            Err(RootStepError::TimedOut)
+        ));
     }
 
     #[test]

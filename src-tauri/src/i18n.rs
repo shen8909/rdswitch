@@ -306,6 +306,10 @@ const TABLE: &[(&str, [&str; 4])] = &[
         ["等待授權逾時，已取消切換，未做任何變更", "Timed out waiting for authorization; the switch was cancelled and nothing was changed", "等待授权超时，已取消切换，未做任何更改", "認証の待機がタイムアウトしたため、切り替えを中止しました。変更は行われていません"],
     ),
     (
+        "err.update_auth_timeout",
+        ["等待授權逾時，已取消更新，未做任何變更", "Timed out waiting for authorization; the update was cancelled and nothing was changed", "等待授权超时，已取消更新，未做任何更改", "認証の待機がタイムアウトしたため、更新を中止しました。変更は行われていません"],
+    ),
+    (
         "err.elevate_unknown",
         ["切換失敗，而且無法確認設定是否已還原，請查看目前使用的伺服器，必要時再切換一次", "The switch failed, and it could not be confirmed whether the settings were restored. Check the current server and switch again if needed.", "切换失败，而且无法确认设置是否已还原，请查看当前使用的服务器，必要时再切换一次", "切り替えに失敗し、設定が元に戻ったか確認できませんでした。現在のサーバーを確認し、必要であればもう一度切り替えてください"],
     ),
@@ -577,6 +581,7 @@ mod tests {
             "err.unprotected_exe",
             "err.elevate_timeout",
             "err.elevate_unknown",
+            "err.update_auth_timeout",
             "trust.not_local",
             "trust.redirected",
             "trust.wrong_type",

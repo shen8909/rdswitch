@@ -5,7 +5,7 @@
 
 use crate::i18n::tr;
 use std::fmt;
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::process::{Child, Command, ExitStatus, Output, Stdio};
 use std::sync::mpsc::{channel, Receiver};
 use std::thread;
@@ -65,12 +65,38 @@ impl Supervised for Child {
 /// 只結束指令本身，不結束它另外啟動的行程。那些行程若仍占用輸出就回傳 `OutputHeld`，
 /// 不把可能不完整的輸出當成結果。
 pub fn output(command: &mut Command, limit: Duration) -> Result<Output, RunError> {
+    run(command, None, limit)
+}
+
+/// 與 `output` 相同，並把 `input` 寫到標準輸入。
+#[cfg(any(test, all(unix, not(target_os = "macos"))))]
+pub fn output_with_input(
+    command: &mut Command,
+    input: Vec<u8>,
+    limit: Duration,
+) -> Result<Output, RunError> {
+    run(command, Some(input), limit)
+}
+
+fn run(command: &mut Command, input: Option<Vec<u8>>, limit: Duration) -> Result<Output, RunError> {
     let deadline = Instant::now() + limit;
     let mut child = command
-        .stdin(Stdio::null())
+        .stdin(if input.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
+    if let Some((mut pipe, data)) = child.stdin.take().zip(input) {
+        thread::spawn(move || {
+            // 指令沒讀完就結束（例如沒有取得授權）是正常的，結果以結束碼為準
+            if let Err(e) = pipe.write_all(&data) {
+                crate::logging::warn("platform", &format!("指令沒有收下全部的輸入：{e}"));
+            }
+        });
+    }
     // 邊執行邊讀，否則輸出超過管線容量時指令會停住
     let stdout = drain(child.stdout.take());
     let stderr = drain(child.stderr.take());
@@ -228,6 +254,20 @@ mod tests {
             "{result:?}"
         );
         assert!(started.elapsed() < Duration::from_secs(15));
+    }
+
+    /// 指令不讀輸入時，寫入會停在管線容量；時限仍要有效。
+    #[test]
+    fn unread_input_does_not_block_the_limit() {
+        let big = vec![b'x'; 3_000_000];
+        let mut hung = super::super::command(pick("ping.exe", "sleep"));
+        hung.args(pick("-n 60 127.0.0.1", "60").split(' '));
+        let started = Instant::now();
+        assert!(matches!(
+            output_with_input(&mut hung, big, SHORT),
+            Err(RunError::TimedOut)
+        ));
+        assert!(started.elapsed() < LONG, "{:?}", started.elapsed());
     }
 
     #[test]

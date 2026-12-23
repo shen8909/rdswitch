@@ -7,10 +7,12 @@
 //! 這裡的程式一律用絕對路徑；內容從標準輸入交給 root，root 只安裝核對過的那一份。
 //! 沒有 pkexec 或授權失敗就中止，不會像外掛那樣改用 zenity/kdialog/sudo 自己收密碼。
 
+use super::bounded;
 use super::rootstep::{self, Fingerprint, RootStepError};
 use crate::elevate;
-use std::io::{self, Write};
-use std::process::{Command, Output, Stdio};
+use std::io;
+use std::process::Command;
+use std::time::Duration;
 use tauri::utils::config::BundleType;
 
 /// 只有 root 可寫、重新開機就清空的位置。
@@ -20,20 +22,24 @@ const WORK_ROOT: &str = "/run";
 /// `$1` 暫存區的上層、`$2` SHA-256、`$3` 位元組數、`$4` 安裝程式、`$5` 安裝程式的參數。
 ///
 /// 收到訊號時改為正常結束，才會執行清除；正在安裝時會等安裝程式做完。
+/// 安裝程式的訊息先寫到暫存檔：本程式若在途中結束，直接寫到管線會讓安裝程式被 SIGPIPE 中斷，
+/// 留下只裝了一半的套件。
 const SCRIPT: &str = r#"set -eu
 PATH=/usr/bin:/bin:/usr/sbin:/sbin; export PATH
 umask 022
 cd /
 work=$(/bin/mktemp -d "$1/rdswitch-update.XXXXXXXXXX")
 trap '/bin/rm -rf "$work"' EXIT
-trap 'exit 129' HUP INT TERM
+trap 'exit 129' HUP INT TERM PIPE
 /usr/bin/head -c "$3" > "$work/package"
 sum=$(/usr/bin/sha256sum "$work/package")
 if [ "${sum%% *}" != "$2" ]; then
   echo "rdswitch: checksum mismatch" >&2
   exit 65
 fi
-"$4" "$5" "$work/package" < /dev/null
+if "$4" "$5" "$work/package" < /dev/null > /dev/null 2> "$work/log"; then exit 0; else code=$?; fi
+/bin/cat "$work/log" >&2
+exit "$code"
 "#;
 
 /// 套件格式。
@@ -75,7 +81,17 @@ impl Package {
 }
 
 /// 以 root 安裝已通過簽章驗證的套件。`pkexec`、`sh` 必須是絕對路徑。
-pub fn install(package: Package, data: &[u8], pkexec: &str, sh: &str) -> Result<(), RootStepError> {
+///
+/// `limit` 只限制等待授權的時間：授權之前 pkexec 仍屬於使用者，逾時可以結束它，腳本還沒開始；
+/// 授權之後它屬於 root，本程式結束不了，會等它做完。dpkg/rpm 途中中斷會留下只裝了一半的套件，
+/// 因此刻意不另設時限。
+pub fn install(
+    package: Package,
+    data: &[u8],
+    pkexec: &str,
+    sh: &str,
+    limit: Duration,
+) -> Result<(), RootStepError> {
     if !package.matches(data) {
         return Err(RootStepError::Start(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -85,7 +101,15 @@ pub fn install(package: Package, data: &[u8], pkexec: &str, sh: &str) -> Result<
     let mut c = Command::new(pkexec);
     c.arg(sh);
     let (tool, flag) = package.installer();
-    run(c, WORK_ROOT, tool, flag, &Fingerprint::of(data), data)
+    run(
+        c,
+        WORK_ROOT,
+        tool,
+        flag,
+        &Fingerprint::of(data),
+        data,
+        limit,
+    )
 }
 
 /// 執行腳本並把內容寫到它的標準輸入。`shell` 是最後會執行 sh 的指令，尚未加上參數。
@@ -96,44 +120,29 @@ fn run(
     flag: &str,
     expected: &Fingerprint,
     data: &[u8],
+    limit: Duration,
 ) -> Result<(), RootStepError> {
     shell
         .args(["-c", SCRIPT, "rdswitch-update", work_root])
         .args([&expected.sha256, &expected.len.to_string()])
         .args([tool, flag]);
-    let out = feed(shell, data).map_err(RootStepError::Start)?;
+    let out = rootstep::finished(bounded::output_with_input(&mut shell, data.to_vec(), limit))?;
     let code = out.status.code();
     rootstep::check(&out, code, elevate::is_cancelled(code))
-}
-
-fn feed(mut c: Command, data: &[u8]) -> io::Result<Output> {
-    let mut child = c
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()?;
-    let stdin = child.stdin.take();
-    std::thread::scope(|s| {
-        s.spawn(move || {
-            // 對方提早結束（沒有授權、核對失敗）時寫不完是正常的，結果以結束碼為準；
-            // 其他原因造成內容不完整時，root 核對不會通過
-            if let Some(Err(e)) = stdin.map(|mut w| w.write_all(data)) {
-                crate::logging::warn("updater", &format!("套件內容沒有全部送出：{e}"));
-            }
-        });
-        child.wait_with_output()
-    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::fs;
+    use std::io::Write;
     use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
+    use std::process::Stdio;
 
     const DEB: &[u8] = b"!<arch>\nverified package";
     const SH: &str = "/bin/sh";
+    const LIMIT: Duration = Duration::from_secs(60);
 
     /// 假的安裝程式：記下參數並複製收到的套件。
     struct Sandbox {
@@ -172,6 +181,7 @@ mod tests {
                 "-i",
                 expected,
                 data,
+                LIMIT,
             );
             // 不論成敗都不留下暫存區
             assert_eq!(fs::read_dir(self.path("work root")).unwrap().count(), 0);
@@ -249,7 +259,7 @@ mod tests {
         c.args(["-c", &script, "t", s.path("work root").to_str().unwrap()])
             .args([&expected.sha256, &expected.len.to_string()])
             .args([s.path("installer").to_str().unwrap(), "-i"]);
-        let out = feed(c, DEB).unwrap();
+        let out = bounded::output_with_input(&mut c, DEB.to_vec(), LIMIT).unwrap();
         assert!(out.status.success(), "{out:?}");
         for (tool, _) in [Package::Deb.installer(), Package::Rpm.installer()] {
             assert!(Path::new(tool).is_absolute());
@@ -279,6 +289,55 @@ mod tests {
         assert_eq!(r.installed, None);
     }
 
+    /// 遲遲沒有授權：取消並回報逾時，什麼都沒有安裝。
+    #[test]
+    fn an_unanswered_prompt_times_out_without_installing() {
+        let s = Sandbox::new();
+        let waiting = s.path("waiting");
+        fs::write(&waiting, "#!/bin/sh\nexec /bin/sleep 60\n").unwrap();
+        fs::set_permissions(&waiting, fs::Permissions::from_mode(0o755)).unwrap();
+        let r = run(
+            Command::new(&waiting),
+            s.path("work root").to_str().unwrap(),
+            s.path("installer").to_str().unwrap(),
+            "-i",
+            &Fingerprint::of(DEB),
+            DEB,
+            Duration::from_millis(300),
+        );
+        assert!(matches!(r, Err(RootStepError::TimedOut)), "{r:?}");
+        assert!(!s.path("installed").exists());
+    }
+
+    /// 本程式在安裝途中結束（輸出的另一端已關閉）：安裝程式仍要做完，也不留下暫存區。
+    #[test]
+    fn the_installation_survives_the_app_exiting() {
+        let s = Sandbox::new();
+        let done = s.path("done");
+        s.tool(
+            "installer",
+            &format!(
+                "/bin/sleep 1; echo out; echo err >&2; /bin/echo more >&2; : > '{}'; exit 2",
+                done.display()
+            ),
+        );
+        let expected = Fingerprint::of(DEB);
+        let mut child = Command::new(SH)
+            .args(["-c", SCRIPT, "t", s.path("work root").to_str().unwrap()])
+            .args([&expected.sha256, &expected.len.to_string()])
+            .args([s.path("installer").to_str().unwrap(), "-i"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(DEB).unwrap();
+        drop((child.stdout.take(), child.stderr.take()));
+        assert!(!child.wait().unwrap().success());
+        assert!(done.exists(), "安裝程式被中斷");
+        assert_eq!(fs::read_dir(s.path("work root")).unwrap().count(), 0);
+    }
+
     #[test]
     fn wrong_formats_and_a_missing_pkexec_stop_before_anything_runs() {
         for (package, data) in [
@@ -287,13 +346,13 @@ mod tests {
             (Package::Rpm, DEB),
             (Package::Rpm, b""),
         ] {
-            let r = install(package, data, "/nonexistent/pkexec", SH);
+            let r = install(package, data, "/nonexistent/pkexec", SH, LIMIT);
             assert!(
                 matches!(&r, Err(RootStepError::Start(e)) if e.kind() == io::ErrorKind::InvalidData),
                 "{r:?}"
             );
         }
-        let r = install(Package::Deb, DEB, "/nonexistent/pkexec", SH);
+        let r = install(Package::Deb, DEB, "/nonexistent/pkexec", SH, LIMIT);
         assert!(
             matches!(&r, Err(RootStepError::Start(e)) if e.kind() == io::ErrorKind::NotFound),
             "{r:?}"
@@ -325,6 +384,6 @@ mod tests {
             other => panic!("不支援的套件：{other:?}"),
         };
         let data = fs::read(&path).unwrap();
-        install(package, &data, "/usr/bin/pkexec", SH).unwrap();
+        install(package, &data, "/usr/bin/pkexec", SH, LIMIT).unwrap();
     }
 }
