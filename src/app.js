@@ -126,7 +126,7 @@ function row(p) {
       <div class="srv" title="${esc(srv)}">${esc(srv)}</div>
     </div>
     ${stHtml(p.server)}
-    ${on ? `<span class="pill act">${esc(t("row.in_use"))}</span>` : `<button class="btn act" data-act="use"${switching !== null || state.switch_blocked ? ' aria-disabled="true"' : ""}aria-label="${esc(t("row.switch_to", { name: p.name }))}">${esc(t("row.switch"))}</button>`}
+    ${on ? `<span class="pill act">${esc(t("row.in_use"))}</span>` : `<button class="btn act" data-act="use"${switching !== null || state.switch_blocked ? ' aria-disabled="true"' : ""} aria-label="${esc(t("row.switch_to", { name: p.name }))}">${esc(t("row.switch"))}</button>`}
     ${p.builtin ? '<span class="more-ph"></span>' : `<button class="more" data-act="more" aria-haspopup="menu" aria-expanded="false" aria-label="${esc(t("row.more", { name: p.name }))}">${ICON.dots}</button>`}
   </li>`;
 }

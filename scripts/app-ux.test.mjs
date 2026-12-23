@@ -261,6 +261,19 @@ test("帳號不同：說明原因、停用切換，按了也不會送出指令",
   assert.ok(!app.$("groups").innerHTML.includes("aria-disabled"));
 });
 
+test("清單的 HTML 標籤，屬性之間都有空白", async () => {
+  const app = await boot();
+  const lists = [app.$("groups").innerHTML];
+  await app.setState(otherAccount);
+  lists.push(app.$("groups").innerHTML);
+  for (const html of lists) {
+    const tags = html.match(/<[a-z][^>]*>/g);
+    assert.ok(tags.some((tag) => tag.includes('data-act="use"')));
+    // 引號結束後只能接空白、「/」或「>」；瀏覽器會容忍缺少的空白，但那不是有效的 HTML
+    for (const tag of tags) assert.match(tag, /^<[a-z][\w-]*(\s+[\w-]+(="[^"]*")?)*\s*\/?>$/, tag);
+  }
+});
+
 test("無法得知目前的設定時，不顯示成官方預設或自訂伺服器", async () => {
   const app = await boot();
   await app.setState(otherAccount);
