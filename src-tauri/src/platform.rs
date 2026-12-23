@@ -36,6 +36,8 @@ mod winadminfile;
 #[cfg(windows)]
 mod winexetrust;
 #[cfg(windows)]
+mod wininstall;
+#[cfg(windows)]
 mod winlaunch;
 #[cfg(windows)]
 mod winproc;
@@ -341,6 +343,14 @@ pub fn elevation() -> Elevation {
         // SAFETY: geteuid 不接受參數、不會失敗，也沒有副作用。
         Elevation::from_query(Ok(unsafe { libc::geteuid() } == 0))
     }
+}
+
+/// Windows：本程式的安裝位置可能被非系統管理員更改時，說明原因並結束程式（見 `wininstall`）。
+/// 其他平台平常不以 root 執行，不檢查。`download_page`：說明中附上的下載網址，沒有時是空字串。
+#[cfg_attr(not(windows), allow(unused_variables))]
+pub fn refuse_unsafe_install(download_page: &str) {
+    #[cfg(windows)]
+    wininstall::enforce(download_page);
 }
 
 /// RustDesk 在 Windows 的實際安裝路徑：優先讀服務登錄的 ImagePath（使用者可能裝在 D: 等非預設位置）。
@@ -827,12 +837,12 @@ fn locate_windows_rustdesk() -> Result<PathBuf, String> {
         .ok_or_else(|| tr("err.no_exe"))
 }
 
-/// 拒絕執行的說明：哪一層資料夾或檔案有問題、原因，以及使用者可以怎麼處理。
+/// 某個位置不可信的原因，用於畫面上的說明。
 #[cfg(windows)]
-fn unprotected_exe_message(u: &winexetrust::Untrusted) -> String {
+fn trust_reason(reason: &winexetrust::Reason) -> String {
     use winacl::Violation;
     use winexetrust::Reason;
-    let reason = match &u.reason {
+    match reason {
         Reason::NotLocalPath => tr("trust.not_local"),
         Reason::Redirected => tr("trust.redirected"),
         Reason::WrongType => tr("trust.wrong_type"),
@@ -842,7 +852,13 @@ fn unprotected_exe_message(u: &winexetrust::Untrusted) -> String {
         Reason::Acl(Violation::NoAcl) => tr("trust.no_acl"),
         Reason::Acl(Violation::UnknownEntry) => tr("trust.unknown_entry"),
         Reason::Unreadable(e) => trf("trust.unreadable", &[("err", &e.to_string())]),
-    };
+    }
+}
+
+/// 拒絕執行的說明：哪一層資料夾或檔案有問題、原因，以及使用者可以怎麼處理。
+#[cfg(windows)]
+fn unprotected_exe_message(u: &winexetrust::Untrusted) -> String {
+    let reason = trust_reason(&u.reason);
     trf(
         "err.unprotected_exe",
         &[("path", &u.path.display().to_string()), ("reason", &reason)],

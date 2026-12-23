@@ -643,6 +643,9 @@ pub fn run() {
     i18n::set(i18n::resolve(
         &settings::load().unwrap_or_default().language,
     ));
+    let context = tauri::generate_context!();
+    // 必須在建立視窗、載入 WebView 等其他動作之前；只有說明要用的語言與內嵌設定先準備好
+    platform::refuse_unsafe_install(updater::manual_page_in(context.config()));
     // single-instance 必須最先註冊：再次啟動時直接叫出既有視窗
     #[allow(unused_mut)] // Windows 不註冊 autostart plugin，不會重新指派
     let mut builder = tauri::Builder::default()
@@ -712,7 +715,7 @@ pub fn run() {
             }
             Ok(())
         })
-        .build(tauri::generate_context!())
+        .build(context)
         .expect("error while running tauri application")
         .run(|_, event| {
             // 不經過選單的結束方式無法取消，只能在離開前等待；從選單結束時閘門已經關閉，不會等待

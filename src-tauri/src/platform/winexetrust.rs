@@ -22,6 +22,7 @@ use std::fmt;
 use std::fs::{self, File};
 use std::io;
 use std::path::{Component, Path, PathBuf, Prefix};
+use windows_sys::Win32::Foundation::ERROR_SHARING_VIOLATION;
 
 /// 執行檔會載入的檔案與資料夾的數量上限。官方版本約一百個；超過就無法在合理時間內逐一確認。
 const MAX_LOADED: usize = 4_096;
@@ -40,6 +41,14 @@ impl Untrusted {
             path: path.to_path_buf(),
             reason,
         }
+    }
+
+    /// 是不是因為其他程式正在使用這個檔案才無法確認。這與權限無關，稍後可能就會恢復。
+    pub fn in_use(&self) -> bool {
+        matches!(
+            &self.reason,
+            Reason::Unreadable(e) if e.raw_os_error() == Some(ERROR_SHARING_VIOLATION.cast_signed())
+        )
     }
 }
 
@@ -148,9 +157,8 @@ fn verify_with(path: &Path, acl: AclCheck) -> Result<TrustedExe, Untrusted> {
     if !is_plain_local(path) {
         return Err(Untrusted::new(path, Reason::NotLocalPath));
     }
-    // 只展開 8.3 短檔名，不解析連結；之後每一層都會確認實際位置與這個路徑相同
-    let path = securefs::long_path(&without_verbatim_prefix(path))
-        .map_err(|e| Untrusted::new(path, Reason::Unreadable(e)))?;
+    // 之後每一層都會確認實際位置與這個路徑相同
+    let path = plain_path(path).map_err(|e| Untrusted::new(path, Reason::Unreadable(e)))?;
     let levels: Vec<&Path> = path.ancestors().collect();
     // 由根目錄往下：上層確認並鎖住之後，下一層才開啟，開到的就不會是被換過的位置
     let mut held = levels
@@ -260,9 +268,14 @@ fn open_checked(path: &Path, position: Position, acl: AclCheck) -> Result<File, 
     Ok(file)
 }
 
+/// 同一個路徑的一般形式：去掉 `\\?\`、展開 8.3 短檔名，不解析連結。路徑必須存在。
+pub fn plain_path(path: &Path) -> io::Result<PathBuf> {
+    securefs::long_path(&without_verbatim_prefix(path))
+}
+
 /// 把 `\\?\C:\…` 改寫成 `C:\…`：前者當成工作目錄時，相對路徑無法正常解析。
 /// 改寫後若指到不同的位置（例如結尾有空白的名稱），之後的位置檢查會發現並拒絕。
-fn without_verbatim_prefix(path: &Path) -> PathBuf {
+pub fn without_verbatim_prefix(path: &Path) -> PathBuf {
     let mut components = path.components();
     match components.next() {
         Some(Component::Prefix(p)) => match p.kind() {
@@ -527,10 +540,25 @@ mod tests {
         let t = Fixture::new("busy");
         let writer = fs::OpenOptions::new().write(true).open(t.exe()).unwrap();
         let e = verify_with(&t.exe(), &accept).unwrap_err();
-        assert!(matches!(e.reason, Reason::Unreadable(_)), "{e:?}");
+        assert!(e.in_use(), "{e:?}");
         assert_eq!(e.path, t.exe());
         drop(writer);
         verify_with(&t.exe(), &accept).unwrap();
+    }
+
+    /// 只有共用衝突算是使用中；其他無法確認的情況不會因為稍後再試而改變。
+    #[test]
+    fn only_a_sharing_violation_counts_as_in_use() {
+        let t = Fixture::new("not-in-use");
+        let missing = verify_with(&t.folder().join("missing.exe"), &accept).unwrap_err();
+        let refused = Untrusted::new(Path::new(EXE), Reason::Acl(Violation::NoAcl));
+        let denied = Untrusted::new(
+            Path::new(EXE),
+            Reason::Unreadable(io::Error::from_raw_os_error(5)), // ERROR_ACCESS_DENIED
+        );
+        for problem in [missing, refused, denied] {
+            assert!(!problem.in_use(), "{problem:?}");
+        }
     }
 
     #[test]
@@ -627,6 +655,13 @@ mod tests {
             assert!(!module.is_null(), "{}", io::Error::last_os_error());
             assert_ne!(FreeLibrary(module), 0);
         }
+    }
+
+    /// 本程式啟動時檢查自己：執行中的執行檔也能開啟並檢查，不會因為共用模式而失敗。
+    #[test]
+    fn a_running_executable_can_be_checked() {
+        let exe = std::env::current_exe().unwrap();
+        verify_with(&exe, &accept).unwrap();
     }
 
     /// data 裡指回自己的 junction 不可造成無限走訪，也不可跟隨。
