@@ -21,13 +21,17 @@ jobs:
   lint:
     name: 格式與靜態檢查
     runs-on: ubuntu-22.04
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Linux 相依套件
+        # 鏡像站偶爾會卡住很久：每次連線限時並重試，整個步驟再設上限，不讓作業一直掛著
+        timeout-minutes: 10
         run: |
-          sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf
+          apt_opts=(-o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 -o DPkg::Lock::Timeout=120)
+          sudo apt-get "${apt_opts[@]}" update
+          sudo apt-get "${apt_opts[@]}" install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf
 
       # Rust 版本與元件（rustfmt、clippy）由 rust-toolchain.toml 決定，本機、CI、發佈都一致
       - name: Rust 工具鏈
@@ -70,6 +74,7 @@ jobs:
     # 升級 runner 版本時名稱不變，才不會讓規則等不到回報而擋住合併。
     name: 測試（${{ matrix.label }}）
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -82,9 +87,12 @@ jobs:
 
       - name: Linux 相依套件
         if: matrix.os == 'ubuntu-22.04'
+        # 鏡像站偶爾會卡住很久：每次連線限時並重試，整個步驟再設上限，不讓作業一直掛著
+        timeout-minutes: 10
         run: |
-          sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf
+          apt_opts=(-o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 -o DPkg::Lock::Timeout=120)
+          sudo apt-get "${apt_opts[@]}" update
+          sudo apt-get "${apt_opts[@]}" install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf
 
       - name: Rust 工具鏈
         run: rustup install
@@ -93,7 +101,6 @@ jobs:
         with:
           workspaces: src-tauri
 
-      # 更新簽章的整合測試需要真實簽章過的安裝檔，標了 #[ignore]，這裡不會執行；
-      # 這裡跑的是單元測試與其餘整合測試。
+      # 包含更新簽章的整合測試：金鑰由測試在記憶體中臨時產生，不需要任何 secret。
       - name: cargo test
         run: cargo test --locked --manifest-path src-tauri/Cargo.toml
