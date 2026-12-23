@@ -635,6 +635,7 @@ fn unprotected_exe_message(u: &winexetrust::Untrusted) -> String {
         Reason::NotLocalPath => tr("trust.not_local"),
         Reason::Redirected => tr("trust.redirected"),
         Reason::WrongType => tr("trust.wrong_type"),
+        Reason::TooMany => tr("trust.too_many"),
         Reason::Acl(Violation::Owner(sid)) => trf("trust.owner", &[("sid", sid)]),
         Reason::Acl(Violation::Writable { sid, .. }) => trf("trust.writable", &[("sid", sid)]),
         Reason::Acl(Violation::NoAcl) => tr("trust.no_acl"),
@@ -1229,6 +1230,7 @@ mod exe_trust_tests {
             (Reason::NotLocalPath, ""),
             (Reason::Redirected, ""),
             (Reason::WrongType, ""),
+            (Reason::TooMany, ""),
             (Reason::Acl(Violation::Owner(sid.into())), sid),
             (
                 Reason::Acl(Violation::Writable {
@@ -1263,8 +1265,14 @@ mod exe_trust_tests {
     fn the_installed_rustdesk_is_trusted() {
         let located = locate_windows_rustdesk().unwrap();
         eprintln!("安裝位置：{}", located.display());
+        let started = Instant::now();
         let exe = rustdesk_exe().unwrap_or_else(|e| panic!("{e}"));
-        eprintln!("確認可信：{}", exe.path().display());
+        eprintln!(
+            "確認可信：{}（檢查並持有 {} 個項目，{:?}）",
+            exe.path().display(),
+            exe.inner.held_count(),
+            started.elapsed()
+        );
         assert!(exe.path().is_file());
     }
 }
