@@ -86,6 +86,7 @@ fn validate_fields(p: &Profile) -> Result<(), String> {
         };
         trf(key, &[("field", field)])
     };
+    crate::logging::secret(&p.key); // 公鑰不可出現在日誌
     validate::host_port(&p.server).map_err(|e| msg(e, "server"))?;
     validate::host_port(&p.relay).map_err(|e| msg(e, "relay"))?;
     validate::api_url(&p.api).map_err(|e| msg(e, "api"))?;
@@ -157,7 +158,7 @@ fn load_raw() -> Result<Vec<Profile>, String> {
     }
     // 相容舊格式 {名稱: {server,relay,api,key}}
     let legacy: HashMap<String, Profile> = serde_json::from_str(&raw)
-        .map_err(|e| trf("err.profiles_format", &[("err", &e.to_string())]))?;
+        .map_err(|e| format_error("err.profiles_format", "profiles.json", &e))?;
     let mut v: Vec<Profile> = legacy
         .into_iter()
         .map(|(name, p)| Profile { name, ..p })
@@ -271,8 +272,24 @@ fn parse_favorites(raw: Option<&str>) -> Result<Vec<String>, String> {
     match raw {
         None => Ok(vec![]),
         Some(s) => serde_json::from_str(s)
-            .map_err(|e| trf("err.favorites_format", &[("err", &e.to_string())])),
+            .map_err(|e| format_error("err.favorites_format", "favorites.json", &e)),
     }
+}
+
+/// 解析錯誤可能引用檔案內容：畫面照舊顯示，日誌只記行列。
+fn format_error(key: &str, file: &str, e: &serde_json::Error) -> String {
+    crate::logging::hide_message(
+        trf(key, &[("err", &e.to_string())]),
+        format!("{file} 格式錯誤（第 {} 行第 {} 欄）", e.line(), e.column()),
+    )
+}
+
+/// 讀回值不符：畫面顯示兩個伺服器位址，日誌不記。
+fn mismatch(now: &str, expected: &str) -> String {
+    crate::logging::hide_message(
+        trf("err.mismatch", &[("now", now), ("expected", expected)]),
+        "RustDesk 回報的目前伺服器與預期不符".into(),
+    )
 }
 
 /// 讀取文字檔；不存在回傳 None，其他錯誤往上傳。
@@ -308,7 +325,7 @@ fn user_config() -> PathBuf {
 
 /// 目前生效的 ID 伺服器：已安裝服務且有權限時，向執行中的 RustDesk 詢問（設定檔可能與記憶體不一致）。
 pub fn current_server() -> String {
-    if platform::service_installed() && platform::is_elevated() {
+    if platform::service_installed() && platform::elevation().allows_admin_operations() {
         if let Some(v) = platform::rustdesk_get_option("custom-rendezvous-server") {
             return v;
         }
@@ -320,14 +337,14 @@ pub fn current_server() -> String {
         .unwrap_or_default()
 }
 
-/// 備份寫入器：備份資料夾位於使用者可寫的位置，以系統管理員/root 執行時採嚴格檢查。
+/// 備份寫入器：備份資料夾位於使用者可寫的位置，以系統管理員/root 執行（或無法確定）時採嚴格檢查。
 fn with_backup_writer<T>(
     f: impl FnOnce(&backup::Writer) -> Result<T, String>,
 ) -> Result<T, String> {
     let dir = platform::app_data_dir().join("backups");
     f(&backup::Writer {
         dir: &dir,
-        strict: platform::is_elevated(),
+        strict: platform::elevation().requires_strict_checks(),
         now_secs: &backup::unix_now,
         nonce: &backup::os_random_u64,
     })
@@ -365,7 +382,7 @@ pub fn apply(p: &Profile) -> Result<(), String> {
 fn apply_via_cli(p: &Profile) -> Result<(), String> {
     // 平台不支援（macOS）時直接說明原因，不論目前是否已是管理員，都不以管理員權限執行 RustDesk
     platform::ensure_service_switch_supported()?;
-    let elevated = platform::is_elevated();
+    let elevated = platform::elevation().allows_admin_operations();
     // 不是管理員時：Linux 可在切換當下跳出系統密碼視窗；Windows 則要求以管理員啟動
     if !elevated && !platform::can_elevate_on_demand() {
         return Err(tr("err.need_admin"));
@@ -410,30 +427,28 @@ fn apply_via_cli(p: &Profile) -> Result<(), String> {
     // 讀回驗證（讀不到就略過，不誤報失敗）
     if let Some(now) = now {
         if now != p.server {
-            return Err(trf(
-                "err.mismatch",
-                &[("now", &now), ("expected", &p.server)],
-            ));
+            return Err(mismatch(&now, &p.server));
         }
     }
     Ok(())
 }
 
-/// 離開作用域時一定會重新啟動先前關閉的 GUI（含失敗的提早返回），避免使用者的 RustDesk 被關掉就不再開。
+/// 保證先前關閉的 GUI 一定會重新啟動，避免使用者的 RustDesk 被關掉就不再開。
+/// 一般流程（不論切換成功或失敗）都呼叫 `restart` 並回報結果；離開作用域時的重啟只是 panic 時的保險。
 struct GuiRestart {
-    stopped: Vec<String>,
+    stopped: Vec<platform::GuiProcess>,
     armed: bool,
 }
 
 impl GuiRestart {
-    fn new(stopped: Vec<String>) -> Self {
+    fn new(stopped: Vec<platform::GuiProcess>) -> Self {
         Self {
             stopped,
             armed: true,
         }
     }
 
-    /// 正常流程：重啟並回報結果（呼叫端要讓使用者知道有沒有成功）。
+    /// 重啟並回報結果（呼叫端要讓使用者知道有沒有成功）。
     fn restart(mut self) -> Result<(), String> {
         self.armed = false;
         platform::start_gui(&self.stopped)
@@ -444,7 +459,7 @@ impl Drop for GuiRestart {
     fn drop(&mut self) {
         if self.armed {
             if let Err(e) = platform::start_gui(&self.stopped) {
-                eprintln!("重新啟動 RustDesk 失敗：{e}");
+                crate::logging::error("profiles", &format!("重新啟動 RustDesk 失敗：{e}"));
             }
         }
     }
@@ -455,17 +470,32 @@ impl Drop for GuiRestart {
 fn apply_via_file(p: &Profile) -> Result<(), String> {
     let cfg = user_config();
     // RustDesk 結束時會回寫設定，必須先確實關閉
-    let stopped = match platform::stop_gui() {
-        Ok(s) => s,
-        Err(f) => {
-            drop(GuiRestart::new(f.stopped)); // 已被關掉的部分要還原
-            return Err(f.message);
+    let (gui, applied) = match platform::stop_gui() {
+        Ok(stopped) => {
+            let gui = GuiRestart::new(stopped);
+            let applied = write_config_file(&cfg, p, |c| backup(c, "user"));
+            (gui, applied)
         }
+        // 已被關掉的部分要還原
+        Err(f) => (GuiRestart::new(f.stopped), Err(f.message)),
     };
-    let gui = GuiRestart::new(stopped);
-    write_config_file(&cfg, p, |c| backup(c, "user"))?;
-    gui.restart()
-        .map_err(|e| trf("err.start_gui_failed", &[("err", &e)]))
+    with_restart_result(applied, gui.restart())
+}
+
+/// 合併「切換」與「重新啟動 GUI」的結果。任何一邊失敗都要讓使用者看到：
+/// 切換失敗時若 GUI 也開不回來，使用者必須知道要自行開啟。
+fn with_restart_result(
+    applied: Result<(), String>,
+    restarted: Result<(), String>,
+) -> Result<(), String> {
+    match (applied, restarted) {
+        (applied, Ok(())) => applied,
+        (Ok(()), Err(e)) => Err(trf("err.start_gui_failed", &[("err", &e)])),
+        (Err(e), Err(restart_err)) => Err(trf(
+            "err.failed_and_not_restarted",
+            &[("err", &e), ("restart_err", &restart_err)],
+        )),
+    }
 }
 
 /// 備份 -> 寫暫存檔 -> 取代 -> 讀回驗證。失敗時會清掉暫存檔。
@@ -516,10 +546,7 @@ fn verify_written(cfg: &Path, p: &Profile) -> Result<(), String> {
         .remove("custom-rendezvous-server")
         .unwrap_or_default();
     if now != p.server {
-        return Err(trf(
-            "err.mismatch",
-            &[("now", &now), ("expected", &p.server)],
-        ));
+        return Err(mismatch(&now, &p.server));
     }
     Ok(())
 }
@@ -527,6 +554,45 @@ fn verify_written(cfg: &Path, p: &Profile) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn errors_that_quote_field_values_are_logged_without_them() {
+        let logged = |e: &str| crate::logging::sanitize(&format!("profile.switch 失敗：{e}"));
+
+        // 讀回值不符
+        let dir = std::env::temp_dir().join(format!("rds-log-values-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let cfg = dir.join(CONFIG_NAME);
+        let actual = Profile {
+            server: "actual.example.com".into(),
+            ..Profile::default()
+        };
+        fs::write(&cfg, tomledit::set_options("", &actual.changes())).unwrap();
+        let expected = Profile {
+            server: "expected.example.com".into(),
+            ..Profile::default()
+        };
+        let e = verify_written(&cfg, &expected).unwrap_err();
+        assert!(e.contains("actual.example.com"), "畫面訊息不變：{e}");
+        let out = logged(&e);
+        assert!(!out.contains("actual.example.com"), "{out}");
+        assert!(!out.contains("expected.example.com"), "{out}");
+        fs::remove_dir_all(&dir).unwrap();
+
+        // serde 的錯誤會引用檔案內容
+        let e = parse_favorites(Some("[\"ok\", 98765432]")).unwrap_err();
+        assert!(e.contains("98765432"), "{e}");
+        let out = logged(&e);
+        assert!(!out.contains("98765432"), "{out}");
+        assert!(out.contains("第 1 行"), "{out}");
+
+        let serde =
+            serde_json::from_str::<HashMap<String, Profile>>(r#"{"lab":"private.example.com"}"#)
+                .unwrap_err();
+        let e = format_error("err.profiles_format", "profiles.json", &serde);
+        assert!(e.contains("private.example.com"), "{e}");
+        assert!(!logged(&e).contains("private.example.com"));
+    }
 
     fn p(name: &str, server: &str) -> Profile {
         Profile {
@@ -720,6 +786,17 @@ key = 'old'
         assert!(r.is_err());
         assert!(!cfg.with_extension("toml.tmp").exists());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn restart_failure_is_never_hidden() {
+        let err = |s: &str| Err::<(), _>(s.to_string());
+        assert_eq!(with_restart_result(Ok(()), Ok(())), Ok(()));
+        assert_eq!(with_restart_result(err("寫入"), Ok(())), err("寫入"));
+        let e = with_restart_result(Ok(()), err("降權")).unwrap_err();
+        assert!(e.contains("降權"), "{e}");
+        let e = with_restart_result(err("寫入"), err("降權")).unwrap_err();
+        assert!(e.contains("寫入") && e.contains("降權"), "{e}");
     }
 
     #[test]

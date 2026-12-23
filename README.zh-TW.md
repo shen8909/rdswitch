@@ -59,6 +59,8 @@ macOS 上若 RustDesk 已安裝為系統服務，本程式暫不支援切換，�
 
 Windows 版本帶有 `requireAdministrator` manifest，啟動時會跳 UAC。同樣的原因，「開機自動啟動」使用最高權限的排程工作（一般的 `Run` 登錄項目無法在登入時啟動需提升權限的程式）。
 
+Windows 上切換免安裝／無服務的 RustDesk 時，本程式會以**桌面使用者的一般權限**重新開啟 RustDesk，不會讓它繼承管理員權限。無法降低權限時（例如檔案總管沒有執行），本程式會顯示錯誤，不會改以管理員身分啟動，請自行開啟 RustDesk。唯一的例外是整個桌面本來就沒有一般權限可用的電腦（停用了 UAC，或以內建的 Administrator 帳號登入）：RustDesk 會以管理員權限重新開啟，與你自己點兩下開啟時相同。
+
 這個排程會在每次登入時以最高權限執行本程式，因此只有當本程式安裝在 `Program Files`（一般使用者無法替換執行檔）時才會建立。Windows 安裝檔在 0.1.3 之後的版本改為安裝到 `Program Files`（perMachine）。**若你安裝的是 0.1.3 或更早的版本**（每位使用者各自安裝在 `%LOCALAPPDATA%`），在那個位置會被拒絕開啟「開機自動啟動」：請先解除安裝舊版，再安裝新版；`%APPDATA%\rdswitch` 內的 profile 與設定會保留。
 
 切換的設定：`custom-rendezvous-server`、`relay-server`、`api-server`、`key`。每次變更前都會把原本的設定備份到本程式的資料夾。
@@ -80,6 +82,7 @@ Windows 版本帶有 `requireAdministrator` manifest，啟動時會跳 UAC。同
 
 - 啟動後幾秒、之後每 6 小時，程式會向發佈來源查詢是否有較新的版本。有的話，視窗上方會出現橫幅，顯示新版本與更新內容。**沒有你的點選就不會安裝任何東西**：選「立即更新」（下載、驗證簽章、安裝，然後程式重新啟動），或選「稍後」（收起橫幅，下次啟動才會再提醒）。
 - 每個更新都有簽章。程式只會安裝簽章與內嵌公鑰相符的更新；簽章不正確的更新會被拒絕。發佈清單本身（`latest.json`）*沒有*簽章，所以程式也要求簽章裡帶有「簽章時的版本號」（`requireSignedVersion`），並在它與清單宣告的版本不一致時拒絕更新。這能擋下偽造的清單把「很高的版本號」配上「舊版、真的有簽章但已過時」的安裝檔。
+- 在 Windows，通過驗證的安裝檔會放在只有系統管理員可寫入的 `C:\Program Files\rdswitch-update`，並從那裡啟動；做不到時會中止更新並顯示錯誤。程式下次啟動後幾秒會移除這個資料夾。
 - 檢查更新只會透過 HTTPS 連到設定的發佈來源（GitHub Releases），沒有任何遙測。
 - 只有在 `plugins.updater.pubkey` 與 `plugins.updater.endpoints` 都設定好時，更新功能才會運作；本儲存庫兩者都已設定，所以官方版本會檢查更新。如果缺任何一項（例如 fork 後還沒設定自己的金鑰），更新功能會維持關閉，設定中會顯示「尚未設定更新來源」。見[發佈與啟用更新](#發佈與啟用更新)。
 
@@ -99,6 +102,24 @@ Windows 版本帶有 `requireAdministrator` manifest，啟動時會跳 UAC。同
 
 檔案：`profiles.json`、`favorites.json`、`settings.json`（語言）、`backups/`。
 
+### 日誌
+
+| 執行情況 | 日誌資料夾 |
+|---|---|
+| Windows | `C:\Windows\Logs\rdswitch`（一般使用者只能讀取） |
+| macOS／Linux | 資料資料夾下的 `logs/` |
+| 以 root 執行 | `/Library/Logs/rdswitch`（macOS）、`/var/log/rdswitch`（Linux） |
+
+`app_*.log` 是應用程式與錯誤日誌，`audit_*.log` 是操作紀錄（切換、Profile 增刪改、我的最愛、語言、開機自動啟動、更新）。格式為 JSON Lines、時間為 UTC；會記 Profile 名稱，操作紀錄另記作業系統帳號（Windows 為 `DOMAIN\user`，其他為 uid）；不記伺服器欄位值或金鑰。Windows 上這台電腦的所有使用者都能讀取。
+
+每天以及超過 10 MB 時輪替，舊檔以 gzip 壓縮；應用程式日誌保留 30 天（上限 200 MB），操作紀錄保留 180 天（上限 300 MB）。要調整就在日誌資料夾放 `logging.json`（重新啟動生效），超出允許範圍的值會被拉回範圍內；檔案讀不到或格式錯誤時，操作紀錄的保留天數與總量暫用上限，不會提早刪除：
+
+```json
+{ "level": "INFO", "max_file_mb": 10, "compress": true,
+  "app_retention_days": 30, "app_total_mb": 200,
+  "audit_retention_days": 180, "audit_total_mb": 300 }
+```
+
 ## 建置
 
 需求：Node 18+、[rustup](https://rustup.rs)（精確的 Rust 版本與 `rustfmt`、`clippy` 都鎖定在 `rust-toolchain.toml`，用 `rustup install` 即可安裝），以及你的作業系統所需的 [Tauri 前置套件](https://tauri.app/start/prerequisites/)（Linux：`libwebkit2gtk-4.1-dev libayatana-appindicator3-dev`）。
@@ -115,7 +136,7 @@ npm run tauri build               # 產生安裝檔：nsis、dmg、deb/rpm/AppIm
 一般的 `cargo test` 不會碰真實的 RustDesk。下面的端到端驗證**會暫時改動真實的 RustDesk 設定**，且需要系統管理員／root：
 
 ```
-RDS_E2E_PROFILE=<已存在的 profile 名稱> cargo test -- --ignored --nocapture --test-threads=1
+RDS_E2E_PROFILE=<已存在的 profile 名稱> cargo test --manifest-path src-tauri/Cargo.toml --lib -- --ignored --nocapture --test-threads=1
 ```
 
 > **如果你要自行散佈編譯的版本**，請把本機路徑改寫掉，以免它們被內嵌進執行檔（會出現在錯誤訊息中）：
@@ -130,11 +151,11 @@ RDS_E2E_PROFILE=<已存在的 profile 名稱> cargo test -- --ignored --nocaptur
 2. 把**公鑰**（`rdswitch.key.pub`）填入 `src-tauri/tauri.conf.json` → `plugins.updater.pubkey`。本儲存庫已經填入官方發佈金鑰的公鑰；fork 的人必須用自己的。
 3. `plugins.updater.endpoints` 已經指向 `https://github.com/shen8909/rdswitch/releases/latest/download/latest.json`。如果你 fork 這個專案，請改成你自己的儲存庫。
 4. 在儲存庫新增 secrets：`TAURI_SIGNING_PRIVATE_KEY`（金鑰內容），若有設定密碼則加上 `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`。
-5. 更新版本號（`package.json`、`src-tauri/Cargo.toml`、`src-tauri/tauri.conf.json`），推送 `v*` tag，並**發佈**工作流程建立的草稿 release。用戶端只看得到已發佈、非草稿、非預先發行的 release。
+5. 五個檔案的版本號都要更新（`package.json`、`package-lock.json`、`src-tauri/Cargo.toml`、`src-tauri/Cargo.lock`、`src-tauri/tauri.conf.json`；用 `node scripts/check-version.mjs` 確認），推送 `v*` tag，並**發佈**工作流程建立的草稿 release。用戶端只看得到已發佈、非草稿、非預先發行的 release。
 
 正式宣布前，請用真實的 release 完整測試一次：安裝版本 *N*、發佈 *N+1*，確認橫幅出現且更新能順利安裝。（下面的自動化測試涵蓋簽章檢查，**不包含**真實的發佈來源，以及安裝與重新啟動這一步。）
 
-**簽章測試（Windows x64）。** `src-tauri/tests/updater_e2e.rs` 會讓真正的更新外掛對著本機的假發佈來源與一個真實簽章過的安裝檔運作，全程不安裝任何東西。它檢查：真實的更新能下載並逐位元組驗證通過；檔案被竄改、金鑰不符、假造較高的版本號都會被拒絕。沒有設定下列環境變數時會自動略過：
+**簽章測試（Windows x64）。** `src-tauri/tests/updater_e2e.rs` 會讓真正的更新外掛對著本機的假發佈來源與一個真實簽章過的安裝檔運作，全程不安裝任何東西。它檢查：真實的更新能下載並逐位元組驗證通過；檔案被竄改、金鑰不符、假造較高的版本號都會被拒絕。這些測試標了 `#[ignore]`；設定下列環境變數並加上 `--ignored` 才會執行：
 
 ```
 npx tauri signer generate --ci -w /tmp/test.key            # 一次性的測試金鑰，不是你的發佈金鑰
@@ -144,7 +165,7 @@ npx tauri signer generate --ci -w /tmp/other.key           # 另一組不相干�
 RDS_UPDATER_TEST_EXE=<簽章過的 *-setup.exe 路徑> \
 RDS_UPDATER_TEST_PUB=/tmp/test.key.pub \
 RDS_UPDATER_TEST_OTHER_PUB=/tmp/other.key.pub \
-cargo test --manifest-path src-tauri/Cargo.toml --test updater_e2e -- --nocapture
+cargo test --manifest-path src-tauri/Cargo.toml --test updater_e2e -- --ignored --nocapture
 ```
 
 另可設定 `RDS_UPDATER_TEST_UNVERSIONED_EXE`，指向用 `npx tauri signer sign` 簽的安裝檔副本（它不會記錄版本號），就能一併示範 `requireSignedVersion` 防的是什麼。

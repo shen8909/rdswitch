@@ -14,8 +14,9 @@ const ICON = {
 let state = { profiles: [], current: "", lang: "en", lang_setting: "auto", favorites_error: null };
 const reach = new Map(); // 伺服器位址 -> 最近一次的連線檢查結果
 let checking = false;
+let recheckPending = false; // 檢查進行中又有人要求檢查（例如剛新增伺服器），結束後補查
 let lastCheck = 0;
-let busy = false;
+let switching = null; // 切換中的 profile 名稱；收到這次切換的結果才解除
 let menuFor = null; // 目前開啟「更多」選單的 profile 名稱
 let menuBtn = null;
 let armedDelete = false;
@@ -30,7 +31,7 @@ applyStaticI18n();
 
 // ---------- Toast ----------
 let toastTimer;
-function toast(text, err) {
+function toast(text, err, sticky) {
   const el = $("toast");
   clearTimeout(toastTimer);
   if (!text) {
@@ -40,7 +41,20 @@ function toast(text, err) {
   el.textContent = text;
   el.className = "toast" + (err ? " err" : "");
   el.hidden = false;
-  if (!err) toastTimer = setTimeout(() => (el.hidden = true), 5000); // 錯誤訊息保留，直到下一次操作
+  if (!err && !sticky) toastTimer = setTimeout(() => (el.hidden = true), 5000); // 錯誤與進行中訊息保留，直到下一則
+}
+
+// ---------- 內容沒變就不寫入 DOM ----------
+// 每 30 秒會重新渲染一次；重寫相同內容會讓鍵盤焦點遺失、選單指向已移除的元素、aria-live 重複播報。
+const written = new WeakMap();
+function setHtml(el, html) {
+  if (written.get(el) === html) return false;
+  written.set(el, html);
+  el.innerHTML = html;
+  return true;
+}
+function setText(el, text) {
+  if (el.textContent !== text) el.textContent = text;
 }
 
 // ---------- 伺服器連線狀態 ----------
@@ -70,7 +84,10 @@ function stHtml(server) {
 }
 
 async function checkAll(force) {
-  if (checking) return;
+  if (checking) {
+    recheckPending = true;
+    return;
+  }
   const servers = new Set(state.profiles.map((p) => p.server).filter(Boolean));
   if (state.current) servers.add(state.current); // 目前使用的可能不是已儲存的 profile
   const todo = [...servers].filter((s) => force || !reach.has(s));
@@ -86,6 +103,10 @@ async function checkAll(force) {
     lastCheck = Date.now();
     $("recheck").classList.remove("busy");
     render(); // 舊結果在新結果回來前保留，避免畫面閃爍
+    if (recheckPending) {
+      recheckPending = false;
+      checkAll(false); // 只查還沒有結果的
+    }
   }
 }
 
@@ -100,7 +121,7 @@ function row(p) {
       <div class="srv" title="${esc(srv)}">${esc(srv)}</div>
     </div>
     ${stHtml(p.server)}
-    ${on ? `<span class="pill act">${esc(t("row.in_use"))}</span>` : `<button class="btn act" data-act="use" aria-label="${esc(t("row.switch_to", { name: p.name }))}">${esc(t("row.switch"))}</button>`}
+    ${on ? `<span class="pill act">${esc(t("row.in_use"))}</span>` : `<button class="btn act" data-act="use"${switching !== null ? ' aria-disabled="true"' : ""} aria-label="${esc(t("row.switch_to", { name: p.name }))}">${esc(t("row.switch"))}</button>`}
     ${p.builtin ? '<span class="more-ph"></span>' : `<button class="more" data-act="more" aria-haspopup="menu" aria-expanded="false" aria-label="${esc(t("row.more", { name: p.name }))}">${ICON.dots}</button>`}
   </li>`;
 }
@@ -109,28 +130,65 @@ function group(title, list) {
   return list.length ? `<section><h2 class="group-title">${esc(title)}</h2><ul class="list">${list.map(row).join("")}</ul></section>` : "";
 }
 
+// 清單真的有變動時才重寫，並把鍵盤焦點與開啟中的選單接回新的元素上
+function renderGroups(html) {
+  const box = $("groups");
+  const active = document.activeElement;
+  const focused = active && box.contains(active) ? { name: active.closest(".row").dataset.n, act: active.dataset.act } : null;
+  if (!setHtml(box, html)) return;
+  const find = (name, act) => [...box.querySelectorAll(`[data-act="${act}"]`)].find((b) => b.closest(".row").dataset.n === name);
+  if (menuFor !== null) {
+    const btn = find(menuFor, "more");
+    if (btn) {
+      menuBtn = btn;
+      btn.setAttribute("aria-expanded", "true");
+    } else closeMenu(false);
+  }
+  if (!focused) return;
+  // 原本的按鈕不見了（例如「切換」變成「使用中」）時，退到同一列的星號
+  const target = find(focused.name, focused.act) || find(focused.name, "fav");
+  if (target) target.focus({ preventScroll: true });
+}
+
+// 螢幕閱讀器只在目前伺服器或連線狀態改變時播報；延遲毫秒數每次都不同，所以不放進來
+function liveText(name) {
+  const r = reach.get(state.current);
+  let status = "";
+  if (state.current) {
+    if (!r) status = t("st.checking");
+    else if (r.ok && r.udp_ok) status = t("st.online");
+    else if (r.ok) status = t("st.partial");
+    else status = t("st.offline");
+  }
+  return [t("cur.label"), name, status].filter(Boolean).join(" ");
+}
+
 function render() {
   const cur = state.profiles.find((p) => p.server === state.current);
   const curSrv = state.current || t("row.official");
-  $("cur-info").innerHTML = `
+  const curName = cur ? cur.name : t("cur.custom");
+  setText($("cur-live"), liveText(curName));
+  setHtml($("cur-info"), `
     <span class="dot" aria-hidden="true"></span>
     <span class="label">${esc(t("cur.label"))}</span>
-    <span class="cur-name">${esc(cur ? cur.name : t("cur.custom"))}</span>
+    <span class="cur-name">${esc(curName)}</span>
     <span class="cur-srv" title="${esc(curSrv)}">${esc(curSrv)}</span>
-    ${stHtml(state.current)}`;
+    ${stHtml(state.current)}`);
 
   const favs = state.profiles.filter((p) => p.favorite);
   const others = state.profiles.filter((p) => !p.favorite);
-  $("groups").innerHTML = group(t("grp.fav"), favs) + group(favs.length ? t("grp.other") : t("grp.all"), others);
+  renderGroups(group(t("grp.fav"), favs) + group(favs.length ? t("grp.other") : t("grp.all"), others));
 
   $("fav-warn").hidden = !state.favorites_error;
-  $("fav-warn-err").textContent = state.favorites_error || ""; // 後端字串只用 textContent，不當 HTML
+  setText($("fav-warn-err"), state.favorites_error || ""); // 後端字串只用 textContent，不當 HTML
   $("admin-warn").hidden = !state.needs_admin;
   $("service-warn").hidden = !state.service_unsupported;
+  $("apply-btn").disabled = switching !== null;
   $("autostart").checked = state.autostart;
   $("lang").value = state.lang_setting;
   $("platform-desc").textContent = { windows: "Windows", macos: "macOS", linux: "Linux" }[state.platform] || state.platform;
   $("version-desc").textContent = "v" + state.version;
+  renderDeleteItem();
   renderUpdate();
 }
 
@@ -149,13 +207,13 @@ function renderUpdate() {
     return;
   }
   bar.hidden = false;
-  $("upd-text").textContent = updateError ? t("upd.failed", { err: updateError }) : t("upd.available", { version: info.version, current: info.current });
-  $("upd-install").textContent = updateError ? t("upd.retry") : t("upd.install");
+  setText($("upd-text"), updateError ? t("upd.failed", { err: updateError }) : t("upd.available", { version: info.version, current: info.current }));
+  setText($("upd-install"), updateError ? t("upd.retry") : t("upd.install"));
   $("upd-progress").hidden = true;
   setUpdateBusy(false);
   const notes = $("upd-notes");
   notes.hidden = !info.notes;
-  $("upd-notes-body").textContent = info.notes || "";
+  setText($("upd-notes-body"), info.notes || "");
 }
 
 $("upd-later").onclick = () => {
@@ -225,7 +283,12 @@ function closeMenu(restoreFocus) {
   }
   menuFor = menuBtn = null;
   armedDelete = false;
-  $("menu").querySelector('[data-m="del"]').textContent = t("menu.delete");
+  renderDeleteItem();
+}
+
+// 重新套用翻譯會把選單文字蓋回「刪除」，所以渲染後要依確認狀態重寫
+function renderDeleteItem() {
+  setText($("menu").querySelector('[data-m="del"]'), armedDelete ? t("menu.confirm_delete") : t("menu.delete"));
 }
 
 function openMenu(btn, name) {
@@ -251,7 +314,7 @@ $("menu").addEventListener("click", async (e) => {
   } else if (b.dataset.m === "del") {
     if (!armedDelete) {
       armedDelete = true; // 兩段式確認：再按一次才真的刪除
-      b.textContent = t("menu.confirm_delete");
+      renderDeleteItem();
       return;
     }
     closeMenu(false);
@@ -264,6 +327,17 @@ $("menu").addEventListener("click", async (e) => {
     load();
   }
 });
+// 選單鍵盤操作：上下鍵與 Home／End 移動焦點，Tab 離開時收起
+$("menu").addEventListener("keydown", (e) => {
+  // 先把焦點還給開啟按鈕，瀏覽器的預設行為再由那裡移到前後一個元素
+  if (e.key === "Tab") return closeMenu(true);
+  const items = [...$("menu").querySelectorAll('[role="menuitem"]')];
+  const at = items.indexOf(document.activeElement);
+  const next = { ArrowDown: at + 1, ArrowUp: at - 1, Home: 0, End: items.length - 1 }[e.key];
+  if (next === undefined) return;
+  e.preventDefault();
+  items[(next + items.length) % items.length].focus();
+});
 document.addEventListener("click", (e) => {
   if (!$("menu").hidden && !e.target.closest("#menu") && !e.target.closest('[data-act="more"]')) closeMenu(false);
 });
@@ -273,11 +347,17 @@ document.addEventListener("keydown", (e) => {
 window.addEventListener("resize", () => closeMenu(false)); // 視窗縮放時選單位置會失準，直接收起
 
 // ---------- 清單操作 ----------
+// 用 aria-disabled 而不是 disabled：按鈕保有鍵盤焦點，螢幕閱讀器仍能得知它暫時無法使用
 function startSwitch(name) {
-  if (busy) return;
-  busy = true;
-  toast(t("toast.switching", { name }));
-  invoke("use_profile", { name });
+  if (switching !== null) return;
+  switching = name;
+  toast(t("toast.switching", { name }), false, true);
+  render();
+  invoke("use_profile", { name }).catch((e) => {
+    switching = null;
+    render();
+    toast(String(e), true);
+  });
 }
 
 $("groups").addEventListener("click", async (e) => {
@@ -399,8 +479,13 @@ setInterval(() => {
 
 // ---------- 事件 ----------
 listen("toast", (ev) => {
-  busy = false;
-  toast(ev.payload.msg, !ev.payload.ok);
+  const { ok, msg } = ev.payload;
+  // 後端沒有標示事件屬於哪個操作：成功訊息要含切換中的名稱才算完成；失敗訊息無法分辨，一律解除
+  if (switching !== null && (!ok || msg.includes(switching))) {
+    switching = null;
+    render();
+  }
+  toast(msg, !ok);
 });
 listen("changed", load);
 listen("update-available", load); // 背景檢查找到新版本：重新取得狀態，橫幅會自動出現

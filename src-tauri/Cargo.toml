@@ -43,18 +43,24 @@ serde_json = "1"
 base64 = "0.23"
 regex = "1"
 # 備份檔名的隨機成分（作業系統的密碼學安全亂數）。這個版本原本就在相依樹中，由 Cargo.lock 鎖定。
-getrandom = "0.3.4"
+getrandom = "0.4.3"
 # 以下兩個只有 macOS 的 root 小工具使用（src/machelper）；版本原本就在相依樹中，由 Cargo.lock 鎖定。
 # 核准清單的 ID（SHA-256）
 sha2 = "0.11.1"
 # 確認逐行改寫後的設定檔「只有伺服器選項改變」；只需要解析
 toml = { version = "1.1.8", default-features = false, features = ["std", "parse", "serde"] }
+# 日誌的大小輪替與 gzip（只用它的 FileLogWriter）；固定版本。授權 MIT OR Apache-2.0。
+flexi_logger = { version = "=0.32.1", default-features = false, features = ["compress"] }
+# 日誌的 UTC 時間格式；flexi_logger 本身就依賴它
+jiff = "1"
 
 [dev-dependencies]
 # 更新流程的整合測試需要 mock 應用程式
 tauri = { version = "2", features = ["test"] }
 # 更新整合測試用的本機假伺服器（成熟的套件，避免自己手寫 socket 收尾的問題）
 tiny_http = "0.12"
+# 輪替測試解開 gzip 驗證內容
+flate2 = "1"
 # 驗證出貨設定裡的公鑰格式（更新外掛本來就依賴它，這裡只是在測試中直接使用）
 minisign-verify = "0.3"
 
@@ -66,6 +72,21 @@ tauri-plugin-autostart = "2"
 # 這個版本原本就在相依樹中（tauri 等間接依賴），不增加新的來源；實際版本由 Cargo.lock 鎖定。
 [target.'cfg(unix)'.dependencies]
 libc = "0.2.190"
+
+# Windows：直接呼叫系統 API 查詢權杖、行程與登錄，不解析外部指令的輸出。只有 FFI 宣告（MIT OR Apache-2.0）。
+# 這個版本原本就在相依樹中（tauri 等間接依賴），不增加新的來源；實際版本由 Cargo.lock 鎖定。
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = [
+    "Wdk_System_Threading",
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_Environment",
+    "Win32_System_Registry",
+    "Win32_System_RemoteDesktop",
+    "Win32_System_Threading",
+    "Win32_UI_WindowsAndMessaging",
+] }
 
 [profile.release]
 opt-level = "s"

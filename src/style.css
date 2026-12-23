@@ -4,6 +4,7 @@
   --bar: #e3ddd4;
   --card: #f8f5f1;
   --line: #d6cec3;
+  --switch-off: #857b6e; /* 對底色 3.50:1，白色圓鈕對軌道 4.15:1 */
   --hover: #ece7e0;
   --fg: #3b3733;
   --mute: #6d655d;
@@ -34,6 +35,7 @@
     --bar: #211f1d;
     --card: #34312d;
     --line: #46423c;
+    --switch-off: #7f776c; /* 對底色 3.33:1，白色圓鈕對軌道 4.41:1 */
     --hover: #3b3833;
     --fg: #e9e3db;
     --mute: #a89f95;
@@ -61,6 +63,8 @@
 
 * { box-sizing: border-box; }
 [hidden] { display: none !important; }
+/* 只給螢幕閱讀器的內容 */
+.sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 html, body { height: 100%; }
 body {
   margin: 0;
@@ -102,8 +106,8 @@ h1 { font-size: 16px; margin: 0; font-weight: 650; min-width: 0; overflow: hidde
   transition: background-color .14s, border-color .14s, color .14s;
 }
 .btn:hover { border-color: var(--acc); }
-.btn:disabled { opacity: .55; cursor: default; }
-.btn:disabled:hover { border-color: var(--line); }
+.btn:disabled, .btn[aria-disabled="true"] { opacity: .55; cursor: default; }
+.btn:disabled:hover, .btn[aria-disabled="true"]:hover { border-color: var(--line); }
 .btn.pri:disabled:hover { border-color: var(--acc); }
 .btn.pri { background: var(--acc); border-color: var(--acc); color: var(--on-acc); }
 .btn.pri:hover { background: var(--acc-hover); border-color: var(--acc-hover); }
@@ -125,7 +129,7 @@ h1 { font-size: 16px; margin: 0; font-weight: 650; min-width: 0; overflow: hidde
 .upd-actions { flex: none; display: flex; gap: 8px; }
 .upd-notes { margin-top: 4px; font-size: 13px; }
 .upd-notes summary { cursor: pointer; }
-.upd-notes pre { margin: 6px 0 0; white-space: pre-wrap; overflow-wrap: anywhere; font: 12px/1.5 inherit; max-height: 28vh; overflow: auto; }
+.upd-notes pre { margin: 6px 0 0; white-space: pre-wrap; overflow-wrap: anywhere; font-family: inherit; font-size: 12px; line-height: 1.5; max-height: 28vh; overflow: auto; }
 #upd-progress { display: block; width: 100%; height: 6px; margin-top: 6px; accent-color: var(--acc); }
 
 /* ---- 提示橫幅 ---- */
@@ -219,7 +223,7 @@ h1 { font-size: 16px; margin: 0; font-weight: 650; min-width: 0; overflow: hidde
 .setting-desc { font-size: 13px; color: var(--mute); }
 .switch {
   appearance: none; -webkit-appearance: none; flex: none; position: relative; margin: 0;
-  width: 44px; height: 26px; border-radius: 13px; background: var(--line); border: 0; cursor: pointer;
+  width: 44px; height: 26px; border-radius: 13px; background: var(--switch-off); border: 0; cursor: pointer;
   transition: background-color .16s;
 }
 .switch::after {
@@ -227,7 +231,8 @@ h1 { font-size: 16px; margin: 0; font-weight: 650; min-width: 0; overflow: hidde
   background: #fff; box-shadow: 0 1px 3px rgba(0, 0, 0, .3); transition: transform .16s;
 }
 .switch:checked { background: var(--acc); }
-.switch:checked::after { transform: translateX(18px); }
+/* 開啟時圓鈕改用 --on-acc：對軌道 淺色 5.33:1、深色 6.45:1（深色模式用白色只有 2.33:1） */
+.switch:checked::after { transform: translateX(18px); background: var(--on-acc); }
 .select {
   flex: none; min-height: 34px; padding: 5px 10px; max-width: 55%;
   background: var(--card); color: var(--fg); border: 1px solid var(--line); border-radius: 8px;
