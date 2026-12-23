@@ -188,6 +188,7 @@ function render() {
   setText($("fav-warn-err"), state.favorites_error || ""); // 後端字串只用 textContent，不當 HTML
   $("admin-warn").hidden = !state.needs_admin;
   $("service-warn").hidden = !state.service_unsupported;
+  renderTaskWarning();
   $("apply-btn").disabled = switching !== null;
   $("autostart").checked = state.autostart;
   $("lang").value = state.lang_setting;
@@ -196,6 +197,27 @@ function render() {
   renderDeleteItem();
   renderUpdate();
 }
+
+// 開機排程指向其他程式時的警告與移除按鈕
+function renderTaskWarning() {
+  const path = state.autostart_foreign || "";
+  $("task-warn").hidden = !path;
+  setText($("task-warn-path"), path); // 後端字串只用 textContent，不當 HTML
+}
+
+$("task-remove").onclick = async () => {
+  $("task-remove").disabled = true;
+  try {
+    await invoke("set_autostart", { enabled: false });
+    toast(t("toast.autostart_removed"));
+    $("open-settings").focus(); // 警告即將消失，焦點移到仍存在的相關按鈕
+  } catch (e) {
+    toast(String(e), true);
+  }
+  $("task-remove").disabled = false;
+  restoreFocus($("task-remove")); // 移除失敗時警告還在，焦點接回按鈕
+  load();
+};
 
 // ---------- 應用程式內更新：有新版本時在視窗最上方顯示橫幅，由使用者決定要不要更新 ----------
 function setUpdateBusy(busy) {

@@ -147,6 +147,11 @@ body:has(> #toast:not([hidden])) #groups { padding-bottom: 9rem; }
 }
 
 .warn-detail { display: block; margin-top: 4px; overflow-wrap: anywhere; }
+.warn-detail.mono { font: 13px ui-monospace, "Cascadia Mono", Consolas, monospace; }
+/* 附操作按鈕的警告：寬度不足時按鈕換到下一行 */
+.warn-action { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 14px; }
+.warn-action .warn-body { flex: 1 1 260px; min-width: 0; }
+.warn-action .btn { flex: none; color: var(--fg); }
 
 /* ---- 目前狀態列 ---- */
 .statusbar {

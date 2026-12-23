@@ -105,9 +105,32 @@ fn autostart_enabled(app: &AppHandle) -> bool {
     }
 }
 
-#[allow(unused_variables)]
+/// 開機時會以最高權限執行「別的程式」的排程（例如舊版留下的），回傳它的路徑。
+/// 只有 Windows 使用最高權限的排程，其他平台沒有這個問題。
+fn foreign_autostart_task() -> Option<String> {
+    #[cfg(windows)]
+    {
+        platform::foreign_autostart_task()
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+/// 操作紀錄的對象。同名排程原本指向別的程式時要分得出來：關閉是移除它，開啟是覆蓋它，
+/// 都不是單純切換本程式的設定。
+fn autostart_audit_target(enabled: bool, foreign_task: bool) -> &'static str {
+    match (enabled, foreign_task) {
+        (true, false) => "on",
+        (true, true) => "on (replace other_exe task)",
+        (false, false) => "off",
+        (false, true) => "off (remove other_exe task)",
+    }
+}
+
 fn set_autostart_inner(app: &AppHandle, enabled: bool) -> Result<(), String> {
-    let target = if enabled { "on" } else { "off" };
+    let target = autostart_audit_target(enabled, foreign_autostart_task().is_some());
     logging::audited("autostart.set", target, || apply_autostart(app, enabled))
 }
 
@@ -308,6 +331,8 @@ struct State {
     /// RustDesk 已安裝為系統服務，但這個平台不支援切換（macOS）；提升權限也無效。
     service_unsupported: bool,
     autostart: bool,
+    /// 同名的開機排程會以最高權限執行別的程式：它的路徑。前端據此顯示警告與移除按鈕。
+    autostart_foreign: Option<String>,
     /// 有效語言代碼（已解析 auto）與使用者的設定值（auto 或代碼）
     lang: &'static str,
     lang_setting: String,
@@ -398,6 +423,7 @@ fn get_state(app: AppHandle) -> Result<State, String> {
         needs_admin: warn == ServiceWarning::NeedsAdmin,
         service_unsupported: warn == ServiceWarning::Unsupported,
         autostart: autostart_enabled(&app),
+        autostart_foreign: foreign_autostart_task(),
         lang: i18n::get().code(),
         // 讀取失敗的原因顯示在系統匣選單；修改語言時也會回報
         lang_setting: settings::load().unwrap_or_default().language,
@@ -612,7 +638,9 @@ pub fn run() {
 
 #[cfg(test)]
 mod tests {
-    use super::{build_profile_views, current_label, exclusive, ServiceWarning as W};
+    use super::{
+        autostart_audit_target, build_profile_views, current_label, exclusive, ServiceWarning as W,
+    };
     use crate::i18n::tr;
     use crate::profiles::Profile;
 
@@ -620,6 +648,18 @@ mod tests {
         Profile {
             name: name.to_string(),
             ..Profile::default()
+        }
+    }
+
+    /// 移除或覆蓋指向別的程式的排程，要能和一般的開關分開辨認。
+    #[test]
+    fn audit_target_tells_a_foreign_task_apart() {
+        assert_eq!(autostart_audit_target(true, false), "on");
+        assert_eq!(autostart_audit_target(false, false), "off");
+        for enabled in [true, false] {
+            let target = autostart_audit_target(enabled, true);
+            assert_ne!(target, autostart_audit_target(enabled, false));
+            assert!(target.contains("other_exe"), "{target}");
         }
     }
 
