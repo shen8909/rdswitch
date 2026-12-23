@@ -1,9 +1,9 @@
 //! 平台設定適配層：所有「作業系統不同」的知識都集中在這個檔案，
 //! 其餘模組不得自行判斷作業系統。
 
-use crate::account::Issue;
 #[cfg(windows)]
-use crate::account::{self, Relation};
+use crate::account::{self, Lookup, Relation};
+use crate::account::{Issue, Status};
 #[cfg(windows)]
 use crate::autostart::TaskStatus;
 use crate::elevate;
@@ -181,10 +181,16 @@ pub fn session_account_label() -> Option<String> {
 
 /// 執行本程式的帳號不是（或無法確認是）登入者時的原因。此時「每個帳號各自一份」的設定
 /// （`user_config_dir`、開機排程）屬於別人，不可代表登入者變更。
+///
+/// 執行操作前使用：會等待查詢完成，不可在主執行緒呼叫。畫面請用 `account_status`。
 pub fn account_issue() -> Option<Issue> {
     #[cfg(windows)]
     {
-        account_relation().issue(elevation().requires_strict_checks())
+        /// 等不到就當成無法確認，讓使用者看到原因，而不是一直沒有反應。
+        const LIMIT: Duration = Duration::from_secs(15);
+        ACCOUNT
+            .wait(LIMIT)
+            .issue(elevation().requires_strict_checks())
     }
     #[cfg(not(windows))]
     {
@@ -192,23 +198,41 @@ pub fn account_issue() -> Option<Issue> {
     }
 }
 
-/// 確定的結果只查一次；查不到時下次再查（例如登入時桌面還沒準備好）。
-#[cfg(windows)]
-fn account_relation() -> Relation {
-    static SETTLED: std::sync::OnceLock<Relation> = std::sync::OnceLock::new();
-    static PROBLEMS: RefusalLog = RefusalLog::new();
-    if let Some(known) = SETTLED.get() {
-        return known.clone();
+/// 同 `account_issue`，供畫面顯示：不等待，查詢中是 `Pending`，完成後以 `watch_account` 通知。
+pub fn account_status() -> Status {
+    #[cfg(windows)]
+    {
+        ACCOUNT.peek().map_or(Status::Pending, |r| {
+            Status::Known(r.issue(elevation().requires_strict_checks()))
+        })
     }
-    let relation = account::relation(&winaccount::CurrentSession);
-    PROBLEMS.observe(relation.log_message(), |m| {
-        crate::logging::warn("platform", m);
-    });
-    if relation.is_settled() {
-        return SETTLED.get_or_init(|| relation).clone();
+    #[cfg(not(windows))]
+    {
+        Status::Known(None)
     }
-    relation
 }
+
+/// 開始在背景查詢帳號；結論改變時在背景執行緒呼叫 `on_change`。
+#[allow(unused_variables)]
+pub fn watch_account(on_change: impl Fn() + Send + Sync + 'static) {
+    #[cfg(windows)]
+    {
+        ACCOUNT.on_change(on_change);
+        ACCOUNT.peek();
+    }
+}
+
+#[cfg(windows)]
+static ACCOUNT: std::sync::LazyLock<std::sync::Arc<Lookup>> = std::sync::LazyLock::new(|| {
+    Lookup::new(|| {
+        static PROBLEMS: RefusalLog = RefusalLog::new();
+        let relation: Relation = account::relation(&winaccount::CurrentSession);
+        PROBLEMS.observe(relation.log_message(), |m| {
+            crate::logging::warn("platform", m);
+        });
+        relation
+    })
+});
 
 /// 系統的顯示語言（語系字串，如 `zh-TW`、`ja-JP`、`en_US.UTF-8`）；偵測不到回傳空字串。
 pub fn system_locale() -> String {
@@ -1430,6 +1454,7 @@ impl Drop for TaskXmlFile {
 
 /// 建立或移除開機排程。排程會綁定執行本程式的帳號，因此不是登入者本人時拒絕建立；
 /// 移除不受限制，才能清掉先前綁錯帳號的排程。
+/// 建立前可能要等待帳號的查詢，不可在主執行緒呼叫。
 #[cfg(windows)]
 pub fn set_autostart(on: bool) -> Result<(), String> {
     set_autostart_checked(on, account_issue)

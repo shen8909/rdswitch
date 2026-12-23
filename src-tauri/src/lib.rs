@@ -172,8 +172,12 @@ fn profile_item(
 }
 
 /// 執行本程式的帳號不是登入者時的限制；沒有這個問題時不會查詢是否安裝服務。
+/// 不等待帳號的查詢：完成後會更新選單與視窗（見 `platform::watch_account`）。
 fn account_restrictions() -> Restrictions {
-    Restrictions::of(platform::account_issue(), platform::service_installed)
+    Restrictions::of(
+        platform::account_status().issue(),
+        platform::service_installed,
+    )
 }
 
 fn build_menu(app: &AppHandle, current: Option<&Profile>) -> tauri::Result<Menu<Wry>> {
@@ -324,6 +328,16 @@ fn switch_async(app: AppHandle, name: String) {
     });
 }
 
+/// 在背景執行緒切換開機自動啟動：開啟前要確認帳號，可能需要等待。
+fn toggle_autostart_async(app: AppHandle) {
+    std::thread::spawn(move || {
+        if let Err(e) = exclusive(|| set_autostart_inner(&app, !autostart_enabled(&app))) {
+            toast(&app, false, e);
+        }
+        refresh_tray(&app);
+    });
+}
+
 fn handle_menu(app: &AppHandle, id: &str) {
     match id {
         "quit" => {
@@ -331,12 +345,7 @@ fn handle_menu(app: &AppHandle, id: &str) {
             app.exit(0)
         }
         "manage" | "update" => show_window(app),
-        "autostart" => {
-            if let Err(e) = set_autostart_inner(app, !autostart_enabled(app)) {
-                toast(app, false, e);
-            }
-            refresh_tray(app);
-        }
+        "autostart" => toggle_autostart_async(app.clone()),
         other => {
             if let Some(name) = other.strip_prefix("use:") {
                 switch_async(app.clone(), name.to_string());
@@ -438,7 +447,7 @@ fn build_profile_views(
 fn get_state(app: AppHandle) -> Result<State, String> {
     let elevated = platform::elevation().allows_admin_operations();
     let service = platform::service_installed();
-    let restricted = Restrictions::of(platform::account_issue(), || service);
+    let restricted = Restrictions::of(platform::account_status().issue(), || service);
     let warn = ServiceWarning::of(
         service,
         platform::service_switch_supported(),
@@ -589,9 +598,9 @@ async fn install_update(app: AppHandle) -> Result<(), String> {
         .inspect_err(|e| logging::in_scope(&id, || logging::failure("update.install", &version, e)))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn set_autostart(app: AppHandle, enabled: bool) -> Result<(), String> {
-    set_autostart_inner(&app, enabled)?;
+    exclusive(|| set_autostart_inner(&app, enabled))?;
     refresh_tray(&app);
     Ok(())
 }
@@ -645,6 +654,9 @@ pub fn run() {
                 "app",
                 &format!("程式啟動，版本 {}", app.package_info().version),
             );
+            // 要在建立選單之前開始，結果才會盡早出來；晚於選單才完成時由通知更新
+            let watcher = handle.clone();
+            platform::watch_account(move || refresh_tray(&watcher));
             let menu = build_menu(&handle, profiles::current().as_ref())?;
             TrayIconBuilder::with_id(TRAY_ID)
                 .icon(app.default_window_icon().expect("missing app icon").clone())

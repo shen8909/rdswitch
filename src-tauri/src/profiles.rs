@@ -5,7 +5,7 @@
 //!   （實測：檔案已改，服務仍連舊伺服器）。必須用 `rustdesk --option`（需系統管理員/root）通知它。
 //! - 免安裝/無服務：關閉 GUI -> 備份 -> 原子寫入設定檔 -> 重啟 GUI。
 
-use crate::account::{self, Issue};
+use crate::account::{self, Issue, Status};
 use crate::atomicfile::AtomicWriter;
 use crate::backup;
 use crate::i18n::{path_error, tr, trf};
@@ -321,7 +321,7 @@ fn user_config() -> PathBuf {
 /// 服務沒有執行時不詢問：RustDesk 會改讀執行本程式的帳號自己的設定，卻看不出來源不同。
 /// 只供顯示，不是切換與還原時的原值：RustDesk 被拒絕執行時這裡改用設定檔（原因已寫入日誌），
 /// 切換則由 `apply_via_cli` 直接回報錯誤。
-/// 只能看設定檔、而它屬於另一個帳號時回傳 `None`：不可把別人的設定顯示成登入者的。
+/// 只能看設定檔、而它屬於另一個帳號（或還沒查完）時回傳 `None`：不可把別人的設定顯示成登入者的。
 pub fn current() -> Option<Profile> {
     if platform::service_installed()
         && platform::elevation().allows_admin_operations()
@@ -335,7 +335,7 @@ pub fn current() -> Option<Profile> {
             return asked;
         }
     }
-    own_config(platform::account_issue(), || {
+    own_config(platform::account_status(), || {
         fs::read_to_string(user_config())
             .map(|t| config_in(&t))
             .unwrap_or_default()
@@ -343,8 +343,8 @@ pub fn current() -> Option<Profile> {
 }
 
 /// 使用者設定檔屬於登入者本人時才讀取。
-fn own_config(issue: Option<Issue>, read: impl FnOnce() -> Profile) -> Option<Profile> {
-    issue.is_none().then(read)
+fn own_config(account: Status, read: impl FnOnce() -> Profile) -> Option<Profile> {
+    account.is_own_account().then(read)
 }
 
 /// 設定檔內容中的四個欄位；沒有的選項視為官方預設（空字串）。
@@ -698,11 +698,16 @@ mod tests {
     /// 另一個帳號的設定檔不可顯示成登入者目前的設定。
     #[test]
     fn config_of_another_account_is_not_shown_as_current() {
-        for issue in [Issue::Other, Issue::Unknown] {
-            assert_eq!(own_config(Some(issue), || panic!("不可讀取")), None);
+        for account in [
+            Status::Pending,
+            Status::Known(Some(Issue::Other)),
+            Status::Known(Some(Issue::Unknown)),
+        ] {
+            assert_eq!(own_config(account, || panic!("不可讀取")), None);
         }
         let own = p("", "h:1");
-        assert_eq!(own_config(None, || own.clone()), Some(own.clone()));
+        let shown = own_config(Status::Known(None), || own.clone());
+        assert_eq!(shown, Some(own.clone()));
     }
 
     #[test]

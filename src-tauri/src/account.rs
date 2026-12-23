@@ -7,6 +7,8 @@
 
 use crate::i18n::{tr, trf};
 use std::io;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
+use std::time::Duration;
 
 /// 查詢帳號；識別碼要能直接比較（Windows 為 SID，不可用會重複或改名的顯示名稱）。
 pub trait AccountSource {
@@ -95,6 +97,123 @@ impl Relation {
     }
 }
 
+/// 在背景執行緒比對帳號並記住結果。
+///
+/// 由帳號名稱查 SID 可能要等網域控制站回應，離線時會等很久，因此不在呼叫端的執行緒查詢：
+/// 畫面以 `peek` 取得目前已知的結果、不等待；執行操作的背景執行緒以 `wait` 等待，有時間上限。
+pub struct Lookup {
+    query: Box<dyn Fn() -> Relation + Send + Sync>,
+    on_change: OnceLock<Box<dyn Fn() + Send + Sync>>,
+    progress: Mutex<Progress>,
+    finished: Condvar,
+}
+
+#[derive(Default)]
+struct Progress {
+    /// 最近一次的結果；第一次查詢完成前是 `None`。
+    last: Option<Relation>,
+    running: bool,
+}
+
+impl Lookup {
+    pub fn new(query: impl Fn() -> Relation + Send + Sync + 'static) -> Arc<Self> {
+        Arc::new(Self {
+            query: Box::new(query),
+            on_change: OnceLock::new(),
+            progress: Mutex::default(),
+            finished: Condvar::new(),
+        })
+    }
+
+    /// 設定結論改變時的通知（在背景執行緒呼叫）；只有第一次設定有效。
+    pub fn on_change(&self, notify: impl Fn() + Send + Sync + 'static) {
+        let _ = self.on_change.set(Box::new(notify));
+    }
+
+    /// 目前已知的結果，不等待；第一次查詢完成前是 `None`。還不確定時順便在背景再查一次，
+    /// 例如登入時桌面還沒準備好。
+    pub fn peek(self: &Arc<Self>) -> Option<Relation> {
+        self.start();
+        self.lock().last.clone()
+    }
+
+    /// 等待結果，最多 `limit`；逾時是 `Unknown`，不可當成相同。不可在主執行緒呼叫。
+    pub fn wait(self: &Arc<Self>, limit: Duration) -> Relation {
+        self.start();
+        let (progress, timeout) = self
+            .finished
+            .wait_timeout_while(self.lock(), limit, |p| p.running)
+            .unwrap_or_else(|e| e.into_inner());
+        match &progress.last {
+            Some(known) if !timeout.timed_out() => known.clone(),
+            _ => Relation::Unknown("the account lookup has not finished".into()),
+        }
+    }
+
+    /// 已經確定，或正在查詢時不做任何事。
+    fn start(self: &Arc<Self>) {
+        {
+            let mut progress = self.lock();
+            let settled = progress.last.as_ref().is_some_and(Relation::is_settled);
+            if settled || progress.running {
+                return;
+            }
+            progress.running = true;
+        }
+        let this = Arc::clone(self);
+        let spawned = std::thread::Builder::new()
+            .name("account-lookup".into())
+            .spawn(move || this.finish((this.query)()));
+        if let Err(e) = spawned {
+            self.finish(Relation::Unknown(format!("lookup thread: {e}")));
+        }
+    }
+
+    fn finish(&self, relation: Relation) {
+        // 只比較結論：原因的文字每次可能不同，而通知會讓畫面更新、再次查詢，不可因此循環
+        let conclusion = |r: &Relation| r.issue(true);
+        let changed = {
+            let mut progress = self.lock();
+            let before = progress.last.as_ref().map(conclusion);
+            let changed = before != Some(conclusion(&relation));
+            progress.last = Some(relation);
+            progress.running = false;
+            changed
+        };
+        self.finished.notify_all();
+        if let (true, Some(notify)) = (changed, self.on_change.get()) {
+            notify();
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Progress> {
+        self.progress.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+/// 畫面要顯示的查詢結果。只供顯示；執行操作前要等到確定的結果。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Status {
+    /// 第一次查詢還沒完成。
+    Pending,
+    Known(Option<Issue>),
+}
+
+impl Status {
+    /// 要顯示的限制原因。查詢中不限制，以免同一個帳號先閃過警告；這時執行的操作會等待結果。
+    pub fn issue(self) -> Option<Issue> {
+        match self {
+            Self::Pending => None,
+            Self::Known(issue) => issue,
+        }
+    }
+
+    /// 這個帳號的設定檔可不可以當成登入者的來顯示；查詢中還不可以。
+    pub fn is_own_account(self) -> bool {
+        self == Self::Known(None)
+    }
+}
+
 /// 不能代表登入者變更「每個帳號各自一份」的設定的原因。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Issue {
@@ -155,6 +274,9 @@ impl Restrictions {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::mpsc;
+    use std::time::Instant;
 
     /// `None` 代表查詢失敗。
     struct Fake {
@@ -258,6 +380,110 @@ mod tests {
             unreachable!()
         };
         assert!(reason.contains("no session") && reason.contains("no desktop"));
+    }
+
+    /// 由測試決定每次查詢何時完成、結果是什麼；另外回報查詢開始的次數與通知的次數。
+    struct Controlled {
+        lookup: Arc<Lookup>,
+        answer: mpsc::Sender<Relation>,
+        queries: Arc<AtomicUsize>,
+        changes: mpsc::Receiver<()>,
+    }
+
+    fn controlled() -> Controlled {
+        let (answer, answers) = mpsc::channel();
+        let answers = Mutex::new(answers);
+        let queries = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&queries);
+        let lookup = Lookup::new(move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+            let answers = answers.lock().unwrap();
+            answers
+                .recv_timeout(LONG)
+                .unwrap_or_else(|_| unknown("test ended"))
+        });
+        let (changed, changes) = mpsc::channel();
+        lookup.on_change(move || {
+            let _ = changed.send(());
+        });
+        Controlled {
+            lookup,
+            answer,
+            queries,
+            changes,
+        }
+    }
+
+    const LONG: Duration = Duration::from_secs(20);
+    const SHORT: Duration = Duration::from_millis(50);
+
+    fn unknown(reason: &str) -> Relation {
+        Relation::Unknown(reason.into())
+    }
+
+    /// 查詢卡住時（例如網域離線），畫面不可跟著等；操作等到上限後視為無法確認。
+    #[test]
+    fn slow_lookup_never_blocks_the_display() {
+        let c = controlled();
+        let started = Instant::now();
+        for _ in 0..3 {
+            assert_eq!(c.lookup.peek(), None);
+        }
+        assert!(started.elapsed() < LONG / 4, "{:?}", started.elapsed());
+        let timed_out = c.lookup.wait(SHORT);
+        assert!(matches!(timed_out, Relation::Unknown(_)), "{timed_out:?}");
+        assert_eq!(timed_out.issue(true), Some(Issue::Unknown));
+
+        c.answer.send(Relation::Same).unwrap();
+        assert_eq!(c.lookup.wait(LONG), Relation::Same);
+        assert_eq!(c.lookup.peek(), Some(Relation::Same));
+        c.changes.recv_timeout(LONG).unwrap();
+        // 確定之後不再查詢，前面重複的要求也只查了一次
+        assert_eq!(c.queries.load(Ordering::SeqCst), 1);
+    }
+
+    /// 查不到時之後再查；再查期間沿用上次的結果，畫面不會回到「查詢中」。
+    #[test]
+    fn unknown_result_is_kept_while_retrying() {
+        let c = controlled();
+        c.answer.send(unknown("first")).unwrap();
+        assert_eq!(c.lookup.wait(LONG), unknown("first"));
+        assert_eq!(c.lookup.peek(), Some(unknown("first")));
+        // 操作要等的是新的一次查詢，等不到仍是無法確認
+        assert!(matches!(c.lookup.wait(SHORT), Relation::Unknown(_)));
+        c.answer.send(Relation::Same).unwrap();
+        assert_eq!(c.lookup.wait(LONG), Relation::Same);
+        assert_eq!(c.queries.load(Ordering::SeqCst), 2);
+    }
+
+    /// 結論改變才通知，否則「通知、更新畫面、再查詢」會不斷循環。
+    #[test]
+    fn only_changed_conclusions_are_reported() {
+        let c = controlled();
+        for (relation, reported) in [
+            (unknown("first"), true),
+            (unknown("second"), false),
+            (Relation::Other, true),
+        ] {
+            c.answer.send(relation.clone()).unwrap();
+            assert_eq!(c.lookup.wait(LONG), relation);
+            let limit = if reported { LONG } else { SHORT };
+            assert_eq!(c.changes.recv_timeout(limit).is_ok(), reported);
+        }
+        assert_eq!(c.lookup.peek(), Some(Relation::Other));
+        assert!(c.changes.recv_timeout(SHORT).is_err());
+    }
+
+    /// 查詢中不顯示警告，也不把設定檔當成登入者的。
+    #[test]
+    fn pending_status_neither_warns_nor_vouches() {
+        assert_eq!(Status::Pending.issue(), None);
+        assert!(!Status::Pending.is_own_account());
+        assert!(Status::Known(None).is_own_account());
+        for issue in [Issue::Other, Issue::Unknown] {
+            assert_eq!(Status::Known(Some(issue)).issue(), Some(issue));
+            assert!(!Status::Known(Some(issue)).is_own_account());
+        }
     }
 
     #[test]

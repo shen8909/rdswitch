@@ -71,7 +71,7 @@ impl AccountSource for CurrentSession {
     }
 }
 
-/// 登入這個工作階段的帳號（`DOMAIN\user`）；沒有人登入時是錯誤。
+/// 登入這個工作階段的帳號（`DOMAIN\user`）；沒有人登入時是錯誤。只讀取本機的紀錄，不連線到網域。
 pub fn session_account_name() -> io::Result<String> {
     let name = format!(
         r"{}\{}",
@@ -125,6 +125,7 @@ fn session_text(class: WTS_INFO_CLASS) -> io::Result<String> {
 }
 
 /// 由完整的帳號名稱（`DOMAIN\user`）查出 SID；群組、電腦等其他種類的同名主體視為錯誤。
+/// 網域帳號可能要等網域控制站回應，離線時會等很久，只可在背景執行緒呼叫（見 `account::Lookup`）。
 fn user_sid(account: &str) -> io::Result<Sid> {
     /// 網域名稱上限（DNS 名稱 255 字元加結尾 NUL）；內容用不到，但空間不足時呼叫會失敗。
     const MAX_DOMAIN: usize = 256;
