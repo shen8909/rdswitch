@@ -5,6 +5,7 @@ use crate::elevate;
 use crate::i18n::{tr, trf};
 #[cfg(all(unix, not(target_os = "macos")))]
 use crate::trust;
+use std::collections::HashMap;
 use std::env;
 use std::path::PathBuf;
 use std::process::Command;
@@ -236,12 +237,20 @@ fn split_field(line: &str) -> Option<(&str, &str)> {
     Some((field, rest.trim()))
 }
 
-/// 解析 macOS `ps` 的 uid、pid、command 欄位：只取有效使用者是 `euid`、
-/// 且執行檔名剛好是 `exe_name` 的行程，並排除 --service / --server。
+/// 解析 macOS `ps` 的輸出：只取有效使用者是 `euid`、且執行檔名剛好是 `exe_name` 的行程，
+/// 並排除 --service / --server。`commands` 是 uid、pid、command 欄位，`executables` 是
+/// pid、comm 欄位：command 是以空白串接的參數，無法分辨路徑中的空白，執行檔必須另外取得。
+/// 只出現在其中一份的行程是在兩次查詢之間結束的，略過。
 /// macOS 的 `pgrep -a` 不會輸出命令列（意思是「含祖先行程」），所以不能沿用 Linux 的 `pgrep -xa`。
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-fn parse_ps_gui_processes(ps_output: &str, exe_name: &str, euid: u32) -> Vec<(String, String)> {
-    ps_output
+fn parse_ps_gui_processes(
+    commands: &str,
+    executables: &str,
+    exe_name: &str,
+    euid: u32,
+) -> Vec<(String, String)> {
+    let exe_by_pid: HashMap<&str, &str> = executables.lines().filter_map(split_field).collect();
+    commands
         .lines()
         .filter_map(|line| {
             let (uid, rest) = split_field(line)?;
@@ -249,8 +258,7 @@ fn parse_ps_gui_processes(ps_output: &str, exe_name: &str, euid: u32) -> Vec<(St
                 return None;
             }
             let (pid, cmd) = split_field(rest)?;
-            let exe = exe_from_command_line(cmd)?;
-            let is_target = std::path::Path::new(&exe)
+            let is_target = std::path::Path::new(exe_by_pid.get(pid)?)
                 .file_name()
                 .is_some_and(|n| n == exe_name);
             let is_background = cmd.contains("--service") || cmd.contains("--server");
@@ -332,9 +340,11 @@ fn ps_columns(columns: &[&str]) -> Result<String, String> {
 /// 執行中的 GUI 行程（pid、命令列）。
 #[cfg(target_os = "macos")]
 fn gui_processes() -> Result<Vec<(String, String)>, String> {
-    let processes = ps_columns(&["uid", "pid", "command"])?;
+    let commands = ps_columns(&["uid", "pid", "command"])?;
+    let executables = ps_columns(&["pid", "comm"])?;
     Ok(parse_ps_gui_processes(
-        &processes,
+        &commands,
+        &executables,
         "RustDesk",
         effective_uid(),
     ))
@@ -1303,7 +1313,13 @@ mod gui_tests {
   501   503 /Applications/RustDesk.app/Contents/MacOS/service --service\n\
   501   504 /usr/bin/vim RustDesk\n\
   501   505 /Applications/RustDesk.app/Contents/MacOS/RustDesk\n";
-        let got = parse_ps_gui_processes(out, "RustDesk", 501);
+        let executables = "    1 /sbin/launchd\n\
+  501 /Applications/RustDesk.app/Contents/MacOS/RustDesk\n\
+  502 /Applications/RustDesk.app/Contents/MacOS/RustDesk\n\
+  503 /Applications/RustDesk.app/Contents/MacOS/service\n\
+  504 /usr/bin/vim\n\
+  505 /Applications/RustDesk.app/Contents/MacOS/RustDesk\n";
+        let got = parse_ps_gui_processes(out, executables, "RustDesk", 501);
         assert_eq!(
             got,
             [
@@ -1317,7 +1333,33 @@ mod gui_tests {
                 ),
             ]
         );
-        assert!(parse_ps_gui_processes("", "RustDesk", 501).is_empty());
+        assert!(parse_ps_gui_processes("", "", "RustDesk", 501).is_empty());
+        assert!(parse_ps_gui_processes(out, "", "RustDesk", 501).is_empty());
+    }
+
+    #[test]
+    fn parse_ps_output_handles_spaces_in_the_exe_path() {
+        let commands = "501 20 /Users/a/My Apps/RustDesk.app/Contents/MacOS/RustDesk --tray\n\
+501 21 /Users/a/My Apps/RustDesk.app/Contents/MacOS/RustDesk --server\n\
+501 22 /Users/a/Rust Desk/RustDesk Helper --x\n\
+501 23 /Volumes/RustDesk - Beta/RustDesk.app/Contents/MacOS/RustDesk\n";
+        let executables = "20 /Users/a/My Apps/RustDesk.app/Contents/MacOS/RustDesk\n\
+21 /Users/a/My Apps/RustDesk.app/Contents/MacOS/RustDesk\n\
+22 /Users/a/Rust Desk/RustDesk Helper\n\
+23 /Volumes/RustDesk - Beta/RustDesk.app/Contents/MacOS/RustDesk\n";
+        assert_eq!(
+            parse_ps_gui_processes(commands, executables, "RustDesk", 501),
+            [
+                (
+                    "20".to_string(),
+                    "/Users/a/My Apps/RustDesk.app/Contents/MacOS/RustDesk --tray".to_string()
+                ),
+                (
+                    "23".to_string(),
+                    "/Volumes/RustDesk - Beta/RustDesk.app/Contents/MacOS/RustDesk".to_string()
+                ),
+            ]
+        );
     }
 
     /// 快速切換使用者時，其他人的 RustDesk 也會出現在 ps 的輸出中。
@@ -1329,7 +1371,10 @@ mod gui_tests {
  -2 13 /Applications/RustDesk.app/Contents/MacOS/RustDesk\n\
   x 14 /Applications/RustDesk.app/Contents/MacOS/RustDesk\n\
 502\n502 15\n\n";
-        let pids: Vec<String> = parse_ps_gui_processes(out, "RustDesk", 502)
+        let executables: String = (10..=15)
+            .map(|pid| format!("{pid} /Applications/RustDesk.app/Contents/MacOS/RustDesk\n"))
+            .collect();
+        let pids: Vec<String> = parse_ps_gui_processes(out, &executables, "RustDesk", 502)
             .into_iter()
             .map(|(pid, _)| pid)
             .collect();
@@ -1341,16 +1386,26 @@ mod gui_tests {
         assert_eq!(pgrep_args(1000), ["-u", "1000", "-xa", "rustdesk"]);
     }
 
-    /// 以真的 ps 驗證欄位格式：必須找得到測試程式自己，且只屬於目前的使用者。
+    /// 以真的 ps 驗證欄位格式：找得到路徑含空白的行程，且只屬於目前的使用者。
     #[cfg(target_os = "macos")]
     #[test]
-    fn real_ps_output_contains_this_process() {
-        let exe = env::current_exe().unwrap();
-        let name = exe.file_name().unwrap().to_str().unwrap();
-        let processes = ps_columns(&["uid", "pid", "command"]).unwrap();
-        let pid = std::process::id().to_string();
+    fn real_ps_output_finds_a_process_in_a_path_with_spaces() {
+        let dir = env::temp_dir().join(format!("rdswitch ps {}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("rdswitch-fake-gui");
+        std::os::unix::fs::symlink("/bin/sleep", &exe).unwrap();
+        let mut child = Command::new(&exe).arg("60").spawn().unwrap();
+        let pid = child.id().to_string();
+
+        let commands = ps_columns(&["uid", "pid", "command"]);
+        let executables = ps_columns(&["pid", "comm"]);
+        child.kill().unwrap();
+        child.wait().unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        let (commands, executables) = (commands.unwrap(), executables.unwrap());
         let found = |euid| {
-            parse_ps_gui_processes(&processes, name, euid)
+            parse_ps_gui_processes(&commands, &executables, "rdswitch-fake-gui", euid)
                 .iter()
                 .any(|(p, _)| *p == pid)
         };
