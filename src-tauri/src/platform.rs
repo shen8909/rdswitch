@@ -161,6 +161,19 @@ pub fn account_label() -> String {
     }
 }
 
+/// 操作紀錄用的「登入這個工作階段的帳號」（`DOMAIN\user`），可能與執行本程式的帳號不同。
+/// 查不到時為 `unknown`。其他平台不會以 UAC 換成另一個帳號，沒有這個欄位。
+pub fn session_account_label() -> Option<String> {
+    #[cfg(windows)]
+    {
+        Some(winaccount::session_account_name().unwrap_or_else(|_| "unknown".into()))
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
 /// 執行本程式的帳號不是（或無法確認是）登入者時的原因。此時「每個帳號各自一份」的設定
 /// （`user_config_dir`、開機排程）屬於別人，不可代表登入者變更。
 pub fn account_issue() -> Option<Issue> {

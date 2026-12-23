@@ -43,7 +43,7 @@ pub struct Logger {
     /// 沒有在任何操作範圍內時使用的 correlation ID（代表本次執行）。
     session: String,
     /// 寫進操作紀錄的作業系統帳號。
-    account: String,
+    actor: record::Actor,
     /// 持有期間日誌資料夾無法被改名或替換。
     _dir: Option<securefs::SecureDir>,
 }
@@ -91,7 +91,7 @@ impl AuditLog for Logger {
         let line = record::audit_line(
             (self.clock)(),
             &self.correlation_id(),
-            &self.account,
+            &self.actor,
             action,
             target,
             result,
@@ -119,7 +119,7 @@ impl Logger {
             level: Level::Error,
             clock: SystemTime::now,
             session: new_correlation_id(),
-            account: String::new(),
+            actor: record::Actor::default(),
             _dir: None,
         }
     }
@@ -141,7 +141,10 @@ impl Logger {
             level: cfg.level,
             clock,
             session: new_correlation_id(),
-            account: platform::account_label(),
+            actor: record::Actor {
+                account: platform::account_label(),
+                session_account: platform::session_account_label(),
+            },
             _dir: Some(guard),
         };
         if let Some(e) = config_error {
@@ -292,7 +295,10 @@ mod tests {
             level: Level::Info,
             clock: || UNIX_EPOCH,
             session: "session".into(),
-            account: "PC\\tester".into(),
+            actor: record::Actor {
+                account: "PC\\tester".into(),
+                session_account: Some("PC\\signed-in".into()),
+            },
             _dir: None,
         }
     }
@@ -316,6 +322,10 @@ mod tests {
             "profile.create"
         );
         assert_eq!(field(&audit.0.lock().unwrap()[0], "account"), "PC\\tester");
+        assert_eq!(
+            field(&audit.0.lock().unwrap()[0], "session_account"),
+            "PC\\signed-in"
+        );
     }
 
     #[test]

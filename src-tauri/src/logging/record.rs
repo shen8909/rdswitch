@@ -120,6 +120,16 @@ struct AppRecord<'a> {
     stack: Option<String>,
 }
 
+/// 操作紀錄中的「誰」。名稱由作業系統提供並已驗證格式。
+#[derive(Debug, Default)]
+pub struct Actor {
+    /// 執行本程式的作業系統帳號。
+    pub account: String,
+    /// 登入這個工作階段的帳號，可能與 `account` 不同（UAC 輸入了另一個管理員）；
+    /// 沒有這種區別的平台為 `None`，不輸出這個欄位。
+    pub session_account: Option<String>,
+}
+
 #[derive(Serialize)]
 struct AuditRecord<'a> {
     time: String,
@@ -128,6 +138,8 @@ struct AuditRecord<'a> {
     module: &'static str,
     correlation_id: &'a str,
     account: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    session_account: Option<String>,
     message: String,
     action: &'a str,
     target: String,
@@ -158,7 +170,7 @@ pub fn app_line(
 pub fn audit_line(
     time: SystemTime,
     correlation_id: &str,
-    account: &str,
+    actor: &Actor,
     action: &str,
     target: &str,
     result: Outcome,
@@ -171,7 +183,8 @@ pub fn audit_line(
         module: "audit",
         correlation_id,
         // 帳號由作業系統提供並已驗證格式，只需中和控制字元
-        account: neutralize(account),
+        account: neutralize(&actor.account),
+        session_account: actor.session_account.as_deref().map(neutralize),
         message: format!("{action} {target}"),
         action,
         target,
@@ -216,20 +229,33 @@ mod tests {
 
     #[test]
     fn audit_line_carries_action_target_and_result() {
-        let line = audit_line(
-            UNIX_EPOCH,
-            "c1",
-            "PC\\alice",
-            "profile.delete",
-            "lab\nx",
-            Outcome::Failure,
-        );
-        let v: serde_json::Value = serde_json::from_str(&line.unwrap()).unwrap();
+        let line = |session_account: Option<&str>| {
+            let actor = Actor {
+                account: "PC\\admin".into(),
+                session_account: session_account.map(Into::into),
+            };
+            let line = audit_line(
+                UNIX_EPOCH,
+                "c1",
+                &actor,
+                "profile.delete",
+                "lab\nx",
+                Outcome::Failure,
+            );
+            serde_json::from_str::<serde_json::Value>(&line.unwrap()).unwrap()
+        };
+        let v = line(Some("PC\\alice\n"));
         assert_eq!(v["log_type"], "audit");
-        assert_eq!(v["account"], "PC\\alice");
+        assert_eq!(v["account"], "PC\\admin");
+        assert_eq!(v["session_account"], "PC\\alice ");
         assert_eq!(v["action"], "profile.delete");
         assert_eq!(v["target"], "lab x");
         assert_eq!(v["result"], "failure");
+        // 沒有這種區別的平台不輸出欄位，而不是輸出 null
+        assert!(!line(None)
+            .as_object()
+            .unwrap()
+            .contains_key("session_account"));
     }
 
     #[test]

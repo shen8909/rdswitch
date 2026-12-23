@@ -123,7 +123,7 @@ Files: `profiles.json`, `favorites.json`, `settings.json` (language), `backups/`
 | macOS / Linux | `logs/` inside the data folder |
 | root | `/Library/Logs/rdswitch` (macOS), `/var/log/rdswitch` (Linux) |
 
-`app_*.log` holds application and error records, `audit_*.log` records actions (switching, adding/editing/deleting profiles, favorites, language, autostart, updates, plus restores after a failed switch and the clean-up of old config backups). Records are JSON Lines with UTC timestamps. Profile names are logged, and action records include the OS account (`DOMAIN\user` on Windows, the uid elsewhere); server fields and keys are not logged. On Windows every user of the computer can read them.
+`app_*.log` holds application and error records, `audit_*.log` records actions (switching, adding/editing/deleting profiles, favorites, language, autostart, updates, plus restores after a failed switch and the clean-up of old config backups). Records are JSON Lines with UTC timestamps. Profile names are logged, and action records include the OS account the app runs as (`account`: `DOMAIN\user` on Windows, the uid elsewhere) and, on Windows, the account signed in to the session (`session_account`); server fields and keys are not logged. On Windows every user of the computer can read them.
 
 Files rotate daily and at 10 MB, and old files are gzip-compressed. Application logs are kept for 30 days (200 MB at most), action logs for 180 days (300 MB at most). To change this, put a `logging.json` in the log folder and restart; values outside the allowed range are clamped, and if the file cannot be read or parsed the action log uses the maximum retention so nothing is deleted early:
 
