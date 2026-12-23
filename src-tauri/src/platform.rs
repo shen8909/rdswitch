@@ -648,14 +648,49 @@ fn unprotected_exe_message(u: &winexetrust::Untrusted) -> String {
     )
 }
 
+/// 把拒絕執行的原因寫入日誌。畫面每次更新都會重新檢查，同樣的原因只記一次，
+/// 才不會洗掉其他紀錄；通過檢查之後再次被拒絕會重新記錄。
+#[cfg(not(target_os = "macos"))]
+struct RefusalLog(std::sync::Mutex<Option<String>>);
+
+#[cfg(not(target_os = "macos"))]
+impl RefusalLog {
+    const fn new() -> Self {
+        Self(std::sync::Mutex::new(None))
+    }
+
+    /// `refusal`：這次檢查的結果，`None` 代表通過。
+    fn observe(&self, refusal: Option<String>, log: impl FnOnce(&str)) {
+        let mut last = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if *last != refusal {
+            if let Some(reason) = &refusal {
+                log(reason);
+            }
+            *last = refusal;
+        }
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+static REFUSALS: RefusalLog = RefusalLog::new();
+
+#[cfg(not(target_os = "macos"))]
+fn log_refusal(reason: &str) {
+    crate::logging::warn(
+        "platform",
+        &format!("拒絕以管理員權限執行 RustDesk：{reason}"),
+    );
+}
+
 /// RustDesk 可執行檔（含 `--option` 命令列介面）。找不到回傳 `err.no_exe`；
 /// 找到但可能被一般使用者更改或替換時也回傳錯誤，不改試其他位置，也絕不退回 PATH 搜尋。
 /// macOS 不以管理員權限執行 RustDesk（見 `ensure_service_switch_supported`），一律回傳錯誤。
 pub fn rustdesk_exe() -> Result<RustdeskExe, String> {
     #[cfg(windows)]
     {
-        let inner = winexetrust::verify(&locate_windows_rustdesk()?)
-            .map_err(|u| unprotected_exe_message(&u))?;
+        let checked = winexetrust::verify(&locate_windows_rustdesk()?);
+        REFUSALS.observe(checked.as_ref().err().map(ToString::to_string), log_refusal);
+        let inner = checked.map_err(|u| unprotected_exe_message(&u))?;
         Ok(RustdeskExe { inner })
     }
     #[cfg(target_os = "macos")]
@@ -664,7 +699,13 @@ pub fn rustdesk_exe() -> Result<RustdeskExe, String> {
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
-        trust::find_trusted_exe(trust::LINUX_RUSTDESK, &unix_realpath, &unix_lstat)
+        let checked = trust::find_trusted_exe(trust::LINUX_RUSTDESK, &unix_realpath, &unix_lstat);
+        let refusal = checked.as_ref().err();
+        REFUSALS.observe(
+            refusal.map(|u| format!("{}: {}", u.path().display(), u.reason())),
+            log_refusal,
+        );
+        checked
             .map_err(|u| {
                 trf(
                     "err.untrusted_exe",
@@ -749,12 +790,42 @@ pub fn service_installed() -> bool {
 
 const NEED_ADMIN_MSG: &str = "privileges required";
 
+/// 直接以管理員權限執行 RustDesk 的指令。
+///
+/// Windows 會從工作目錄與 PATH 尋找 DLL 和子程式，而本程式的這兩個值來自啟動它的使用者環境，
+/// 因此都不沿用：工作目錄改為 RustDesk 的資料夾（`exe` 已確認只有管理員能更改），PATH 只留系統資料夾。
+#[allow(unused_mut)]
+fn rustdesk_command(exe: &RustdeskExe) -> Result<Command, String> {
+    let mut c = command(exe.path());
+    #[cfg(windows)]
+    {
+        let folder = exe.path().parent().ok_or("RustDesk has no folder")?;
+        c.current_dir(folder).env("PATH", system_search_path()?);
+    }
+    Ok(c)
+}
+
+/// 只含系統資料夾的 PATH：與 Windows 預設的系統 PATH 相同，都只有管理員能寫入。
+#[cfg(windows)]
+fn system_search_path() -> Result<std::ffi::OsString, String> {
+    let system = known_folder(&FOLDERID_SYSTEM)?;
+    env::join_paths([
+        system.clone(),
+        known_folder(&FOLDERID_WINDOWS)?,
+        system.join("Wbem"),
+        system.join(r"WindowsPowerShell\v1.0"),
+    ])
+    .map_err(|e| e.to_string())
+}
+
 /// 透過 `rustdesk --option <key> <value>` 設定執行中的 RustDesk（空字串 = 清除）。
 pub fn rustdesk_set_option(exe: &RustdeskExe, key: &str, value: &str) -> Result<(), String> {
-    let out = command(exe.path())
+    let run_failed = |e: String| trf("err.run_rustdesk", &[("err", &e)]);
+    let out = rustdesk_command(exe)
+        .map_err(run_failed)?
         .args(["--option", key, value])
         .output()
-        .map_err(|e| trf("err.run_rustdesk", &[("err", &e.to_string())]))?;
+        .map_err(|e| run_failed(e.to_string()))?;
     let text = format!(
         "{}{}",
         String::from_utf8_lossy(&out.stdout),
@@ -859,7 +930,11 @@ pub fn rustdesk_set_options_elevated(
 /// 向執行中的 RustDesk 詢問某個 option 目前的值；讀不到（權限或輸出被吞）回傳 None。
 pub fn rustdesk_get_option(key: &str) -> Option<String> {
     let exe = rustdesk_exe().ok()?;
-    let out = command(exe.path()).args(["--option", key]).output().ok()?;
+    let out = rustdesk_command(&exe)
+        .ok()?
+        .args(["--option", key])
+        .output()
+        .ok()?;
     if !out.status.success() {
         return None;
     }
@@ -1222,10 +1297,11 @@ mod exe_trust_tests {
     use winacl::Violation;
     use winexetrust::{Reason, Untrusted};
 
-    /// 每一種原因都要有說明，並指出有問題的位置，不可把翻譯鍵或變數名稱顯示給使用者。
+    /// 每一種原因都要有說明，並指出有問題的位置，不可把翻譯鍵或變數名稱顯示給使用者；
+    /// 日誌也要留下位置與細節（SID 不可被當成機密遮掉）。
     #[test]
     fn every_refusal_names_the_place_and_the_reason() {
-        let sid = "S-1-5-32-545";
+        let sid = "S-1-5-21-1111111111-2222222222-3333333333-1001";
         let reasons = [
             (Reason::NotLocalPath, ""),
             (Reason::Redirected, ""),
@@ -1249,12 +1325,45 @@ mod exe_trust_tests {
         let mut seen = std::collections::BTreeSet::new();
         for (reason, detail) in reasons {
             let path = PathBuf::from(r"D:\遠端 工具\RustDesk");
-            let message = unprotected_exe_message(&Untrusted { path, reason });
+            let refusal = Untrusted { path, reason };
+            let logged = crate::logging::sanitize(&refusal.to_string());
+            assert!(logged.contains(r"D:\遠端 工具\RustDesk"), "{logged}");
+            assert!(logged.contains(detail), "{logged}");
+            assert!(seen.insert(logged.clone()), "原因無法分辨：{logged}");
+            let message = unprotected_exe_message(&refusal);
             assert!(message.contains(r"D:\遠端 工具\RustDesk"), "{message}");
             assert!(message.contains(detail), "{message}");
             assert!(!message.contains("trust."), "{message}");
             assert!(!message.contains(['{', '}']), "{message}");
             assert!(seen.insert(message.clone()), "原因無法分辨：{message}");
+        }
+    }
+
+    /// 工作目錄與 PATH 都不沿用使用者環境，而且只指向非管理員無法寫入的資料夾。
+    #[test]
+    fn rustdesk_runs_from_its_own_folder_with_system_folders_only() {
+        // 只組出指令，不執行；以系統內建的程式代替 RustDesk
+        let program = windows_dir().join("regedit.exe");
+        let exe = RustdeskExe {
+            inner: winexetrust::verify(&program).unwrap(),
+        };
+        let command = rustdesk_command(&exe).unwrap();
+        assert_eq!(command.get_program(), exe.path());
+        assert_eq!(command.get_current_dir(), exe.path().parent());
+        let envs: Vec<_> = command.get_envs().collect();
+        let [(name, Some(path))] = envs[..] else {
+            panic!("{envs:?}");
+        };
+        assert_eq!(name, "PATH");
+        let folders: Vec<_> = env::split_paths(path).collect();
+        assert_eq!(folders.len(), 4);
+        for folder in folders {
+            let folder = securefs::long_path(&folder).unwrap();
+            let opened = securefs::open_in_place(&folder, securefs::Sharing::ReadWrite)
+                .unwrap()
+                .unwrap_or_else(|| panic!("{}", folder.display()));
+            winacl::verify_admin_only(&opened)
+                .unwrap_or_else(|e| panic!("{}: {e}", folder.display()));
         }
     }
 
@@ -1274,6 +1383,30 @@ mod exe_trust_tests {
             started.elapsed()
         );
         assert!(exe.path().is_file());
+    }
+}
+
+#[cfg(all(test, not(target_os = "macos")))]
+mod refusal_log_tests {
+    use super::*;
+
+    /// 畫面反覆更新時不重複記錄；原因改變，或通過之後再次被拒絕，都要再記一次。
+    #[test]
+    fn the_same_refusal_is_logged_once_until_something_changes() {
+        let refusals = RefusalLog::new();
+        let mut logged = vec![];
+        for refusal in [
+            Some("a"),
+            Some("a"),
+            Some("b"),
+            None,
+            None,
+            Some("b"),
+            Some("b"),
+        ] {
+            refusals.observe(refusal.map(str::to_string), |r| logged.push(r.to_string()));
+        }
+        assert_eq!(logged, ["a", "b", "b"]);
     }
 }
 
