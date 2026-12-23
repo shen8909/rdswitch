@@ -102,6 +102,41 @@ pub fn app_data_dir() -> PathBuf {
     }
 }
 
+/// 日誌資料夾，以及是否要以嚴格模式檢查路徑（提權執行時）。
+///
+/// Windows 版一律以管理員身分執行（manifest），固定使用 `<Windows>\Logs\rdswitch`
+/// （一般使用者只能讀取）；Unix 以 root 執行時用系統日誌資料夾，否則用自己的資料目錄。
+pub fn log_dir() -> (PathBuf, bool) {
+    #[cfg(windows)]
+    {
+        (windows_dir().join("Logs").join("rdswitch"), true)
+    }
+    #[cfg(not(windows))]
+    {
+        if !is_elevated() {
+            (app_data_dir().join("logs"), false)
+        } else if cfg!(target_os = "macos") {
+            (PathBuf::from("/Library/Logs/rdswitch"), true)
+        } else {
+            (PathBuf::from("/var/log/rdswitch"), true)
+        }
+    }
+}
+
+/// 操作紀錄用的作業系統帳號：Windows 為 `DOMAIN\user`，Unix 為 `uid:N`。
+/// 取不到時為 `unknown`（不退回可被竄改的環境變數）。
+pub fn account_label() -> String {
+    #[cfg(windows)]
+    {
+        current_account().unwrap_or_else(|_| "unknown".into())
+    }
+    #[cfg(unix)]
+    {
+        // SAFETY: getuid 不接受參數、不會失敗，也沒有副作用。
+        format!("uid:{}", unsafe { libc::getuid() })
+    }
+}
+
 /// 系統的顯示語言（語系字串，如 `zh-TW`、`ja-JP`、`en_US.UTF-8`）；偵測不到回傳空字串。
 pub fn system_locale() -> String {
     #[cfg(windows)]
@@ -745,9 +780,14 @@ pub fn rustdesk_set_options_elevated(
         if elevate::is_cancelled(out.status.code()) {
             return Err(tr("err.elevate_cancelled"));
         }
-        return Err(trf(
-            "err.elevate_failed",
-            &[("err", stderr.trim()), ("status", &out.status.to_string())],
+        let status = out.status.to_string();
+        // stderr 來自帶著欄位值的腳本，只顯示在畫面上，日誌只記結束狀態
+        return Err(crate::logging::hide_message(
+            trf(
+                "err.elevate_failed",
+                &[("err", stderr.trim()), ("status", &status)],
+            ),
+            format!("提升權限執行失敗（{status}）"),
         ));
     }
     Ok(elevate::parse_outcome(

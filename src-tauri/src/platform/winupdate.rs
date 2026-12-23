@@ -54,7 +54,7 @@ impl<'a> Stage<'a> {
         if result.is_err() {
             drop(dir);
             if let Err(e) = self.clean() {
-                eprintln!("清除更新安裝檔失敗：{e}");
+                crate::logging::warn("updater", &format!("清除更新安裝檔失敗：{e}"));
             }
         }
         result

@@ -102,6 +102,24 @@ The app can check for a newer version and install it in place — no need to dow
 
 Files: `profiles.json`, `favorites.json`, `settings.json` (language), `backups/`.
 
+### Logs
+
+| Runs as | Log folder |
+|---|---|
+| Windows | `C:\Windows\Logs\rdswitch` (read-only for standard users) |
+| macOS / Linux | `logs/` inside the data folder |
+| root | `/Library/Logs/rdswitch` (macOS), `/var/log/rdswitch` (Linux) |
+
+`app_*.log` holds application and error records, `audit_*.log` records actions (switching, adding/editing/deleting profiles, favorites, language, autostart, updates). Records are JSON Lines with UTC timestamps. Profile names are logged, and action records include the OS account (`DOMAIN\user` on Windows, the uid elsewhere); server fields and keys are not logged. On Windows every user of the computer can read them.
+
+Files rotate daily and at 10 MB, and old files are gzip-compressed. Application logs are kept for 30 days (200 MB at most), action logs for 180 days (300 MB at most). To change this, put a `logging.json` in the log folder and restart; values outside the allowed range are clamped, and if the file cannot be read or parsed the action log uses the maximum retention so nothing is deleted early:
+
+```json
+{ "level": "INFO", "max_file_mb": 10, "compress": true,
+  "app_retention_days": 30, "app_total_mb": 200,
+  "audit_retention_days": 180, "audit_total_mb": 300 }
+```
+
 ## Build
 
 Requirements: Node 18+, [rustup](https://rustup.rs) (the exact Rust version, with `rustfmt` and `clippy`, is pinned in `rust-toolchain.toml` and installed for you with `rustup install`), and the [Tauri prerequisites](https://tauri.app/start/prerequisites/) for your OS (Linux: `libwebkit2gtk-4.1-dev libayatana-appindicator3-dev`).
