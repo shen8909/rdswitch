@@ -232,6 +232,50 @@ test("切換失敗訊息或指令本身失敗都會解除停用", async () => {
   assert.ok(broken.$("toast").textContent.includes("ipc"));
 });
 
+/** 回傳樣式表中某個選擇器第一次出現的宣告區塊。 */
+function cssBlock(css, selector) {
+  const at = css.indexOf(`\n${selector} {`);
+  assert.ok(at >= 0, `找不到 ${selector}`);
+  return css.slice(at, css.indexOf("}", at));
+}
+
+test("可點的控制項至少 44x44", () => {
+  const css = read("src/style.css");
+  const px = (selector, prop) => Number(new RegExp(`[^-]${prop}: (\\d+)px`).exec(cssBlock(css, selector))?.[1] ?? 0);
+  for (const selector of [".btn", ".icon-btn", ".star", ".more, .more-ph"]) {
+    assert.ok(px(selector, "min-width") >= 44, `${selector} 寬度不足`);
+    assert.ok(px(selector, "min-height") >= 44, `${selector} 高度不足`);
+  }
+  for (const selector of [".menu button", ".select", ".field input, .field textarea", ".upd-notes summary"]) {
+    assert.ok(px(selector, "min-height") >= 44, `${selector} 高度不足`);
+  }
+});
+
+test("文字與輸入框邊框的對比（淺色與深色）", () => {
+  const css = read("src/style.css");
+  const luminance = (hex) => {
+    const [r, g, b] = [1, 3, 5]
+      .map((i) => parseInt(hex.slice(i, i + 2), 16) / 255)
+      .map((v) => (v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4));
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+  };
+  const ratio = (a, b) => {
+    const [hi, lo] = [luminance(a), luminance(b)].sort((x, y) => y - x);
+    return (hi + 0.05) / (lo + 0.05);
+  };
+  const values = (name) => [...css.matchAll(new RegExp(`--${name}: (#[0-9a-f]{6})`, "g"))].map((m) => m[1]);
+  const mix = (top, bottom, a) =>
+    "#" + [1, 3, 5].map((i) => Math.round(parseInt(top.slice(i, i + 2), 16) * a + parseInt(bottom.slice(i, i + 2), 16) * (1 - a)).toString(16).padStart(2, "0")).join("");
+  for (const i of [0, 1]) {
+    const of = (name) => values(name)[i];
+    // 使用中那一列的底色是 --ok-bg 以 38% 疊在 --card 上
+    const inUseRow = mix(of("ok-bg"), of("card"), 0.38);
+    assert.ok(ratio(of("mute"), inUseRow) >= 4.5, "使用中列的次要文字");
+    assert.ok(ratio(of("danger"), of("hover")) >= 4.5, "選單「刪除」的滑過底色");
+    for (const ground of ["card", "bg"]) assert.ok(ratio(of("field-line"), of(ground)) >= 3, `輸入框邊框對 --${ground}`);
+  }
+});
+
 test("開關關閉狀態的非文字對比至少 3:1（淺色與深色）", () => {
   const css = read("src/style.css");
   const luminance = (hex) => {
