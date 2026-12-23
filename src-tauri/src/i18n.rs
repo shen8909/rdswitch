@@ -294,19 +294,19 @@ const TABLE: &[(&str, [&str; 4])] = &[
     (
         "err.service_stopped",
         [
-            "RustDesk 已安裝為系統服務，但服務目前沒有執行，這時切換不會生效。請先啟動 RustDesk 服務再試一次",
-            "RustDesk is installed as a system service, but the service is not running, so switching would have no effect. Start the RustDesk service and try again.",
-            "RustDesk 已安装为系统服务，但服务当前没有运行，此时切换不会生效。请先启动 RustDesk 服务再试一次",
-            "RustDesk はシステムサービスとしてインストールされていますが、サービスが実行されていないため、切り替えても反映されません。RustDesk サービスを開始してから再度お試しください",
+            "RustDesk 已安裝為系統服務，但服務目前沒有執行，這時切換不會生效。請先啟動 RustDesk 服務再試一次（Windows：在「服務」中啟動 RustDesk Service；Linux：執行 sudo systemctl start rustdesk）",
+            "RustDesk is installed as a system service, but the service is not running, so switching would have no effect. Start the RustDesk service and try again (Windows: start “RustDesk Service” in the Services app; Linux: run sudo systemctl start rustdesk).",
+            "RustDesk 已安装为系统服务，但服务当前没有运行，此时切换不会生效。请先启动 RustDesk 服务再试一次（Windows：在“服务”中启动 RustDesk Service；Linux：运行 sudo systemctl start rustdesk）",
+            "RustDesk はシステムサービスとしてインストールされていますが、サービスが実行されていないため、切り替えても反映されません。RustDesk サービスを開始してから再度お試しください（Windows：「サービス」で RustDesk Service を開始、Linux：sudo systemctl start rustdesk を実行）",
         ],
     ),
     (
         "err.service_unknown",
         [
-            "無法確認 RustDesk 的系統服務是否正在執行，因此無法切換：{err}",
-            "Could not confirm that the RustDesk system service is running, so the server cannot be switched: {err}",
-            "无法确认 RustDesk 的系统服务是否正在运行，因此无法切换：{err}",
-            "RustDesk のシステムサービスが実行中かどうかを確認できないため、切り替えできません：{err}",
+            "無法確認 RustDesk 的系統服務是否正在執行，因此無法切換：{err}。請確認 RustDesk 服務已啟動再試一次（Windows：「服務」中的 RustDesk Service；Linux：systemctl status rustdesk）",
+            "Could not confirm that the RustDesk system service is running, so the server cannot be switched: {err}. Make sure the RustDesk service is started and try again (Windows: “RustDesk Service” in the Services app; Linux: systemctl status rustdesk).",
+            "无法确认 RustDesk 的系统服务是否正在运行，因此无法切换：{err}。请确认 RustDesk 服务已启动再试一次（Windows：“服务”中的 RustDesk Service；Linux：systemctl status rustdesk）",
+            "RustDesk のシステムサービスが実行中かどうかを確認できないため、切り替えできません：{err}。RustDesk サービスが開始されていることを確認してから再度お試しください（Windows：「サービス」の RustDesk Service、Linux：systemctl status rustdesk）",
         ],
     ),
     (

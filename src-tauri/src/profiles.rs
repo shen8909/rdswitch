@@ -320,16 +320,22 @@ fn user_config() -> PathBuf {
 
 /// 目前生效的四個欄位（沒有名稱）：服務正在執行且有權限時，向執行中的 RustDesk 詢問
 /// （設定檔可能與記憶體不一致）；任何一欄問不到就整組改用設定檔，不混用兩種來源。
-/// 服務沒有執行時不詢問：RustDesk 會改讀執行本程式的帳號自己的設定，卻看不出來源不同。
+/// 已安裝服務卻沒有執行（或無法確認）時回傳 `None`：服務的設定問不到，RustDesk 會改讀執行本程式的
+/// 帳號自己的設定，卻看不出來源不同；設定檔也不是服務使用的那一份。
 /// 只供顯示，不是切換與還原時的原值：RustDesk 被拒絕執行時這裡改用設定檔（原因已寫入日誌），
 /// 切換則由 `apply_via_cli` 直接回報錯誤。
 /// 只能看設定檔、而它屬於另一個帳號（或還沒查完）時回傳 `None`：不可把別人的設定顯示成登入者的。
 /// `account` 由呼叫端查詢一次後傳入。
 pub fn current(account: Status) -> Option<Profile> {
-    if platform::service_installed()
-        && platform::elevation().allows_admin_operations()
-        && platform::service_running()
-    {
+    let source = config_source(
+        platform::service_installed() && platform::service_switch_supported(),
+        platform::service_running,
+        || platform::elevation().allows_admin_operations(),
+    );
+    if source == ConfigSource::Unavailable {
+        return None;
+    }
+    if source == ConfigSource::Service {
         // 四個欄位共用同一次檢查，並持有到全部問完
         if let Ok(exe) = platform::rustdesk_exe() {
             static UNREADABLE: logging::OnChange = logging::OnChange::new();
@@ -347,6 +353,33 @@ pub fn current(account: Status) -> Option<Profile> {
             .map(|t| config_in(&t))
             .unwrap_or_default()
     })
+}
+
+/// 目前的設定要從哪裡得知。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ConfigSource {
+    /// 向執行中的服務詢問。
+    Service,
+    /// 使用者設定檔。
+    File,
+    Unavailable,
+}
+
+/// `service`：已安裝服務，而且平台支援查詢它（macOS 不支援，只能看設定檔）。
+fn config_source(
+    service: bool,
+    running: impl FnOnce() -> bool,
+    elevated: impl FnOnce() -> bool,
+) -> ConfigSource {
+    if !service {
+        ConfigSource::File
+    } else if !running() {
+        ConfigSource::Unavailable
+    } else if elevated() {
+        ConfigSource::Service
+    } else {
+        ConfigSource::File // 沒有權限詢問；切換時才會要求提升權限
+    }
 }
 
 /// 使用者設定檔屬於登入者本人時才讀取。
@@ -712,6 +745,18 @@ mod tests {
             || panic!("已安裝服務，不可改設定檔"),
         );
         assert_eq!(e, Err("not running".into()));
+    }
+
+    #[test]
+    fn stopped_service_has_no_current_config() {
+        use ConfigSource::{File, Service, Unavailable};
+        for elevated in [true, false] {
+            assert_eq!(config_source(true, || false, || elevated), Unavailable);
+            let unused = || panic!("沒有安裝服務，不必查詢");
+            assert_eq!(config_source(false, unused, || elevated), File);
+        }
+        assert_eq!(config_source(true, || true, || true), Service);
+        assert_eq!(config_source(true, || true, || false), File);
     }
 
     /// 另一個帳號的設定檔不可顯示成登入者目前的設定。
