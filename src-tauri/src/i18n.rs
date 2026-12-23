@@ -350,10 +350,10 @@ const TABLE: &[(&str, [&str; 4])] = &[
     (
         "trust.redirected",
         [
-            "路徑經過連結、掛載點或對應的磁碟代號，實際位置不同",
-            "the path goes through a link, mount point, or mapped drive letter and leads to a different location",
-            "路径经过链接、挂载点或映射的盘符，实际位置不同",
-            "パスがリンク、マウントポイント、または割り当てられたドライブ文字を経由しており、実際の場所が異なります",
+            "路徑經過無法確認安全的連結（例如通往網路位置）、掛載點或對應的磁碟代號",
+            "the path goes through a link that cannot be confirmed as safe (for example, one that leads to a network location), a mount point, or a mapped drive letter",
+            "路径经过无法确认安全的链接（例如通往网络位置）、挂载点或映射的盘符",
+            "パスが、安全性を確認できないリンク（ネットワーク上の場所を指すものなど）、マウントポイント、または割り当てられたドライブ文字を経由しています",
         ],
     ),
     ("trust.wrong_type", ["不是一般的檔案或資料夾", "not a regular file or folder", "不是普通的文件或文件夹", "通常のファイルまたはフォルダーではありません"]),

@@ -2,8 +2,8 @@
 //!
 //! 本程式以系統管理員身分執行（`requireAdministrator`）。安裝程式允許自訂資料夾；裝在一般使用者
 //! 可寫入的位置時，其他程式可以替換執行檔或放進 DLL，等使用者同意 UAC 就得到系統管理員權限。
-//! 判斷規則與執行 RustDesk 之前的檢查相同，見 `winexetrust`；另外接受只有系統管理員能更改的
-//! 資料夾連結（例如 Program Files 被移到其他磁碟），連結本身與實際位置都要通過完整的檢查。
+//! 判斷規則與執行 RustDesk 之前的檢查相同，見 `winexetrust`；路徑經過資料夾連結（例如
+//! Program Files 被移到其他磁碟）時，連結本身與實際位置都要通過完整的檢查。
 //!
 //! 無法判定時（讀不到權限、連結通往網路位置、查不到本程式有沒有提升權限）一律拒絕（fail closed）。
 //! 檔案只是暫時被其他程式使用時會重試，仍然無法檢查才拒絕。
@@ -68,10 +68,7 @@ fn check(
         path: UNKNOWN_EXE.into(),
         reason: Reason::Unreadable(e),
     })?;
-    retry_while_in_use(
-        &|| winexetrust::verify_through_links(&exe).map(drop),
-        &thread::sleep,
-    )
+    retry_while_in_use(&|| winexetrust::verify(&exe).map(drop), &thread::sleep)
 }
 
 /// 檔案使用中才重試，每次都從頭完整檢查；其他結果直接採用。最後仍在使用中就視為無法確認。
