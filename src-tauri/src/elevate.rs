@@ -32,6 +32,8 @@ const MISMATCH: &str = "__RDSWITCH_MISMATCH__";
 const DISABLED_NOTE: &str = "rdswitch: RustDesk settings are disabled";
 /// RustDesk 沒有在時限內回應時，腳本印到 stderr 的一行。
 const TIMEOUT_NOTE: &str = "rdswitch: RustDesk did not respond in time";
+/// RustDesk 服務沒有執行時，腳本印到 stderr 的一行。
+const STOPPED_NOTE: &str = "rdswitch: the RustDesk service is not running";
 /// 逾時送出 TERM 之後，再等幾秒仍不結束就強制結束。
 const KILL_AFTER_SECS: u64 = 5;
 
@@ -67,6 +69,8 @@ pub fn valid_abs_path(p: &str) -> bool {
 pub struct Plan<'a> {
     /// 要執行的 rustdesk（已通過 trust 檢查的絕對路徑）。
     pub exe: &'a str,
+    /// 查詢 RustDesk 服務狀態的指令與參數（第一項是絕對路徑），正在執行時恰好輸出 `active`。
+    pub service_query: &'a [&'a str],
     pub changes: &'a [(&'a str, &'a str)],
     /// 設定之前由 root 讀出並印到 stdout 的檔案（以 `parse_dump` 取回）；不存在就略過，
     /// 是 symlink 就中止。只應是 root 擁有的路徑（服務設定）。
@@ -100,8 +104,14 @@ fn prelude(root_home: &str) -> String {
 /// 最後逐項讀回比對。原值讀不到就中止（未做變更）；開始變更之後任何一步失敗，
 /// 由 EXIT trap 還原所有選項並讀回確認（讀不到也算還原失敗）；還原期間忽略中斷訊號。
 ///
+/// `rds_limit <指令…>`：在時限內執行指令。使用 coreutils 的 `timeout`（逾時的結束碼是 124，
+/// 或強制結束時的 137），沒有這個指令的系統則不限時。
+///
 /// `rds_run <參數…>`：在時限內執行 rustdesk；逾時視為失敗，與其他失敗一樣會還原。
-/// 使用 coreutils 的 `timeout`（結束碼 124，或強制結束時的 137），沒有這個指令的系統則不限時。
+///
+/// `rds_ready`：確認 RustDesk 服務正在執行。服務停止時 `--option` 會改讀寫 root 自己的設定檔而且
+/// 不會失敗（見 `platform::service`），使用者輸入密碼的這段時間服務也可能停止，因此在讀取原值之前
+/// 確認一次，之後每次寫入（`rds_set`，包含還原）之前再確認一次。
 ///
 /// `rds_get <名稱>`：讀取一個選項；原始輸出必須恰為一行，且不是「設定已停用」的訊息
 /// （規則同 `switch::parse_reading`），否則視為讀不到。`$(...)` 會去掉所有行尾，分不出「空值」「零輸出」與「雜訊加空值」，
@@ -111,8 +121,27 @@ pub fn build_script(plan: &Plan) -> Result<String, String> {
     if !valid_abs_path(plan.exe) || !valid_abs_path(plan.root_home) || plan.changes.is_empty() {
         return Err(bad());
     }
+    if !plan
+        .service_query
+        .first()
+        .is_some_and(|p| valid_abs_path(p))
+        || !plan.service_query.iter().all(|a| clean(a))
+    {
+        return Err(bad());
+    }
+    let service_query: Vec<String> = plan.service_query.iter().map(|a| sh_quote(a)).collect();
     let exe = sh_quote(plan.exe);
     let mut parts = vec![prelude(plan.root_home)];
+    parts.push(format!(
+        r#"rds_limit() {{ if t=$(command -v timeout); then "$t" -k {KILL_AFTER_SECS} {limit} "$@"; else "$@"; fi; }}"#,
+        limit = plan.option_limit.as_secs().max(1), // 0 代表不限時
+    ));
+    parts.push(format!(
+        r#"rds_ready() {{ a=$(rds_limit {query}) || :; if [ "$a" != active ]; then echo {note} >&2; return 1; fi; }}"#,
+        query = service_query.join(" "),
+        note = sh_quote(STOPPED_NOTE),
+    ));
+    parts.push("rds_ready".into());
     for (i, src) in plan.dumps.iter().enumerate() {
         if !valid_abs_path(src) {
             return Err(bad());
@@ -120,10 +149,10 @@ pub fn build_script(plan: &Plan) -> Result<String, String> {
         parts.push(format!("rds_dump {i} {}", sh_quote(src)));
     }
     parts.push(format!(
-        r#"rds_run() {{ if t=$(command -v timeout); then "$t" -k {KILL_AFTER_SECS} {limit} {exe} "$@" || {{ c=$?; case $c in 124|137) echo {note} >&2;; esac; return $c; }}; else {exe} "$@"; fi; }}"#,
-        limit = plan.option_limit.as_secs().max(1), // 0 代表不限時
+        r#"rds_run() {{ rds_limit {exe} "$@" || {{ c=$?; case $c in 124|137) echo {note} >&2;; esac; return $c; }}; }}"#,
         note = sh_quote(TIMEOUT_NOTE),
     ));
+    parts.push(r#"rds_set() { rds_ready && rds_run --option "$1" "$2"; }"#.into());
     parts.push(format!(
         r#"nl=$(printf '\nx'); nl=${{nl%x}}; rds_get() {{ v=$(rds_run --option "$1" && printf x) || exit 1; case "$v" in *"${{nl}}x") v=${{v%"${{nl}}x"}};; *) v=$nl;; esac; case "$v" in *"$nl"*) echo "rdswitch: unexpected output for $1" >&2; exit 1;; esac; if [ "$v" = {disabled} ]; then echo {note} >&2; exit 1; fi; printf '%s\n' "$v"; }}"#,
         disabled = sh_quote(switch::SETTINGS_DISABLED),
@@ -137,11 +166,11 @@ pub fn build_script(plan: &Plan) -> Result<String, String> {
         }
         let (key, value) = (sh_quote(key), sh_quote(value));
         snapshot.push(format!("o{i}=$(rds_get {key})"));
-        set.push(format!("rds_run --option {key} {value}"));
+        set.push(format!("rds_set {key} {value}"));
         check.push(format!(
             r#"r{i}=$(rds_get {key}); if [ "$r{i}" != {value} ]; then printf '%s\n' '{MISMATCH}{i}' "$r{i}"; exit 1; fi"#
         ));
-        undo.push(format!(r#"rds_run --option {key} "$o{i}" || rb=fail"#));
+        undo.push(format!(r#"rds_set {key} "$o{i}" || rb=fail"#));
         undo_check.push(format!(
             r#"if n=$(rds_get {key}) && [ "$n" = "$o{i}" ]; then :; else rb=fail; echo "rdswitch: could not restore" {key} >&2; fi"#
         ));
@@ -210,6 +239,7 @@ pub fn describe_failure(f: &Failure, changes: &[(&str, &str)]) -> String {
     let cause = match mismatch {
         Some(((key, expected), now)) => switch::mismatch(key, now, expected),
         None if f.stderr.lines().any(|l| l == DISABLED_NOTE) => tr("err.settings_disabled"),
+        None if f.stderr.lines().any(|l| l == STOPPED_NOTE) => tr("err.service_stopped"),
         None if f.stderr.lines().any(|l| l == TIMEOUT_NOTE) => switch::timed_out(),
         None => logging::hide_message(
             trf(
@@ -257,11 +287,13 @@ mod tests {
 
     const ROOT_HOME: &str = "/root";
     const LIMIT: Duration = Duration::from_secs(15);
+    const RUNNING: &[&str] = &["/bin/echo", "active"];
 
     /// 沒有備份的最簡單計畫。
     fn script(exe: &str, changes: &[(&str, &str)]) -> Result<String, String> {
         build_script(&Plan {
             exe,
+            service_query: RUNNING,
             changes,
             dumps: &[],
             root_home: ROOT_HOME,
@@ -272,6 +304,7 @@ mod tests {
     fn full_plan<'a>(dumps: &'a [&'a str], root_home: &'a str) -> Result<String, String> {
         build_script(&Plan {
             exe: "/usr/bin/rustdesk",
+            service_query: RUNNING,
             changes: &[("relay-server", "x")],
             dumps,
             root_home,
@@ -326,11 +359,13 @@ mod tests {
         assert!(s.starts_with("set -e; "));
         let at = |needle: &str| s.find(needle).unwrap_or_else(|| panic!("{needle}: {s}"));
         let order = [
+            at("'/bin/echo' 'active'"),
+            at("; rds_ready; "),
             at("o0=$(rds_get 'custom-rendezvous-server')"),
             at("o1=$(rds_get 'relay-server')"),
             at("trap rds_rollback EXIT"),
-            at("--option 'custom-rendezvous-server' '203.0.113.5'"),
-            at("--option 'relay-server' ''"),
+            at("; rds_set 'custom-rendezvous-server' '203.0.113.5'"),
+            at("; rds_set 'relay-server' ''"),
             at("r0=$(rds_get 'custom-rendezvous-server')"),
             at("r1=$(rds_get 'relay-server')"),
         ];
@@ -352,7 +387,7 @@ mod tests {
         }
         // 固定之後才讀檔、執行 rustdesk
         let dump = s.find("rds_dump 0 ").unwrap();
-        let option = s.find("--option 'relay-server' 'x'").unwrap();
+        let option = s.find("; rds_set 'relay-server' 'x'").unwrap();
         assert!(head.len() < dump && dump < option);
     }
 
@@ -396,6 +431,24 @@ mod tests {
             "/",
         ] {
             assert!(script(bad_exe, &ok).is_err(), "{bad_exe:?}");
+        }
+    }
+
+    #[test]
+    fn script_rejects_a_bad_service_query() {
+        let with = |service_query: &[&str]| {
+            build_script(&Plan {
+                exe: "/usr/bin/rustdesk",
+                service_query,
+                changes: &[("relay-server", "x")],
+                dumps: &[],
+                root_home: ROOT_HOME,
+                option_limit: LIMIT,
+            })
+        };
+        assert!(with(RUNNING).is_ok());
+        for bad in [&[][..], &["systemctl"], &["/usr/bin/../x"], &["/a", "b\nc"]] {
+            assert!(with(bad).is_err(), "{bad:?}");
         }
     }
 
@@ -451,6 +504,9 @@ mod tests {
     struct ShellSandbox {
         dir: std::path::PathBuf,
         fake: String,
+        /// 假的服務查詢：印出 `active`；寫入次數達到 `plan/stopped` 之後印出 `inactive`，
+        /// 有 `plan/hang-service` 時沒有回應。
+        fake_query: String,
         home: String,
         /// 假的 rustdesk 被執行過就會出現這個檔案（用來確認「中止時沒有做任何變更」）。
         ran: std::path::PathBuf,
@@ -509,8 +565,21 @@ printf '%s\n' "$3" > "$D/state/$2"
             let body = body.replace("@DIR@", &sh_quote(&dir.to_string_lossy()));
             std::fs::write(&fake, body).unwrap();
             std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let fake_query = dir.join("fake systemctl");
+            let body = r#"#!/bin/sh
+D=@DIR@
+[ "$*" = "is-active it's.service" ] || exit 4
+if [ -e "$D/plan/hang-service" ]; then sleep 60; fi
+n=0; if [ -e "$D/plan/count" ]; then n=$(wc -l < "$D/plan/count"); fi
+if [ -e "$D/plan/stopped" ] && [ "$n" -ge "$(cat "$D/plan/stopped")" ]; then echo inactive; exit 3; fi
+echo active
+"#;
+            let body = body.replace("@DIR@", &sh_quote(&dir.to_string_lossy()));
+            std::fs::write(&fake_query, body).unwrap();
+            std::fs::set_permissions(&fake_query, std::fs::Permissions::from_mode(0o755)).unwrap();
             let sb = Self {
                 fake: fake.to_string_lossy().to_string(),
+                fake_query: fake_query.to_string_lossy().to_string(),
                 home: home.to_string_lossy().to_string(),
                 dir,
                 ran,
@@ -545,6 +614,7 @@ printf '%s\n' "$3" > "$D/state/$2"
         fn run(&self, changes: &[(&str, &str)], dumps: &[&str]) -> std::process::Output {
             let s = build_script(&Plan {
                 exe: &self.fake,
+                service_query: &[&self.fake_query, "is-active", "it's.service"],
                 changes,
                 dumps,
                 root_home: &self.home,
@@ -645,6 +715,7 @@ printf '%s\n' "$3" > "$D/state/$2"
             [
                 "RAN",
                 "fake rustdesk",
+                "fake systemctl",
                 "plan",
                 "root's home",
                 "service.toml",
@@ -721,6 +792,43 @@ printf '%s\n' "$3" > "$D/state/$2"
         sb.plan("hang-0", "");
         assert_eq!(sb.run_failing(), switch::timed_out());
         assert_eq!(sb.state(), values(&OLD));
+        assert!(started.elapsed() < Duration::from_secs(30));
+    }
+
+    /// 輸入密碼期間服務停止：完全不執行 rustdesk，也不可聲稱已還原，並說明要啟動服務。
+    #[cfg(unix)]
+    #[test]
+    fn real_shell_does_nothing_when_the_service_is_stopped() {
+        let sb = ShellSandbox::new("stopped");
+        sb.plan("stopped", "0");
+        assert_eq!(sb.run_failing(), tr("err.service_stopped"));
+        assert!(!sb.ran.exists());
+        assert_eq!(sb.state(), values(&OLD));
+    }
+
+    /// 寫入途中服務停止：不再寫入（寫了會進到 root 自己的設定檔），還原也無法完成，要如實說明。
+    #[cfg(unix)]
+    #[test]
+    fn real_shell_stops_writing_when_the_service_stops_midway() {
+        let sb = ShellSandbox::new("stopped-later");
+        sb.plan("stopped", "2");
+        let msg = sb.run_failing();
+        assert!(msg.starts_with("切換失敗，而且無法完全還原"), "{msg}");
+        assert!(msg.contains(&tr("err.service_stopped")), "{msg}");
+        let writes = std::fs::read_to_string(sb.path("plan/count")).unwrap();
+        assert_eq!(writes.lines().count(), 2);
+    }
+
+    /// 查詢服務沒有回應時不會卡住，視為沒有執行。macOS 沒有 `timeout` 指令，也不支援提權切換。
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn real_shell_does_not_wait_forever_for_the_service_query() {
+        let started = std::time::Instant::now();
+        let mut sb = ShellSandbox::new("hangservice");
+        sb.option_limit = Duration::from_secs(1);
+        sb.plan("hang-service", "");
+        assert_eq!(sb.run_failing(), tr("err.service_stopped"));
+        assert!(!sb.ran.exists());
         assert!(started.elapsed() < Duration::from_secs(30));
     }
 

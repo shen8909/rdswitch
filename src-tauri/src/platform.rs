@@ -957,6 +957,14 @@ pub fn service_installed() -> bool {
     }
 }
 
+/// Linux 查詢 RustDesk 服務狀態的指令，正在執行時輸出 `active`。使用固定的絕對路徑，不經過 PATH。
+fn linux_service_query() -> Option<[&'static str; 3]> {
+    ["/usr/bin/systemctl", "/bin/systemctl"]
+        .into_iter()
+        .find(|p| std::path::Path::new(p).is_file())
+        .map(|systemctl| [systemctl, "is-active", "rustdesk.service"])
+}
+
 /// 已安裝的 RustDesk 服務目前的狀態（為什麼需要確認見 `service` 模組）。
 fn service_state() -> ServiceState {
     #[cfg(windows)]
@@ -971,16 +979,10 @@ fn service_state() -> ServiceState {
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
-        // 使用固定的絕對路徑，不經過 PATH
-        let Some(systemctl) = ["/usr/bin/systemctl", "/bin/systemctl"]
-            .into_iter()
-            .find(|p| std::path::Path::new(p).is_file())
-        else {
+        let Some([systemctl, args @ ..]) = linux_service_query() else {
             return ServiceState::Unknown("systemctl not found".into());
         };
-        let mut query = command(systemctl);
-        query.args(["is-active", "rustdesk.service"]);
-        match bounded::output(&mut query, TOOL_LIMIT) {
+        match bounded::output(command(systemctl).args(args), TOOL_LIMIT) {
             Ok(o) => service::parse_is_active(
                 &String::from_utf8_lossy(&o.stdout),
                 &String::from_utf8_lossy(&o.stderr),
@@ -1106,8 +1108,11 @@ pub fn rustdesk_set_options_elevated(
     if !can_elevate_on_demand() {
         return Err(tr("err.need_admin"));
     }
+    let service_query = linux_service_query()
+        .ok_or_else(|| trf("err.service_unknown", &[("err", "systemctl not found")]))?;
     let script = elevate::build_script(&elevate::Plan {
         exe: &exe.path().to_string_lossy(),
+        service_query: &service_query,
         changes,
         dumps,
         root_home: LINUX_ROOT_HOME,
@@ -1979,6 +1984,7 @@ mod elevate_tests {
     fn root_home_is_accepted_and_matches_the_service_config_dir() {
         let script = elevate::build_script(&elevate::Plan {
             exe: "/usr/bin/rustdesk",
+            service_query: &["/usr/bin/systemctl", "is-active", "rustdesk.service"],
             changes: &[("key", "")],
             dumps: &[],
             root_home: LINUX_ROOT_HOME,
