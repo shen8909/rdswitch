@@ -3,6 +3,7 @@ mod atomicfile;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod autostart;
 mod backup;
+mod cache;
 mod elevate;
 mod i18n;
 mod logging;
@@ -19,10 +20,12 @@ mod trust;
 mod updater;
 mod validate;
 
+use cache::Cache;
 use i18n::{tr, trf};
 use profiles::Profile;
 use serde::Serialize;
 use std::sync::Mutex;
+use std::time::Duration;
 use tauri::menu::{
     CheckMenuItem, CheckMenuItemBuilder, IsMenuItem, Menu, MenuBuilder, MenuItemBuilder,
     SubmenuBuilder,
@@ -41,6 +44,23 @@ static OP_LOCK: Mutex<()> = Mutex::new(());
 fn exclusive<T>(f: impl FnOnce() -> T) -> T {
     let _g = OP_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     f()
+}
+
+/// 要啟動外部程式才能得知的狀態。查詢可能要數秒，不可在主執行緒進行。
+#[derive(Clone)]
+struct Observed {
+    current: Profile,
+    autostart: bool,
+}
+
+/// 系統匣選單與主視窗接連更新時共用同一次查詢；使用者在別處改了設定，最多這麼久之後就會重新查詢。
+static OBSERVED: Cache<Observed> = Cache::new(Duration::from_secs(10));
+
+fn observe(app: &AppHandle) -> Observed {
+    OBSERVED.get(|| Observed {
+        current: profiles::current(),
+        autostart: autostart_enabled(app),
+    })
 }
 
 #[derive(Serialize, Clone)]
@@ -102,7 +122,9 @@ fn autostart_enabled(app: &AppHandle) -> bool {
 #[allow(unused_variables)]
 fn set_autostart_inner(app: &AppHandle, enabled: bool) -> Result<(), String> {
     let target = if enabled { "on" } else { "off" };
-    logging::audited("autostart.set", target, || apply_autostart(app, enabled))
+    let result = logging::audited("autostart.set", target, || apply_autostart(app, enabled));
+    OBSERVED.invalidate();
+    result
 }
 
 #[allow(unused_variables)]
@@ -133,7 +155,8 @@ fn profile_item(
         .build(app)
 }
 
-fn build_menu(app: &AppHandle, current: &Profile) -> tauri::Result<Menu<Wry>> {
+fn build_menu(app: &AppHandle, observed: &Observed) -> tauri::Result<Menu<Wry>> {
+    let current = &observed.current;
     // 讀取失敗時不能讓選單默默變空：退回內建 Default，並在選單最上方顯示錯誤
     let mut load_errors: Vec<String> = Vec::new();
     let ps = profiles::all().unwrap_or_else(|e| {
@@ -219,7 +242,7 @@ fn build_menu(app: &AppHandle, current: &Profile) -> tauri::Result<Menu<Wry>> {
     }
 
     let autostart = CheckMenuItemBuilder::with_id("autostart", tr("tray.autostart"))
-        .checked(autostart_enabled(app))
+        .checked(observed.autostart)
         .build(app)?;
 
     mb.separator()
@@ -231,10 +254,23 @@ fn build_menu(app: &AppHandle, current: &Profile) -> tauri::Result<Menu<Wry>> {
         .build()
 }
 
+/// 啟動時先顯示的選單：查詢目前設定之前就能開啟視窗與結束程式。
+fn initial_menu(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
+    MenuBuilder::new(app)
+        .text("manage", tr("tray.open"))
+        .separator()
+        .text("quit", tr("tray.quit"))
+        .build()
+}
+
+/// 更新系統匣選單並通知主視窗。會查詢外部程式，不可在主執行緒呼叫。
 fn refresh_tray(app: &AppHandle) {
+    // 依序進行，較早開始的更新才不會蓋掉較新的內容
+    static REFRESHING: Mutex<()> = Mutex::new(());
+    let _refreshing = REFRESHING.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(tray) = app.tray_by_id(TRAY_ID) {
-        let current = profiles::current();
-        match build_menu(app, &current) {
+        let observed = observe(app);
+        match build_menu(app, &observed) {
             Ok(m) => {
                 if let Err(e) = tray.set_menu(Some(m)) {
                     logging::error("tray", &format!("設定系統匣選單失敗：{e}"));
@@ -243,7 +279,7 @@ fn refresh_tray(app: &AppHandle) {
             Err(e) => logging::error("tray", &format!("建立系統匣選單失敗：{e}")),
         }
         let ps = profiles::all().unwrap_or_else(|_| vec![profiles::default_profile()]);
-        let what = current_label(&ps, &current);
+        let what = current_label(&ps, &observed.current);
         let _ = tray.set_tooltip(Some(trf("tray.tooltip", &[("name", &what)])));
     }
     let _ = app.emit("changed", ());
@@ -251,11 +287,13 @@ fn refresh_tray(app: &AppHandle) {
 
 fn do_switch(name: &str) -> Result<(), String> {
     exclusive(|| {
-        logging::audited("profile.switch", name, || {
+        let result = logging::audited("profile.switch", name, || {
             // 切換途中行程可能被結束，先留下「已開始」
             logging::audit("profile.switch", name, logging::Outcome::Started);
             profiles::apply(&profiles::find(name)?)
-        })
+        });
+        OBSERVED.invalidate(); // 失敗時也可能只還原了一部分
+        result
     })
 }
 
@@ -278,10 +316,13 @@ fn handle_menu(app: &AppHandle, id: &str) {
         }
         "manage" | "update" => show_window(app),
         "autostart" => {
-            if let Err(e) = set_autostart_inner(app, !autostart_enabled(app)) {
-                toast(app, false, e);
-            }
-            refresh_tray(app);
+            let app = app.clone();
+            std::thread::spawn(move || {
+                if let Err(e) = exclusive(|| set_autostart_inner(&app, !autostart_enabled(&app))) {
+                    toast(&app, false, e);
+                }
+                refresh_tray(&app);
+            });
         }
         other => {
             if let Some(name) = other.strip_prefix("use:") {
@@ -371,8 +412,9 @@ fn build_profile_views(
     (views, favorites_error)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn get_state(app: AppHandle) -> Result<State, String> {
+    let observed = observe(&app);
     let elevated = platform::elevation().allows_admin_operations();
     let warn = ServiceWarning::of(
         platform::service_installed(),
@@ -380,24 +422,23 @@ fn get_state(app: AppHandle) -> Result<State, String> {
         elevated,
         platform::can_elevate_on_demand(),
     );
-    let current = profiles::current();
     let (profiles, favorites_error) = build_profile_views(
         profiles::load_favorites(),
         profiles::all().inspect_err(|e| logging::error("command", e))?,
-        &current,
+        &observed.current,
     );
     Ok(State {
         platform: std::env::consts::OS,
         elevated,
         needs_admin: warn == ServiceWarning::NeedsAdmin,
         service_unsupported: warn == ServiceWarning::Unsupported,
-        autostart: autostart_enabled(&app),
+        autostart: observed.autostart,
         lang: i18n::get().code(),
         // 讀取失敗的原因顯示在系統匣選單；修改語言時也會回報
         lang_setting: settings::load().unwrap_or_default().language,
         version: app.package_info().version.to_string(),
         update: updater::pending_info(&app),
-        current: current.server,
+        current: observed.current.server,
         profiles,
         favorites_error,
     })
@@ -468,11 +509,9 @@ async fn check_servers(servers: Vec<String>) -> Result<Vec<probe::Reach>, String
             &[("max", &probe::MAX_SERVERS.to_string())],
         )
     })?;
-    tauri::async_runtime::spawn_blocking(move || {
-        probe::probe_all(targets, std::time::Duration::from_secs(3))
-    })
-    .await
-    .map_err(|e| e.to_string())
+    tauri::async_runtime::spawn_blocking(move || probe::probe_all(targets, Duration::from_secs(3)))
+        .await
+        .map_err(|e| e.to_string())
 }
 
 /// 設定語言：`auto` 跟隨系統，或指定語言代碼。立即生效並重建系統匣選單。
@@ -499,7 +538,10 @@ async fn check_update(app: AppHandle) -> Result<updater::UpdateCheck, String> {
     let r = updater::check(&app)
         .await
         .inspect_err(|e| logging::error("updater", e))?;
-    refresh_tray(&app); // 選單最上方的「有新版本」要跟著更新
+    // 選單最上方的「有新版本」要跟著更新
+    tauri::async_runtime::spawn_blocking(move || refresh_tray(&app))
+        .await
+        .map_err(|e| e.to_string())?;
     Ok(r)
 }
 
@@ -519,9 +561,9 @@ async fn install_update(app: AppHandle) -> Result<(), String> {
         .inspect_err(|e| logging::in_scope(&id, || logging::failure("update.install", &version, e)))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn set_autostart(app: AppHandle, enabled: bool) -> Result<(), String> {
-    set_autostart_inner(&app, enabled)?;
+    exclusive(|| set_autostart_inner(&app, enabled))?;
     refresh_tray(&app);
     Ok(())
 }
@@ -575,7 +617,7 @@ pub fn run() {
                 "app",
                 &format!("程式啟動，版本 {}", app.package_info().version),
             );
-            let menu = build_menu(&handle, &profiles::current())?;
+            let menu = initial_menu(&handle)?;
             TrayIconBuilder::with_id(TRAY_ID)
                 .icon(app.default_window_icon().expect("missing app icon").clone())
                 .tooltip("rdswitch")
@@ -593,7 +635,8 @@ pub fn run() {
                 })
                 .on_menu_event(|app, event| handle_menu(app, event.id().as_ref()))
                 .build(app)?;
-            refresh_tray(&handle);
+            let first = handle.clone();
+            std::thread::spawn(move || refresh_tray(&first));
             updater::spawn_auto_check(handle.clone(), refresh_tray);
             if !std::env::args().any(|a| a == "--minimized") {
                 show_window(&handle);

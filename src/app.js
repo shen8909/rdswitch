@@ -262,10 +262,15 @@ $("check-update").onclick = async () => {
   }
 };
 
+let loadSeq = 0;
 async function load() {
+  const seq = ++loadSeq;
   try {
-    state = await invoke("get_state");
+    const next = await invoke("get_state");
+    if (seq !== loadSeq) return; // 已有較新的查詢，不可用較舊的結果蓋掉它
+    state = next;
   } catch (e) {
+    if (seq !== loadSeq) return;
     return toast(t("toast.state_failed", { err: e }), true);
   }
   setLang(state.lang);

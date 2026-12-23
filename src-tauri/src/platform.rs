@@ -249,10 +249,22 @@ pub fn elevation() -> Elevation {
 /// 只負責尋找；安裝位置可能讓一般使用者寫入，執行前必須經過 `winexetrust::verify`。
 #[cfg(windows)]
 fn windows_rustdesk_exe() -> Option<PathBuf> {
-    let value =
-        winreg::hklm_string(r"SYSTEM\CurrentControlSet\Services\RustDesk", "ImagePath").ok()?;
+    let value = windows_service_image_path().ok()?;
     let p = PathBuf::from(exe_from_service_image_path(&value)?);
     p.exists().then_some(p)
+}
+
+/// RustDesk 服務登錄中的 ImagePath。
+#[cfg(windows)]
+fn windows_service_image_path() -> std::io::Result<String> {
+    winreg::hklm_string(r"SYSTEM\CurrentControlSet\Services\RustDesk", "ImagePath")
+}
+
+/// 由讀取 ImagePath 的結果判斷服務是否存在。只有「不存在」才算沒有安裝；讀不到時視為已安裝，
+/// 否則會改用只改設定檔的方式切換，對執行中的服務沒有作用。
+#[cfg(windows)]
+fn service_exists(image_path: std::io::Result<String>) -> bool {
+    !matches!(image_path, Err(e) if e.kind() == std::io::ErrorKind::NotFound)
 }
 
 /// 由服務的 ImagePath（如 `"C:\Program Files\RustDesk\RustDesk.exe" --service`）取出執行檔路徑。
@@ -765,13 +777,7 @@ fn unix_lstat(p: &std::path::Path) -> std::io::Result<trust::NodeFacts> {
 pub fn service_installed() -> bool {
     #[cfg(windows)]
     {
-        system_command(SystemTool::Reg)
-            .and_then(|mut c| {
-                c.args(["query", r"HKLM\SYSTEM\CurrentControlSet\Services\RustDesk"]);
-                bounded::output(&mut c, TOOL_LIMIT).map_err(|e| e.to_string())
-            })
-            .map(|o| o.status.success())
-            .unwrap_or(false)
+        service_exists(windows_service_image_path())
     }
     #[cfg(not(windows))]
     {
@@ -1040,7 +1046,6 @@ const FOLDERID_SYSTEM: Guid = Guid(
 #[cfg(windows)]
 #[derive(Clone, Copy, Debug)]
 enum SystemTool {
-    Reg,
     Schtasks,
 }
 
@@ -1048,7 +1053,6 @@ enum SystemTool {
 #[cfg(windows)]
 fn system_tool_relative(tool: SystemTool) -> &'static str {
     match tool {
-        SystemTool::Reg => "reg.exe",
         SystemTool::Schtasks => "schtasks.exe",
     }
 }
@@ -1250,15 +1254,11 @@ mod autostart_tests {
     fn system_tool_in_joins_under_given_dir_and_rejects_relative() {
         let dir = std::path::Path::new(r"C:\Test\System32");
         assert_eq!(
-            system_tool_in(dir, SystemTool::Reg).unwrap(),
-            dir.join("reg.exe")
-        );
-        assert_eq!(
             system_tool_in(dir, SystemTool::Schtasks).unwrap(),
             dir.join("schtasks.exe")
         );
-        assert!(system_tool_in(std::path::Path::new("System32"), SystemTool::Reg).is_err());
-        assert!(system_tool_in(std::path::Path::new(""), SystemTool::Reg).is_err());
+        assert!(system_tool_in(std::path::Path::new("System32"), SystemTool::Schtasks).is_err());
+        assert!(system_tool_in(std::path::Path::new(""), SystemTool::Schtasks).is_err());
     }
 
     /// 實際解析出的工具存在，且位於 Known Folder 的 System32 之下。
@@ -1266,11 +1266,19 @@ mod autostart_tests {
     fn system_tools_resolve_to_existing_files_under_system32() {
         let sys = known_folder(&FOLDERID_SYSTEM).unwrap();
         assert!(sys.starts_with(known_folder(&FOLDERID_WINDOWS).unwrap()));
-        for t in [SystemTool::Reg, SystemTool::Schtasks] {
-            let p = system_tool(t).unwrap();
-            assert!(p.is_absolute() && p.is_file(), "{t:?}: {}", p.display());
-            assert!(p.starts_with(&sys), "{t:?}: {}", p.display());
-        }
+        let p = system_tool(SystemTool::Schtasks).unwrap();
+        assert!(p.is_absolute() && p.is_file(), "{}", p.display());
+        assert!(p.starts_with(&sys), "{}", p.display());
+    }
+
+    /// 登錄讀取失敗不可當成「沒有安裝服務」。
+    #[test]
+    fn only_a_missing_service_counts_as_not_installed() {
+        use std::io::ErrorKind;
+        assert!(service_exists(Ok(r"C:\RustDesk.exe".into())));
+        assert!(!service_exists(Err(ErrorKind::NotFound.into())));
+        assert!(service_exists(Err(ErrorKind::PermissionDenied.into())));
+        assert!(service_exists(Err(ErrorKind::InvalidData.into())));
     }
 
     /// 備援的安裝位置只來自受保護的 Program Files，不受環境變數 ProgramFiles 影響。

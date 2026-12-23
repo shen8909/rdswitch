@@ -203,6 +203,23 @@ test("檢查進行中新增的伺服器，結束後會補查", async () => {
   assert.ok(!app.$("groups").innerHTML.includes("st-wait"));
 });
 
+test("較舊的狀態查詢較晚回來時，不會蓋掉較新的結果", async () => {
+  const pending = [];
+  let queue = false;
+  const app = await boot({ get_state: () => (queue ? new Promise((resolve, reject) => pending.push({ resolve, reject })) : baseState()) });
+  queue = true;
+  for (let i = 0; i < 3; i++) app.events.changed();
+  await flush();
+  pending[2].resolve(baseState({ profiles: [profile("new", "n.example:21116")] }));
+  await flush();
+  pending[0].resolve(baseState({ profiles: [profile("old", "o.example:21116")] }));
+  pending[1].reject(new Error("stale"));
+  await flush();
+  assert.ok(app.$("groups").innerHTML.includes('data-n="new"'));
+  assert.ok(!app.$("groups").innerHTML.includes('data-n="old"'));
+  assert.ok(!app.$("toast").textContent.includes("stale"));
+});
+
 const uses = (app) => app.calls.filter(([c]) => c === "use_profile").length;
 
 test("切換完成前停用切換按鈕，無關的成功訊息不會提早解除", async () => {
