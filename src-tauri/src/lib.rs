@@ -1,4 +1,5 @@
 // 純函式，所有平台都編譯以便測試；實際只在 Windows 的開機排程使用
+mod atomicfile;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod autostart;
 mod backup;
@@ -10,6 +11,7 @@ mod platform;
 mod probe;
 mod profiles;
 mod settings;
+mod switch;
 mod tomledit;
 // 判斷邏輯為純函式，所有平台都編譯以便測試；實際只在 Linux 的提權流程使用
 #[cfg_attr(any(windows, target_os = "macos"), allow(dead_code))]
@@ -31,8 +33,15 @@ use tauri::{AppHandle, Emitter, Manager, WindowEvent, Wry};
 use tauri_plugin_autostart::ManagerExt as _;
 
 const TRAY_ID: &str = "main";
-/// 同一時間只允許一個會動到設定的操作。
+/// 同一時間只允許一個會動到設定的操作（切換，以及 profile、最愛、語言設定的「讀出-修改-寫回」）。
 static OP_LOCK: Mutex<()> = Mutex::new(());
+
+/// 持有 `OP_LOCK` 執行 `f`。切換可能持續數秒以上（例如等待使用者輸入密碼），
+/// 因此會用到它的前端命令都要標成 `async`，在背景執行緒等待，不可卡住主執行緒。
+fn exclusive<T>(f: impl FnOnce() -> T) -> T {
+    let _g = OP_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    f()
+}
 
 #[derive(Serialize, Clone)]
 struct Toast {
@@ -61,22 +70,19 @@ fn toast(app: &AppHandle, ok: bool, msg: impl Into<String>) {
     }
 }
 
-fn active_name(ps: &[Profile]) -> Option<String> {
-    // Default 的 server 為空，所以目前未設定自訂伺服器時會比對到 Default
-    let cur = profiles::current_server();
-    ps.iter().find(|p| p.server == cur).map(|p| p.name.clone())
-}
-
-/// 目前生效的 profile 名稱；沒有對應的 profile 時顯示伺服器位址。
-fn current_label(ps: &[Profile]) -> String {
-    active_name(ps).unwrap_or_else(|| {
-        let s = profiles::current_server();
-        if s.is_empty() {
-            tr("tray.official")
-        } else {
-            s
-        }
-    })
+/// 目前生效的設定在畫面上的名稱：相符的 profile 名稱；都不相符時顯示伺服器位址。
+/// `current` 由呼叫端查詢一次後傳入（已安裝服務時每次查詢都要啟動 RustDesk）。
+fn current_label(ps: &[Profile], current: &Profile) -> String {
+    // Default 的四個欄位都是空的，所以目前沒有任何自訂時會比對到 Default
+    if let Some(p) = ps.iter().find(|p| p.same_config(current)) {
+        p.name.clone()
+    } else if !current.server.is_empty() {
+        current.server.clone()
+    } else if current.is_empty_config() {
+        tr("tray.official")
+    } else {
+        tr("tray.custom") // 官方伺服器，但中繼、API 或公鑰是自訂的
+    }
 }
 
 // ---- 開機自動啟動：Windows 用最高權限排程工作，其他平台用 plugin ----
@@ -138,7 +144,7 @@ fn apply_autostart(app: &AppHandle, enabled: bool) -> Result<(), String> {
 fn profile_item(
     app: &AppHandle,
     p: &Profile,
-    active: &Option<String>,
+    current: &Profile,
 ) -> tauri::Result<CheckMenuItem<Wry>> {
     let label = if profiles::is_default_name(&p.name) {
         trf("tray.default_item", &[("name", &p.name)])
@@ -146,22 +152,22 @@ fn profile_item(
         p.name.clone()
     };
     CheckMenuItemBuilder::with_id(format!("use:{}", p.name), label)
-        .checked(active.as_deref() == Some(p.name.as_str()))
+        .checked(p.same_config(current))
         .build(app)
 }
 
-fn build_menu(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
+fn build_menu(app: &AppHandle, current: &Profile) -> tauri::Result<Menu<Wry>> {
     // 讀取失敗時不能讓選單默默變空：退回內建 Default，並在選單最上方顯示錯誤
     let mut load_errors: Vec<String> = Vec::new();
     let ps = profiles::all().unwrap_or_else(|e| {
         load_errors.push(e);
         vec![profiles::default_profile()]
     });
-    let active = active_name(&ps);
     let fav = profiles::load_favorites().unwrap_or_else(|e| {
         load_errors.push(e);
         Vec::new()
     });
+    load_errors.extend(settings::load().err());
     for e in &load_errors {
         logging::error("tray", e);
     }
@@ -170,11 +176,11 @@ fn build_menu(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
 
     let fav_items = favs
         .iter()
-        .map(|p| profile_item(app, p, &active))
+        .map(|p| profile_item(app, p, current))
         .collect::<tauri::Result<Vec<_>>>()?;
     let other_items = others
         .iter()
-        .map(|p| profile_item(app, p, &active))
+        .map(|p| profile_item(app, p, current))
         .collect::<tauri::Result<Vec<_>>>()?;
 
     let update_item = match updater::pending_info(app) {
@@ -186,7 +192,7 @@ fn build_menu(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
     };
     let header = MenuItemBuilder::with_id(
         "current",
-        trf("tray.current", &[("name", &current_label(&ps))]),
+        trf("tray.current", &[("name", &current_label(&ps, current))]),
     )
     .enabled(false)
     .build(app)?;
@@ -250,7 +256,8 @@ fn build_menu(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
 
 fn refresh_tray(app: &AppHandle) {
     if let Some(tray) = app.tray_by_id(TRAY_ID) {
-        match build_menu(app) {
+        let current = profiles::current();
+        match build_menu(app, &current) {
             Ok(m) => {
                 if let Err(e) = tray.set_menu(Some(m)) {
                     logging::error("tray", &format!("設定系統匣選單失敗：{e}"));
@@ -259,18 +266,19 @@ fn refresh_tray(app: &AppHandle) {
             Err(e) => logging::error("tray", &format!("建立系統匣選單失敗：{e}")),
         }
         let ps = profiles::all().unwrap_or_else(|_| vec![profiles::default_profile()]);
-        let what = current_label(&ps);
+        let what = current_label(&ps, &current);
         let _ = tray.set_tooltip(Some(trf("tray.tooltip", &[("name", &what)])));
     }
     let _ = app.emit("changed", ());
 }
 
 fn do_switch(name: &str) -> Result<(), String> {
-    let _g = OP_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    logging::audited("profile.switch", name, || {
-        // 切換途中行程可能被結束，先留下「已開始」
-        logging::audit("profile.switch", name, logging::Outcome::Started);
-        profiles::apply(&profiles::find(name)?)
+    exclusive(|| {
+        logging::audited("profile.switch", name, || {
+            // 切換途中行程可能被結束，先留下「已開始」
+            logging::audit("profile.switch", name, logging::Outcome::Started);
+            profiles::apply(&profiles::find(name)?)
+        })
     })
 }
 
@@ -325,6 +333,7 @@ struct State {
     /// 目前執行的版本，以及已找到、等待使用者決定的更新
     version: String,
     update: Option<updater::UpdateInfo>,
+    /// 目前生效的 ID 伺服器位址（空字串 = 官方預設）；哪個 profile 使用中見 `ProfileView::active`。
     current: String,
     profiles: Vec<ProfileView>,
     /// 最愛檔損毀（或無法讀取）時的已翻譯錯誤訊息；此時 `profiles` 的最愛一律視為空，
@@ -360,6 +369,8 @@ struct ProfileView {
     /// 內建的 Default：不可修改、不可刪除。
     builtin: bool,
     favorite: bool,
+    /// 四個欄位都與目前生效的設定相同（使用中）。
+    active: bool,
 }
 
 /// 組出 profile 檢視。最愛讀取失敗時退回空清單並回報錯誤，不讓整個視窗打不開；
@@ -367,6 +378,7 @@ struct ProfileView {
 fn build_profile_views(
     favorites: Result<Vec<String>, String>,
     profiles: Vec<Profile>,
+    current: &Profile,
 ) -> (Vec<ProfileView>, Option<String>) {
     let (fav, favorites_error) = match favorites {
         Ok(f) => (f, None),
@@ -377,6 +389,7 @@ fn build_profile_views(
         .map(|p| ProfileView {
             builtin: profiles::is_default_name(&p.name),
             favorite: fav.contains(&p.name),
+            active: p.same_config(current),
             profile: p,
         })
         .collect();
@@ -392,9 +405,11 @@ fn get_state(app: AppHandle) -> Result<State, String> {
         elevated,
         platform::can_elevate_on_demand(),
     );
+    let current = profiles::current();
     let (profiles, favorites_error) = build_profile_views(
         profiles::load_favorites(),
         profiles::all().inspect_err(|e| logging::error("command", e))?,
+        &current,
     );
     Ok(State {
         platform: std::env::consts::OS,
@@ -404,16 +419,17 @@ fn get_state(app: AppHandle) -> Result<State, String> {
         autostart: autostart_enabled(&app),
         autostart_foreign: foreign_autostart_task(),
         lang: i18n::get().code(),
-        lang_setting: settings::load().language,
+        // 讀取失敗的原因顯示在系統匣選單；修改語言時也會回報
+        lang_setting: settings::load().unwrap_or_default().language,
         version: app.package_info().version.to_string(),
         update: updater::pending_info(&app),
-        current: profiles::current_server(),
+        current: current.server,
         profiles,
         favorites_error,
     })
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn save_profile(
     app: AppHandle,
     mut profile: Profile,
@@ -429,28 +445,30 @@ fn save_profile(
         Some(old) if old == profile.name => ("profile.update", profile.name.clone()),
         Some(old) => ("profile.update", format!("{old} -> {}", profile.name)),
     };
-    logging::audited(action, &target, || {
-        profiles::save_as(old_name.as_deref(), profile)
+    exclusive(|| {
+        logging::audited(action, &target, || {
+            profiles::save_as(old_name.as_deref(), profile)
+        })
     })?;
     refresh_tray(&app);
     Ok(())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn delete_profile(app: AppHandle, name: String) -> Result<(), String> {
-    logging::audited("profile.delete", &name, || profiles::delete(&name))?;
+    exclusive(|| logging::audited("profile.delete", &name, || profiles::delete(&name)))?;
     refresh_tray(&app);
     Ok(())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn set_favorite(app: AppHandle, name: String, favorite: bool) -> Result<(), String> {
     let action = if favorite {
         "profile.favorite"
     } else {
         "profile.unfavorite"
     };
-    logging::audited(action, &name, || profiles::set_favorite(&name, favorite))?;
+    exclusive(|| logging::audited(action, &name, || profiles::set_favorite(&name, favorite)))?;
     refresh_tray(&app);
     Ok(())
 }
@@ -484,14 +502,16 @@ async fn check_servers(servers: Vec<String>) -> Result<Vec<probe::Reach>, String
 }
 
 /// 設定語言：`auto` 跟隨系統，或指定語言代碼。立即生效並重建系統匣選單。
-#[tauri::command]
+#[tauri::command(async)]
 fn set_language(app: AppHandle, lang: String) -> Result<(), String> {
     if lang != "auto" && i18n::Lang::from_code(&lang).is_none() {
         return Err(format!("unsupported language: {lang}"));
     }
-    logging::audited("settings.language", &lang, || {
-        settings::save(&settings::Settings {
-            language: lang.clone(),
+    exclusive(|| {
+        logging::audited("settings.language", &lang, || {
+            settings::save(&settings::Settings {
+                language: lang.clone(),
+            })
         })
     })?;
     i18n::set(i18n::resolve(&lang));
@@ -534,7 +554,10 @@ fn set_autostart(app: AppHandle, enabled: bool) -> Result<(), String> {
 
 pub fn run() {
     logging::install_panic_hook();
-    i18n::set(i18n::resolve(&settings::load().language));
+    // 設定檔損毀時仍要能啟動：先跟隨系統語言，錯誤由系統匣選單顯示（見 build_menu）
+    i18n::set(i18n::resolve(
+        &settings::load().unwrap_or_default().language,
+    ));
     // single-instance 必須最先註冊：再次啟動時直接叫出既有視窗
     #[allow(unused_mut)] // Windows 不註冊 autostart plugin，不會重新指派
     let mut builder = tauri::Builder::default()
@@ -578,7 +601,7 @@ pub fn run() {
                 "app",
                 &format!("程式啟動，版本 {}", app.package_info().version),
             );
-            let menu = build_menu(&handle)?;
+            let menu = build_menu(&handle, &profiles::current())?;
             TrayIconBuilder::with_id(TRAY_ID)
                 .icon(app.default_window_icon().expect("missing app icon").clone())
                 .tooltip("rdswitch")
@@ -609,7 +632,10 @@ pub fn run() {
 
 #[cfg(test)]
 mod tests {
-    use super::{autostart_audit_target, build_profile_views, ServiceWarning as W};
+    use super::{
+        autostart_audit_target, build_profile_views, current_label, exclusive, ServiceWarning as W,
+    };
+    use crate::i18n::tr;
     use crate::profiles::Profile;
 
     fn prof(name: &str) -> Profile {
@@ -647,9 +673,35 @@ mod tests {
         assert_eq!(W::of(true, true, true, false), W::None);
     }
 
+    /// 同時進行的「讀出-修改-寫回」必須依序執行，否則後寫的會蓋掉先寫的變更。
+    #[test]
+    fn exclusive_serializes_read_modify_write() {
+        use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
+        static VALUE: AtomicU32 = AtomicU32::new(0);
+        let threads: Vec<_> = (0..8)
+            .map(|_| {
+                std::thread::spawn(|| {
+                    exclusive(|| {
+                        let v = VALUE.load(SeqCst);
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                        VALUE.store(v + 1, SeqCst);
+                    })
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
+        assert_eq!(VALUE.load(SeqCst), 8);
+    }
+
     #[test]
     fn views_mark_favorites_when_file_is_readable() {
-        let (views, err) = build_profile_views(Ok(vec!["b".into()]), vec![prof("a"), prof("b")]);
+        let (views, err) = build_profile_views(
+            Ok(vec!["b".into()]),
+            vec![prof("a"), prof("b")],
+            &Profile::default(),
+        );
         assert_eq!(err, None);
         assert_eq!(
             views.iter().map(|v| v.favorite).collect::<Vec<_>>(),
@@ -657,11 +709,50 @@ mod tests {
         );
     }
 
+    fn with_key(name: &str, server: &str, key: &str) -> Profile {
+        Profile {
+            server: server.into(),
+            key: key.into(),
+            ..prof(name)
+        }
+    }
+
+    /// 伺服器相同、公鑰不同的 profile：只有四欄都相符的那一個是使用中。
+    #[test]
+    fn active_profile_is_matched_by_every_field() {
+        let ps = vec![
+            prof("Default"),
+            with_key("old", "h:1", "OLD"),
+            with_key("new", "h:1", "NEW"),
+        ];
+        let active = |current: &Profile| -> Vec<bool> {
+            build_profile_views(Ok(vec![]), ps.clone(), current)
+                .0
+                .iter()
+                .map(|v| v.active)
+                .collect()
+        };
+        let current = with_key("", "h:1", "NEW");
+        assert_eq!(active(&current), [false, false, true]);
+        assert_eq!(current_label(&ps, &current), "new");
+        // 公鑰與所有 profile 都不同：不可誤稱是其中一個，顯示伺服器位址
+        let other = with_key("", "h:1", "OTHER");
+        assert_eq!(active(&other), [false, false, false]);
+        assert_eq!(current_label(&ps, &other), "h:1");
+        // 官方伺服器但公鑰是自訂的：不是 Default
+        let custom = with_key("", "", "K");
+        assert_eq!(active(&custom), [false, false, false]);
+        assert_eq!(current_label(&ps, &custom), tr("tray.custom"));
+        assert_eq!(active(&Profile::default()), [true, false, false]);
+        assert_eq!(current_label(&[], &Profile::default()), tr("tray.official"));
+    }
+
     #[test]
     fn corrupt_favorites_fall_back_to_empty_and_report_error() {
         let (views, err) = build_profile_views(
             Err("favorites.json 格式錯誤".into()),
             vec![prof("a"), prof("b")],
+            &Profile::default(),
         );
         assert_eq!(err.as_deref(), Some("favorites.json 格式錯誤"));
         assert_eq!(views.len(), 2, "profiles 仍要完整回傳");
