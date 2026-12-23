@@ -1,0 +1,342 @@
+//! 日誌：應用程式／錯誤日誌與操作紀錄（audit）分檔，皆為 JSON Lines。
+//!
+//! - 業務程式只依賴 `AppLog`／`AuditLog`；輸出端（`LineSink`）與時鐘由建構時注入。
+//! - 寫日誌失敗只寫到 stderr，絕不影響主功能。
+//! - 位置見 `platform::log_dir`：提權執行時放在只有管理員可寫的系統資料夾，
+//!   因為輪替與刪除是以路徑操作，放在使用者可寫處會被 symlink/junction 導向系統檔案。
+//!   資料夾另以 `platform::securefs` 檢查並在執行期間保持開啟。
+
+mod config;
+mod record;
+mod retention;
+mod sink;
+
+pub use record::{Level, Outcome};
+
+use crate::platform::{self, securefs};
+use sink::{Clock, LineSink, RotatingSink};
+use std::cell::{Cell, RefCell};
+use std::io::{self, Write};
+use std::sync::LazyLock;
+use std::time::SystemTime;
+
+/// 應用程式與錯誤日誌。
+pub trait AppLog {
+    fn log(&self, level: Level, module: &str, message: &str, stack: Option<&str>);
+}
+
+/// 操作紀錄。
+pub trait AuditLog {
+    fn audit(&self, action: &str, target: &str, result: Outcome);
+}
+
+/// 把紀錄格式化後交給輸出端的 logger。
+pub struct Logger {
+    app: Box<dyn LineSink>,
+    audit: Box<dyn LineSink>,
+    level: Level,
+    clock: Clock,
+    /// 沒有在任何操作範圍內時使用的 correlation ID（代表本次執行）。
+    session: String,
+    /// 持有期間日誌資料夾無法被改名或替換。
+    _dir: Option<securefs::SecureDir>,
+}
+
+/// 無法寫日誌時的最後手段。不用 `eprintln!`：stderr 寫入失敗時它會 panic。
+fn warn_stderr(message: &str) {
+    let _ = writeln!(io::stderr(), "rdswitch log: {message}");
+}
+
+impl Logger {
+    fn emit(sink: &dyn LineSink, line: serde_json::Result<String>) {
+        let result = line
+            .map_err(io::Error::other)
+            .and_then(|l| sink.write_line(&l));
+        if let Err(e) = result {
+            warn_stderr(&format!("write failed: {e}"));
+        }
+    }
+
+    fn correlation_id(&self) -> String {
+        CORRELATION
+            .with(|c| c.borrow().clone())
+            .unwrap_or_else(|| self.session.clone())
+    }
+}
+
+impl AppLog for Logger {
+    fn log(&self, level: Level, module: &str, message: &str, stack: Option<&str>) {
+        if level >= self.level {
+            let line = record::app_line(
+                (self.clock)(),
+                level,
+                module,
+                &self.correlation_id(),
+                message,
+                stack,
+            );
+            Self::emit(self.app.as_ref(), line);
+        }
+    }
+}
+
+impl AuditLog for Logger {
+    fn audit(&self, action: &str, target: &str, result: Outcome) {
+        let line = record::audit_line(
+            (self.clock)(),
+            &self.correlation_id(),
+            action,
+            target,
+            result,
+        );
+        Self::emit(self.audit.as_ref(), line);
+    }
+}
+
+// ---- 組裝 ----
+
+/// 丟棄所有內容：日誌資料夾無法使用，或在測試中。
+struct NullSink;
+
+impl LineSink for NullSink {
+    fn write_line(&self, _line: &str) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Logger {
+    fn disabled() -> Self {
+        Logger {
+            app: Box::new(NullSink),
+            audit: Box::new(NullSink),
+            level: Level::Error,
+            clock: SystemTime::now,
+            session: new_correlation_id(),
+            _dir: None,
+        }
+    }
+
+    /// 依 `platform::log_dir` 建立檔案 logger。
+    fn to_files() -> io::Result<Self> {
+        let (dir, strict) = platform::log_dir();
+        let guard = securefs::prepare_private_dir(&dir, strict)?;
+        let (raw, read_error) = match securefs::read_no_follow(&dir.join(config::FILE_NAME)) {
+            Ok(data) => (Some(data), None),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => (None, None),
+            Err(e) => (None, Some(e.to_string())),
+        };
+        let (cfg, parse_error) = config::parse(raw.as_deref());
+        let clock: Clock = SystemTime::now;
+        let logger = Logger {
+            app: Box::new(RotatingSink::open(&dir, "app", cfg.app, clock)?),
+            audit: Box::new(RotatingSink::open(&dir, "audit", cfg.audit, clock)?),
+            level: cfg.level,
+            clock,
+            session: new_correlation_id(),
+            _dir: Some(guard),
+        };
+        if let Some(e) = read_error.or(parse_error) {
+            let message = format!("日誌設定檔無法使用，改用預設值：{e}");
+            logger.log(Level::Warn, "logging", &message, None);
+        }
+        Ok(logger)
+    }
+}
+
+/// 第一次寫日誌時才開檔：被 single-instance 擋下的第二個行程不會碰日誌檔。
+static LOGGER: LazyLock<Logger> = LazyLock::new(|| {
+    // 測試不可寫進真實的系統資料夾
+    if cfg!(test) {
+        return Logger::disabled();
+    }
+    Logger::to_files().unwrap_or_else(|e| {
+        warn_stderr(&format!("logging disabled: {e}"));
+        Logger::disabled()
+    })
+});
+
+thread_local! {
+    static CORRELATION: RefCell<Option<String>> = const { RefCell::new(None) };
+    static IN_LOGGER: Cell<bool> = const { Cell::new(false) };
+}
+
+/// 取用全域 logger。寫日誌途中又要寫日誌（例如 logger 內部 panic 觸發 hook）時直接略過，
+/// 避免死結。
+fn with_logger(f: impl FnOnce(&Logger)) {
+    if IN_LOGGER.with(|flag| flag.replace(true)) {
+        return;
+    }
+    f(&LOGGER);
+    IN_LOGGER.with(|flag| flag.set(false));
+}
+
+// ---- 呼叫端使用的函式 ----
+
+pub fn info(module: &str, message: &str) {
+    with_logger(|l| l.log(Level::Info, module, message, None));
+}
+
+pub fn warn(module: &str, message: &str) {
+    with_logger(|l| l.log(Level::Warn, module, message, None));
+}
+
+pub fn error(module: &str, message: &str) {
+    with_logger(|l| l.log(Level::Error, module, message, None));
+}
+
+pub fn audit(action: &str, target: &str, result: Outcome) {
+    with_logger(|l| l.audit(action, target, result));
+}
+
+/// 產生 16 位十六進位的 correlation ID。
+pub fn new_correlation_id() -> String {
+    // 亂數來源失敗只影響紀錄的關聯，不可影響主功能
+    format!(
+        "{:016x}",
+        crate::backup::os_random_u64().unwrap_or_default()
+    )
+}
+
+/// 在 `f` 執行期間，本執行緒的紀錄都使用 `id`。
+pub fn in_scope<T>(id: &str, f: impl FnOnce() -> T) -> T {
+    let previous = CORRELATION.with(|c| c.replace(Some(id.to_string())));
+    let out = f();
+    CORRELATION.with(|c| *c.borrow_mut() = previous);
+    out
+}
+
+/// 執行一個會改變狀態的操作：記下操作紀錄（成功或失敗），失敗時另記錯誤日誌。
+/// 操作中的所有紀錄共用同一個 correlation ID。回傳值原樣傳回。
+pub fn audited<T>(
+    action: &str,
+    target: &str,
+    f: impl FnOnce() -> Result<T, String>,
+) -> Result<T, String> {
+    in_scope(&new_correlation_id(), || {
+        let result = f();
+        match &result {
+            Ok(_) => audit(action, target, Outcome::Success),
+            Err(e) => failure(action, target, e),
+        }
+        result
+    })
+}
+
+/// 記下失敗的操作與原因。
+pub fn failure(action: &str, target: &str, reason: &str) {
+    audit(action, target, Outcome::Failure);
+    error("operation", &format!("{action} 失敗：{reason}"));
+}
+
+fn panic_message(payload: &dyn std::any::Any) -> &str {
+    payload
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+        .unwrap_or("(non-string panic payload)")
+}
+
+/// release 版是 `panic = "abort"`：hook 是行程結束前唯一能留下紀錄的地方。
+pub fn install_panic_hook() {
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let location = info
+            .location()
+            .map(|l| format!("{}:{}", l.file(), l.line()))
+            .unwrap_or_default();
+        let message = format!("panic at {location}: {}", panic_message(info.payload()));
+        let stack = std::backtrace::Backtrace::force_capture().to_string();
+        with_logger(|l| l.log(Level::Error, "panic", &message, Some(&stack)));
+        previous(info);
+    }));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+    use std::time::UNIX_EPOCH;
+
+    #[derive(Clone, Default)]
+    struct Memory(Arc<Mutex<Vec<String>>>);
+
+    impl LineSink for Memory {
+        fn write_line(&self, line: &str) -> io::Result<()> {
+            self.0.lock().unwrap().push(line.to_string());
+            Ok(())
+        }
+    }
+
+    struct Broken;
+
+    impl LineSink for Broken {
+        fn write_line(&self, _line: &str) -> io::Result<()> {
+            Err(io::Error::other("disk full"))
+        }
+    }
+
+    fn logger(app: impl LineSink + 'static, audit: impl LineSink + 'static) -> Logger {
+        Logger {
+            app: Box::new(app),
+            audit: Box::new(audit),
+            level: Level::Info,
+            clock: || UNIX_EPOCH,
+            session: "session".into(),
+            _dir: None,
+        }
+    }
+
+    fn field(line: &str, key: &str) -> String {
+        let v: serde_json::Value = serde_json::from_str(line).unwrap();
+        v[key].as_str().unwrap().to_string()
+    }
+
+    #[test]
+    fn app_and_audit_records_go_to_separate_sinks() {
+        let (app, audit) = (Memory::default(), Memory::default());
+        let l = logger(app.clone(), audit.clone());
+        l.log(Level::Debug, "m", "低於設定等級", None);
+        l.log(Level::Warn, "m", "hello", None);
+        l.audit("profile.create", "lab", Outcome::Success);
+        assert_eq!(app.0.lock().unwrap().len(), 1);
+        assert_eq!(audit.0.lock().unwrap().len(), 1);
+        assert_eq!(
+            field(&audit.0.lock().unwrap()[0], "action"),
+            "profile.create"
+        );
+    }
+
+    #[test]
+    fn records_in_a_scope_share_the_correlation_id() {
+        let app = Memory::default();
+        let l = logger(app.clone(), NullSink);
+        in_scope("op-1", || l.log(Level::Info, "m", "a", None));
+        l.log(Level::Info, "m", "b", None);
+        let lines = app.0.lock().unwrap();
+        assert_eq!(field(&lines[0], "correlation_id"), "op-1");
+        assert_eq!(field(&lines[1], "correlation_id"), "session");
+    }
+
+    #[test]
+    fn a_failing_sink_does_not_panic_or_propagate() {
+        let l = logger(Broken, Broken);
+        l.log(Level::Error, "m", "x", None);
+        l.audit("a", "b", Outcome::Success);
+    }
+
+    #[test]
+    fn audited_returns_the_operation_result() {
+        assert_eq!(audited("a", "t", || Ok(7)), Ok(7));
+        assert_eq!(
+            audited::<()>("a", "t", || Err("boom".into())),
+            Err("boom".to_string())
+        );
+    }
+
+    #[test]
+    fn panic_payload_is_extracted_from_both_string_types() {
+        assert_eq!(panic_message(&"static"), "static");
+        assert_eq!(panic_message(&String::from("owned")), "owned");
+        assert_eq!(panic_message(&5_u8), "(non-string panic payload)");
+    }
+}

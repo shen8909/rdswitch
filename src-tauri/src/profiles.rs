@@ -444,7 +444,7 @@ impl Drop for GuiRestart {
     fn drop(&mut self) {
         if self.armed {
             if let Err(e) = platform::start_gui(&self.stopped) {
-                eprintln!("重新啟動 RustDesk 失敗：{e}");
+                crate::logging::error("profiles", &format!("重新啟動 RustDesk 失敗：{e}"));
             }
         }
     }

@@ -93,6 +93,27 @@ pub fn app_data_dir() -> PathBuf {
     }
 }
 
+/// 日誌資料夾，以及是否要以嚴格模式檢查路徑（提權執行時）。
+///
+/// Windows 版一律以管理員身分執行（manifest），固定使用 `<Windows>\Logs\rdswitch`
+/// （一般使用者只能讀取）；Unix 以 root 執行時用系統日誌資料夾，否則用自己的資料目錄。
+pub fn log_dir() -> (PathBuf, bool) {
+    #[cfg(windows)]
+    {
+        (windows_dir().join("Logs").join("rdswitch"), true)
+    }
+    #[cfg(not(windows))]
+    {
+        if !is_elevated() {
+            (app_data_dir().join("logs"), false)
+        } else if cfg!(target_os = "macos") {
+            (PathBuf::from("/Library/Logs/rdswitch"), true)
+        } else {
+            (PathBuf::from("/var/log/rdswitch"), true)
+        }
+    }
+}
+
 /// 系統的顯示語言（語系字串，如 `zh-TW`、`ja-JP`、`en_US.UTF-8`）；偵測不到回傳空字串。
 pub fn system_locale() -> String {
     #[cfg(windows)]

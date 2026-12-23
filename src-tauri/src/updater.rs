@@ -132,32 +132,37 @@ pub async fn install(app: &AppHandle) -> Result<(), String> {
                 let _ = a.emit("update-progress", Progress { downloaded, total });
             },
             move || {
+                crate::logging::info("updater", "更新下載與簽章驗證完成，開始安裝");
                 let _ = b.emit("update-installing", ());
             },
         )
         .await;
     if let Err(e) = res {
         // 失敗時把更新放回去，讓使用者可以重試
-        if let Ok(mut slot) = app.state::<Pending>().0.lock() {
-            *slot = Some(update);
+        match app.state::<Pending>().0.lock() {
+            Ok(mut slot) => *slot = Some(update),
+            Err(e) => crate::logging::error("updater", &format!("無法保留待安裝的更新：{e}")),
         }
         return Err(trf("err.update_install", &[("err", &e.to_string())]));
     }
     app.restart()
 }
 
-/// 背景定期檢查；找到新版本就通知前端並更新系統匣。失敗（例如離線）靜默略過，下次再試。
+/// 背景定期檢查；找到新版本就通知前端並更新系統匣。失敗（例如離線）只記日誌，下次再試。
 pub fn spawn_auto_check(app: AppHandle, on_found: impl Fn(&AppHandle) + Send + 'static) {
     std::thread::spawn(move || {
         std::thread::sleep(FIRST_CHECK_DELAY);
         loop {
-            if let Ok(UpdateCheck {
-                state: "available",
-                info: Some(info),
-            }) = tauri::async_runtime::block_on(check(&app))
-            {
-                let _ = app.emit("update-available", info);
-                on_found(&app);
+            match tauri::async_runtime::block_on(check(&app)) {
+                Ok(UpdateCheck {
+                    state: "available",
+                    info: Some(info),
+                }) => {
+                    let _ = app.emit("update-available", info);
+                    on_found(&app);
+                }
+                Ok(_) => {}
+                Err(e) => crate::logging::warn("updater", &e),
             }
             std::thread::sleep(CHECK_INTERVAL);
         }
