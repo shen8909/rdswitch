@@ -172,7 +172,7 @@ pub fn spawn_auto_check(app: AppHandle, on_found: impl Fn(&AppHandle) + Send + '
         std::thread::sleep(FIRST_CHECK_DELAY);
         #[cfg(windows)]
         if let Err(e) = crate::platform::clean_update_staging() {
-            eprintln!("清除上次更新的安裝檔失敗：{e}");
+            crate::logging::warn("updater", &format!("清除上次更新的安裝檔失敗：{e}"));
         }
         loop {
             match tauri::async_runtime::block_on(check(&app)) {
