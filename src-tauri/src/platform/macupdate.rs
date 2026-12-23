@@ -20,7 +20,6 @@ pub const ROOT_WORK: &str = "/private/var/root";
 /// macOS 的 admin 群組。
 const ADMIN_GID: u32 = 80;
 const SH: &str = "/bin/sh";
-const TAR: &str = "/usr/bin/tar";
 const LOCALE: &str = "en_US.UTF-8";
 /// osascript 回報「使用者取消」的錯誤編號。
 const USER_CANCELED: i32 = -128;
@@ -32,6 +31,15 @@ const APPLESCRIPT: [&str; 3] = [
     "end run",
 ];
 
+/// 以使用者身分解壓的腳本。參數：`$1` 更新壓縮檔、`$2` 已建立的空資料夾。
+///
+/// 權限明確設定，不受使用者的 umask 影響：太嚴格時其他使用者無法執行，太寬鬆時其他人可寫。
+const UNPACK: &str = r#"set -eu
+umask 022
+/usr/bin/tar -x -z -f "$1" -C "$2" --strip-components 1 --no-same-owner --no-same-permissions
+/bin/chmod -R u+rwX,go+rX,go-w "$2"
+"#;
+
 /// 以 root 執行的腳本。參數：
 /// `$1` 暫存區的上層、`$2` 更新壓縮檔、`$3` SHA-256、`$4` 位元組數、`$5` 要替換的 App。
 ///
@@ -39,18 +47,22 @@ const APPLESCRIPT: [&str; 3] = [
 /// - 解壓到只有 root 可進入的資料夾。tar 預設就拒絕 `..`、絕對路徑與穿過 symlink 的項目；
 ///   解壓後再確認只有一般檔案與資料夾（目前的 App 不含任何連結；日後若內含 framework 要一併調整）。
 /// - 不採用壓縮檔記載的擁有者與 setuid 等權限：結果由 root 擁有，其他人只能讀取與執行。
-/// - 替換期間忽略訊號，不會停在 App 已移走、新的還沒放好的狀態；放不進去就還原，
-///   還原也失敗則保留舊版。
+/// - 以一次對調替換：不會有 App 已移走的空檔，也不跟隨連結。admin 群組可寫 /Applications，
+///   用「先移走再放入」的話，其他程式能在中間搶先建立同名的資料夾或連結，讓新版被放進別處。
+///   暫存區與 App 都在系統卷宗（APFS），一定支援對調；失敗就保持原狀。
+/// - 更新修改時間（讓 LaunchServices 重新讀取）在對調之前做，不去碰別人可寫的路徑。
 const SCRIPT: &str = r#"set -eu
 PATH=/usr/bin:/bin:/usr/sbin:/sbin; export PATH
 LC_ALL=en_US.UTF-8; export LC_ALL
 umask 022
 cd /
 fail() { echo "rdswitch: $2" >&2; exit "$1"; }
+swap() {
+  [ "$(/usr/bin/osascript -l JavaScript -e 'function run(p) { ObjC.import("stdio"); return $.renamex_np(p[0], p[1], 2) === 0 ? "swapped" : "failed"; }' "$1" "$2")" = swapped ]
+}
 if [ -L "$5" ] || [ ! -d "$5" ]; then fail 66 "not an app folder: $5"; fi
 work=$(/usr/bin/mktemp -d "$1/rdswitch-update.XXXXXXXXXX")
-keep=
-trap '[ -n "$keep" ] || /bin/rm -rf "$work"' EXIT
+trap '/bin/rm -rf "$work"' EXIT
 trap 'exit 129' HUP INT TERM
 /usr/bin/head -c "$4" < "$2" > "$work/update.tar.gz"
 sum=$(/usr/bin/shasum -a 256 "$work/update.tar.gz")
@@ -62,14 +74,8 @@ odd=$(/usr/bin/find "$new" ! -type f ! -type d -o -type f -links +1)
 if [ -n "$odd" ]; then fail 66 "the update contains links or special files"; fi
 if [ ! -f "$new/Contents/Info.plist" ] || [ ! -d "$new/Contents/MacOS" ]; then fail 66 "the update is not an app"; fi
 /bin/chmod -R u+rwX,go+rX,go-w "$new"
-trap '' HUP INT TERM
-/bin/mv "$5" "$work/old.app"
-if ! /bin/mv "$new" "$5"; then
-  if /bin/mv "$work/old.app" "$5"; then fail 67 "could not move the new version into place"; fi
-  keep=1
-  fail 68 "could not move the new version into place; the previous version is in $work"
-fi
-/usr/bin/touch "$5"
+/usr/bin/touch -h "$new"
+if ! swap "$new" "$5"; then fail 67 "could not put the new version in place"; fi
 "#;
 
 #[derive(Debug)]
@@ -126,9 +132,9 @@ pub fn install(
         .mode(0o600)
         .open(&package)?
         .write_all(archive)?;
-    let (staged, backup) = (dir.join("new.app"), dir.join("old.app"));
+    let staged = dir.join("new.app");
     extract(&package, &staged)?;
-    match replace(bundle, &staged, &backup) {
+    match replace(bundle, &staged, &SYSTEM_MOVES) {
         Ok(()) => {
             // 讓 Finder 與 LaunchServices 重新讀取 App；失敗不影響更新
             let now = std::time::SystemTime::now();
@@ -139,10 +145,7 @@ pub fn install(
         }
         Err(ReplaceError::Denied) => as_root(&package, &Fingerprint::of(archive)),
         Err(ReplaceError::Failed(e)) => Err(e.into()),
-        Err(ReplaceError::NotRestored) => {
-            let _ = staging.keep();
-            Err(MacUpdateError::NotRestored(backup))
-        }
+        Err(ReplaceError::NotRestored(backup)) => Err(MacUpdateError::NotRestored(backup)),
     }
 }
 
@@ -164,16 +167,12 @@ fn staging_dir(bundle: &Path, temp: &Path) -> io::Result<tempfile::TempDir> {
 /// 以使用者身分解壓到新建立的 `dest`，去掉壓縮檔裡最外層的資料夾名稱。
 fn extract(package: &Path, dest: &Path) -> io::Result<()> {
     fs::create_dir(dest)?;
-    let out = Command::new(TAR)
+    let out = Command::new(SH)
         .env_clear()
         .env("PATH", SAFE_PATH)
         .env("LC_ALL", LOCALE)
-        .args(["-x", "-z", "-f"])
-        .arg(package)
-        .arg("-C")
-        .arg(dest)
-        .args(["--strip-components", "1"])
-        .args(["--no-same-owner", "--no-same-permissions"])
+        .args(["-c", UNPACK, "rdswitch-unpack"])
+        .args([package, dest])
         .stdin(Stdio::null())
         .output()?;
     if !out.status.success() {
@@ -186,8 +185,7 @@ fn extract(package: &Path, dest: &Path) -> io::Result<()> {
             "the update is not an app",
         ));
     }
-    // 其他使用者也要能執行
-    fs::set_permissions(dest, fs::Permissions::from_mode(0o755))
+    Ok(())
 }
 
 #[derive(Debug)]
@@ -196,8 +194,8 @@ enum ReplaceError {
     Denied,
     /// 其他原因；`target` 沒有變動。
     Failed(io::Error),
-    /// `target` 已移到備份位置而且放不回去。
-    NotRestored,
+    /// `target` 已移到這個備份位置而且放不回去。
+    NotRestored(PathBuf),
 }
 
 impl From<io::Error> for ReplaceError {
@@ -210,22 +208,56 @@ impl From<io::Error> for ReplaceError {
     }
 }
 
+/// 搬移檔案的系統操作。由外部注入，才能測試不支援對調，或搬到一半被其他程式搶先的情況。
+struct Moves<'a> {
+    swap: &'a dyn Fn(&Path, &Path) -> io::Result<()>,
+    rename: &'a dyn Fn(&Path, &Path) -> io::Result<()>,
+}
+
+const SYSTEM_MOVES: Moves<'static> = Moves {
+    swap: &swap,
+    rename: &|from, to| fs::rename(from, to),
+};
+
 /// 把 `staged` 放到 `target`。檔案系統支援時一次對調，途中不會沒有 App；
 /// 不支援時改為兩次改名，第二次失敗就還原。
-fn replace(target: &Path, staged: &Path, backup: &Path) -> Result<(), ReplaceError> {
-    match swap(staged, target) {
+///
+/// 舊版先改名留在 App 旁邊，成功後才刪除。不放在暫存資料夾：系統會自動清除那裡，
+/// 還原失敗或程式中途結束時，唯一的一份舊版會跟著消失。
+fn replace(target: &Path, staged: &Path, moves: &Moves) -> Result<(), ReplaceError> {
+    match (moves.swap)(staged, target) {
         Ok(()) => return Ok(()),
         Err(e) if e.kind() == io::ErrorKind::PermissionDenied => return Err(e.into()),
         Err(e) => crate::logging::info("updater", &format!("無法直接對調，改用改名：{e}")),
     }
-    fs::rename(target, backup)?;
-    if let Err(e) = fs::rename(staged, target) {
-        return Err(match fs::rename(backup, target) {
+    let backup = backup_path(target)?;
+    (moves.rename)(target, &backup)?;
+    if let Err(e) = (moves.rename)(staged, target) {
+        return Err(match (moves.rename)(&backup, target) {
             Ok(()) => e.into(),
-            Err(_) => ReplaceError::NotRestored,
+            Err(restore) => {
+                crate::logging::error("updater", &format!("無法放回舊版：{restore}（原因：{e}）"));
+                ReplaceError::NotRestored(backup)
+            }
         });
     }
+    if let Err(e) = fs::remove_dir_all(&backup) {
+        crate::logging::warn("updater", &format!("無法刪除更新前的舊版：{e}"));
+    }
     Ok(())
+}
+
+/// App 旁邊還沒有人使用的備份名稱，例如 `rdswitch (previous version).app`。
+fn backup_path(target: &Path) -> io::Result<PathBuf> {
+    let stem = target.file_stem().unwrap_or_default().to_string_lossy();
+    (1..100)
+        .map(|n| match n {
+            1 => format!("{stem} (previous version).app"),
+            n => format!("{stem} (previous version {n}).app"),
+        })
+        .map(|name| target.with_file_name(name))
+        .find(|p| fs::symlink_metadata(p).is_err_and(|e| e.kind() == io::ErrorKind::NotFound))
+        .ok_or_else(|| io::Error::other("no free name for the previous version"))
 }
 
 /// 對調兩個路徑（APFS 支援；其他檔案系統會回傳錯誤）。
@@ -266,7 +298,7 @@ pub fn install_as_root(
             reason: "not on the system volume".into(),
         });
     }
-    let command = shell_command(ROOT_WORK, package, expected, bundle)?;
+    let command = shell_command(SCRIPT, ROOT_WORK, package, expected, bundle)?;
     let out = Command::new("/usr/bin/osascript")
         .env_clear()
         .env("PATH", SAFE_PATH)
@@ -296,6 +328,7 @@ fn check_location(
 
 /// 給 `do shell script` 執行的一行指令：每個參數都以單引號包住。
 fn shell_command(
+    script: &str,
     work_root: &str,
     package: &Path,
     expected: &Fingerprint,
@@ -312,7 +345,7 @@ fn shell_command(
     };
     Ok(format!(
         "{SH} -c {} rdswitch-update {} {} {} {} {}",
-        sh_quote(SCRIPT),
+        sh_quote(script),
         sh_quote(work_root),
         text(package)?,
         sh_quote(&expected.sha256),
@@ -387,6 +420,28 @@ mod tests {
         targz(&all)
     }
 
+    /// root 腳本。macOS 以外沒有 osascript，改用 Linux 對應的系統呼叫 renameat2(RENAME_EXCHANGE)。
+    fn script() -> String {
+        if cfg!(target_os = "macos") {
+            return SCRIPT.into();
+        }
+        let number = if cfg!(target_arch = "aarch64") {
+            276
+        } else {
+            316
+        };
+        with_swap(&format!(
+            "/usr/bin/perl -e 'exit(syscall({number}, -100, $ARGV[0], -100, $ARGV[1], 2) != 0)' \"$1\" \"$2\""
+        ))
+    }
+
+    /// 把腳本裡的對調換成其他指令。
+    fn with_swap(body: &str) -> String {
+        let (head, rest) = SCRIPT.split_once("swap() {\n").unwrap();
+        let (_, tail) = rest.split_once("\n}\n").unwrap();
+        format!("{head}swap() {{\n{body}\n}}\n{tail}")
+    }
+
     struct Sandbox {
         _dir: tempfile::TempDir,
         base: PathBuf,
@@ -421,8 +476,14 @@ mod tests {
         /// 與 `do shell script` 相同：把整行指令交給 sh。`package` 是磁碟上實際的檔案。
         fn root_step(&self, package: &Path, expected: &Fingerprint) -> Output {
             let root = self.path("root work");
-            let line =
-                shell_command(root.to_str().unwrap(), package, expected, &self.app()).unwrap();
+            let line = shell_command(
+                &script(),
+                root.to_str().unwrap(),
+                package,
+                expected,
+                &self.app(),
+            )
+            .unwrap();
             let out = Command::new(SH).args(["-c", &line]).output().unwrap();
             // 不論成敗都不留下暫存區
             assert_eq!(fs::read_dir(&root).unwrap().count(), 0, "{out:?}");
@@ -594,31 +655,73 @@ mod tests {
         let bin = s.path("bin");
         fs::create_dir(&bin).unwrap();
         symlink("/usr/bin/gzip", bin.join("gzip")).unwrap();
-        let out = s.run_script(&SCRIPT.replace(SAFE_PATH, bin.to_str().unwrap()));
+        let out = s.run_script(&script().replace(SAFE_PATH, bin.to_str().unwrap()));
         assert!(out.status.success(), "{out:?}");
         assert_eq!(s.version(), "new");
     }
 
-    /// 新版放不進去：還原舊版；連還原也失敗時保留舊版並說明位置，不可清掉。
+    /// 對調失敗：App 保持原狀，不留下暫存區。
     #[test]
-    fn root_step_keeps_the_previous_app_when_the_move_fails() {
-        let put_new = "! /bin/mv \"$new\" \"$5\"";
-        let put_back = "if /bin/mv \"$work/old.app\" \"$5\"";
-        assert!(SCRIPT.contains(put_new) && SCRIPT.contains(put_back));
-        let failing = SCRIPT.replace(put_new, "! false");
+    fn root_step_leaves_the_app_alone_when_the_swap_fails() {
+        for body in ["false", "echo failed; return 1"] {
+            let s = Sandbox::new();
+            s.assert_refused(&s.run_script(&with_swap(body)), 67);
+            assert_eq!(fs::read_dir(s.path("root work")).unwrap().count(), 0);
+        }
+    }
 
-        let s = Sandbox::new();
-        s.assert_refused(&s.run_script(&failing), 67);
-        assert_eq!(fs::read_dir(s.path("root work")).unwrap().count(), 0);
+    /// 檢查之後、替換之前，App 的位置被搶先換成連結或別的資料夾：
+    /// 新版仍然只會放在 App 的位置，不會被放進對方的資料夾，也不會動到連結指向的地方。
+    #[test]
+    fn root_step_is_not_diverted_by_a_squatted_target() {
+        let swap = "if ! swap ";
+        assert_eq!(script().matches(swap).count(), 1);
+        for squat in [
+            r#"/bin/ln -s "$1/../outside" "$5""#,
+            r#"/bin/mkdir -p "$5/Contents"; echo evil > "$5/Contents/Info.plist""#,
+            r#"/bin/mkdir "$5""#,
+        ] {
+            let s = Sandbox::new();
+            let race = format!("/bin/mv \"$5\" \"$1/../moved\"; {squat}\n{swap}");
+            let out = s.run_script(&script().replace(swap, &race));
+            assert!(out.status.success(), "{out:?}");
+            assert!(fs::symlink_metadata(s.app()).unwrap().is_dir(), "{squat}");
+            assert_eq!(s.version(), "new");
+            assert!(!s.app().join("new.app").exists());
+            assert_eq!(fs::read_dir(s.path("outside")).unwrap().count(), 0);
+            assert_eq!(fs::read_dir(s.path("apps")).unwrap().count(), 1);
+            assert_eq!(fs::read_dir(s.path("root work")).unwrap().count(), 0);
+        }
+    }
 
+    /// 在各種 umask 下解壓，權限都相同：其他人可讀可執行、不可寫，也沒有 setuid。
+    #[test]
+    fn unpacked_permissions_do_not_depend_on_the_umask() {
         let s = Sandbox::new();
-        let out = s.run_script(&failing.replace(put_back, "if false"));
-        assert_eq!(out.status.code(), Some(68), "{out:?}");
-        let left = fs::read_dir(s.path("root work")).unwrap().next();
-        let left = left.unwrap().unwrap().path();
-        assert!(String::from_utf8_lossy(&out.stderr).contains(left.to_str().unwrap()));
-        let plist = left.join("old.app/Contents/Info.plist");
-        assert_eq!(fs::read_to_string(plist).unwrap(), "old");
+        let package = s.path("temp/update.tar.gz");
+        let tool = entry(FILE, 0o6777, "rdswitch.app/Contents/MacOS/tool", "", b"x");
+        fs::write(&package, update_with(&[tool])).unwrap();
+        for umask in ["000", "022", "077", "777"] {
+            let dest = s.path(&format!("temp/{umask}"));
+            fs::create_dir(&dest).unwrap();
+            fs::set_permissions(&dest, fs::Permissions::from_mode(0o700)).unwrap();
+            let out = Command::new(SH)
+                .args(["-c", r#"umask "$1"; shift; exec /bin/sh -c "$@""#, "t"])
+                .args([umask, UNPACK, "t"])
+                .args([&package, &dest])
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{umask}: {out:?}");
+            for (name, want) in [
+                ("", 0o755),
+                ("Contents", 0o755),
+                ("Contents/Info.plist", 0o644),
+                ("Contents/MacOS/rdswitch", 0o755),
+                ("Contents/MacOS/tool", 0o755),
+            ] {
+                assert_eq!(mode(&dest.join(name)), want, "{umask} {name}");
+            }
+        }
     }
 
     /// 使用者自己可寫的位置：直接替換，不要求授權，也不留下暫存檔。
@@ -662,12 +765,72 @@ mod tests {
         assert_eq!(fs::read_dir(s.path("temp")).unwrap().count(), 0);
     }
 
+    fn no_swap(_: &Path, _: &Path) -> io::Result<()> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+
+    /// 不支援對調的檔案系統：改用改名，成功後不留下舊版。
+    #[test]
+    fn renaming_replaces_the_app_when_swapping_is_unsupported() {
+        let s = Sandbox::new();
+        let staged = s.path("temp/new.app");
+        fs::create_dir_all(staged.join("Contents")).unwrap();
+        fs::write(staged.join("Contents/Info.plist"), "new").unwrap();
+        let moves = Moves {
+            swap: &no_swap,
+            ..SYSTEM_MOVES
+        };
+        replace(&s.app(), &staged, &moves).unwrap();
+        assert_eq!(s.version(), "new");
+        assert_eq!(fs::read_dir(s.path("apps")).unwrap().count(), 1);
+    }
+
     #[test]
     fn a_failed_replacement_restores_the_previous_app() {
         let s = Sandbox::new();
-        let r = replace(&s.app(), &s.path("missing.app"), &s.path("temp/old.app"));
+        let moves = Moves {
+            swap: &no_swap,
+            ..SYSTEM_MOVES
+        };
+        let r = replace(&s.app(), &s.path("missing.app"), &moves);
         assert!(matches!(r, Err(ReplaceError::Failed(_))), "{r:?}");
         s.assert_untouched();
+    }
+
+    /// 舊版移開後，原位置被搶先放了別的資料夾，新版與舊版都放不進去：
+    /// 舊版要留在 App 旁邊，不可以放在會被系統清除的暫存資料夾。
+    #[test]
+    fn an_unrestorable_app_is_kept_next_to_its_original_place() {
+        let s = Sandbox::new();
+        let app = s.app();
+        // 上次留下的舊版不可被覆蓋
+        let earlier = backup_path(&app).unwrap();
+        fs::create_dir(&earlier).unwrap();
+        fs::write(earlier.join("keep"), "").unwrap();
+        let squat_after_move = |from: &Path, to: &Path| {
+            fs::rename(from, to)?;
+            if from == app {
+                fs::create_dir(&app)?;
+                fs::write(app.join("squat"), "")?;
+            }
+            Ok(())
+        };
+        let staged = s.path("temp/new.app");
+        fs::create_dir(&staged).unwrap();
+        let moves = Moves {
+            swap: &no_swap,
+            rename: &squat_after_move,
+        };
+        let backup = match replace(&app, &staged, &moves) {
+            Err(ReplaceError::NotRestored(p)) => p,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(backup.parent(), app.parent());
+        assert_ne!(backup, earlier);
+        let plist = backup.join("Contents/Info.plist");
+        assert_eq!(fs::read_to_string(plist).unwrap(), "old");
+        assert!(earlier.join("keep").exists());
+        assert!(app.join("squat").exists());
     }
 
     #[test]
@@ -711,10 +874,13 @@ mod tests {
     fn unusual_paths_are_refused_before_asking_for_authorization() {
         let f = Fingerprint::of(b"x");
         let ok = Path::new("/Applications/a.app");
-        assert!(shell_command(ROOT_WORK, Path::new("/tmp/p"), &f, ok).is_ok());
+        let command = |package: &str, bundle: &Path| {
+            shell_command(SCRIPT, ROOT_WORK, Path::new(package), &f, bundle)
+        };
+        assert!(command("/tmp/p", ok).is_ok());
         for bad in ["relative.app", "/A/../b.app", "/A/b\n.app", "/"] {
-            assert!(shell_command(ROOT_WORK, Path::new("/tmp/p"), &f, Path::new(bad)).is_err());
-            assert!(shell_command(ROOT_WORK, Path::new(bad), &f, ok).is_err());
+            assert!(command("/tmp/p", Path::new(bad)).is_err());
+            assert!(command(bad, ok).is_err());
         }
     }
 
