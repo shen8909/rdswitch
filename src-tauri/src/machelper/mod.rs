@@ -15,7 +15,7 @@
 //! - 抽象：`ports`；實作只在 Unix 編譯：`rootfs`（檔案）、`auditfile`（稽核檔）、
 //!   `system`（行程隔離、launchctl、codesign、visudo、syslog）
 //!
-//! 這個模組同時被兩個 crate 編譯：主程式的 lib（目前只有測試），以及 `helper/main.rs`
+//! 這個模組同時被兩個 crate 編譯：主程式的 lib（介面用到的型別與查詢，以及測試），以及 `helper/main.rs`
 //! （以 `#[path]` 引入，讓 root 執行的程式不連結 Tauri／WebKit）。後者的巢狀模組要能找到檔案，
 //! 所以這裡用 `mod.rs`；對外只能依賴 `crate::validate`、`crate::tomledit` 與 `crate::logging`
 //! 的輪替功能。
