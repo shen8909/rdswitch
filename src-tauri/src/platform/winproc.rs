@@ -120,6 +120,11 @@ impl Process {
             .ok_or_else(|| io::Error::other("malformed command line information"))
     }
 
+    /// 這個行程的權杖，只供查詢。
+    pub fn token(&self) -> io::Result<OwnedHandle> {
+        process_token(self.handle.as_handle())
+    }
+
     /// 複製這個行程的權杖，成為可用來啟動新行程的主要權杖。只要求啟動行程所需的權限。
     pub fn duplicate_primary_token(&self) -> io::Result<OwnedHandle> {
         const ACCESS: TOKEN_ACCESS_MASK = TOKEN_QUERY
@@ -289,9 +294,13 @@ fn unicode_string_in(buf: &[u64]) -> Option<Vec<u16>> {
 
 /// 本行程的權杖是否已提升（TokenElevation）。直接問核心，不依賴任何系統服務是否啟動。
 pub fn current_process_is_elevated() -> io::Result<bool> {
+    token_is_elevated(&current_process_token()?)
+}
+
+/// 本行程的權杖，只供查詢。
+pub fn current_process_token() -> io::Result<OwnedHandle> {
     // SAFETY: GetCurrentProcess 回傳永遠有效的虛擬代碼，不需要關閉。
-    let me = unsafe { BorrowedHandle::borrow_raw(GetCurrentProcess()) };
-    token_is_elevated(&process_token(me)?)
+    process_token(unsafe { BorrowedHandle::borrow_raw(GetCurrentProcess()) })
 }
 
 /// 開啟行程的權杖，只供查詢。

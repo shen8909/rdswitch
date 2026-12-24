@@ -3,6 +3,9 @@
 
 use self::bounded::RunError;
 #[cfg(windows)]
+use crate::account::{self, Lookup, Relation};
+use crate::account::{Issue, Status};
+#[cfg(windows)]
 use crate::autostart::TaskStatus;
 use crate::elevate;
 use crate::i18n::{tr, trf};
@@ -14,6 +17,8 @@ use std::env;
 use std::path::PathBuf;
 use std::process::Command;
 use std::time::{Duration, Instant};
+
+use service::ServiceState;
 
 mod bounded;
 // 除了讀取 /proc 的部分，所有平台都編譯以便測試；實際只在 Linux 使用
@@ -28,6 +33,9 @@ mod macupdate;
 #[cfg(unix)]
 mod rootstep;
 pub mod securefs;
+mod service;
+#[cfg(windows)]
+mod winaccount;
 #[cfg(windows)]
 mod winacl;
 #[cfg(windows)]
@@ -42,6 +50,8 @@ mod winlaunch;
 mod winproc;
 #[cfg(windows)]
 mod winreg;
+#[cfg(windows)]
+mod winservice;
 #[cfg(windows)]
 mod winupdate;
 
@@ -168,6 +178,74 @@ pub fn account_label() -> String {
         format!("uid:{}", unsafe { libc::getuid() })
     }
 }
+
+/// 操作紀錄用的「登入這個工作階段的帳號」（`DOMAIN\user`），可能與執行本程式的帳號不同。
+/// 查不到時為 `unknown`。其他平台不會以 UAC 換成另一個帳號，沒有這個欄位。
+pub fn session_account_label() -> Option<String> {
+    #[cfg(windows)]
+    {
+        Some(winaccount::session_account_name().unwrap_or_else(|_| "unknown".into()))
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+/// 執行本程式的帳號不是（或無法確認是）登入者時的原因。此時「每個帳號各自一份」的設定
+/// （`user_config_dir`、開機排程）屬於別人，不可代表登入者變更。
+///
+/// 執行操作前使用：會等待查詢完成，不可在主執行緒呼叫。畫面請用 `account_status`。
+/// 等到時限仍沒有結果就當成無法確認，讓使用者看到原因，也不會一直占住操作閘門。
+pub fn account_issue() -> Option<Issue> {
+    #[cfg(windows)]
+    {
+        ACCOUNT
+            .get(TOOL_LIMIT)
+            .unwrap_or_else(|| Relation::Unknown("the account lookup timed out".into()))
+            .issue(elevation().requires_strict_checks())
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+/// 同 `account_issue`，供畫面顯示：只稍微等待，還沒有結果時是 `Pending`，完成後由
+/// `watch_account` 通知。不可在主執行緒呼叫。
+pub fn account_status() -> Status {
+    #[cfg(windows)]
+    {
+        /// 平常不到一秒；網域控制站沒有回應時，視窗不可跟著等。
+        const LIMIT: Duration = Duration::from_secs(1);
+        ACCOUNT.get(LIMIT).map_or(Status::Pending, |r| {
+            Status::Known(r.issue(elevation().requires_strict_checks()))
+        })
+    }
+    #[cfg(not(windows))]
+    {
+        Status::Known(None)
+    }
+}
+
+/// 設定帳號的查詢結果晚到時的通知；在背景執行緒呼叫 `on_change`。
+#[allow(unused_variables)]
+pub fn watch_account(on_change: impl Fn() + Send + Sync + 'static) {
+    #[cfg(windows)]
+    ACCOUNT.on_change(on_change);
+}
+
+#[cfg(windows)]
+static ACCOUNT: std::sync::LazyLock<std::sync::Arc<Lookup>> = std::sync::LazyLock::new(|| {
+    Lookup::new(|| {
+        static PROBLEMS: crate::logging::OnChange = crate::logging::OnChange::new();
+        let relation: Relation = account::relation(&winaccount::CurrentSession);
+        PROBLEMS.observe(relation.log_message(), |m| {
+            crate::logging::warn("platform", m);
+        });
+        relation
+    })
+});
 
 /// 系統的顯示語言（語系字串，如 `zh-TW`、`ja-JP`、`en_US.UTF-8`）；偵測不到回傳空字串。
 pub fn system_locale() -> String {
@@ -897,6 +975,51 @@ pub fn service_installed() -> bool {
     }
 }
 
+/// Linux 查詢 RustDesk 服務狀態的指令，正在執行時輸出 `active`。使用固定的絕對路徑，不經過 PATH。
+fn linux_service_query() -> Option<[&'static str; 3]> {
+    ["/usr/bin/systemctl", "/bin/systemctl"]
+        .into_iter()
+        .find(|p| std::path::Path::new(p).is_file())
+        .map(|systemctl| [systemctl, "is-active", "rustdesk.service"])
+}
+
+/// 已安裝的 RustDesk 服務目前的狀態（為什麼需要確認見 `service` 模組）。
+fn service_state() -> ServiceState {
+    #[cfg(windows)]
+    {
+        bounded::call(TOOL_LIMIT, || winservice::state("RustDesk"))
+            .unwrap_or_else(|e| ServiceState::Unknown(e.to_string()))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        // 不支援切換服務型態的 RustDesk（見 `SERVICE_SWITCH_SUPPORTED`），沒有實作查詢
+        ServiceState::Unknown("not supported on macOS".into())
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let Some([systemctl, args @ ..]) = linux_service_query() else {
+            return ServiceState::Unknown("systemctl not found".into());
+        };
+        match bounded::output(command(systemctl).args(args), TOOL_LIMIT) {
+            Ok(o) => service::parse_is_active(
+                &String::from_utf8_lossy(&o.stdout),
+                &String::from_utf8_lossy(&o.stderr),
+            ),
+            Err(e) => ServiceState::Unknown(e.to_string()),
+        }
+    }
+}
+
+/// `--option` 讀寫的是不是執行中的服務；不確定時回傳 false。
+pub fn service_running() -> bool {
+    service_state() == ServiceState::Running
+}
+
+/// 服務沒有執行，或無法確認時，回傳可翻譯的錯誤。
+pub fn ensure_service_running() -> Result<(), String> {
+    service_state().ensure_running()
+}
+
 /// 必須在程式一開始、建立視窗之前呼叫：Windows 上此後只從系統資料夾尋找 DLL（見 windll.rs）。
 pub fn restrict_library_search() -> std::io::Result<()> {
     #[cfg(windows)]
@@ -1010,8 +1133,11 @@ pub fn rustdesk_set_options_elevated(
     if !can_elevate_on_demand() {
         return Err(tr("err.need_admin"));
     }
+    let service_query = linux_service_query()
+        .ok_or_else(|| trf("err.service_unknown", &[("err", "systemctl not found")]))?;
     let script = elevate::build_script(&elevate::Plan {
         exe: &exe.path().to_string_lossy(),
+        service_query: &service_query,
         changes,
         dumps,
         root_home: LINUX_ROOT_HOME,
@@ -1373,11 +1499,21 @@ impl Drop for TaskXmlFile {
     }
 }
 
+/// 建立或移除開機排程。排程會綁定執行本程式的帳號，因此不是登入者本人時拒絕建立；
+/// 移除不受限制，才能清掉先前綁錯帳號的排程。
+/// 建立前可能要等待帳號的查詢，不可在主執行緒呼叫。
 #[cfg(windows)]
 pub fn set_autostart(on: bool) -> Result<(), String> {
+    set_autostart_checked(on, account_issue)
+}
+
+/// `issue` 由呼叫端注入，才能不更換帳號就測試拒絕的情況。
+#[cfg(windows)]
+fn set_autostart_checked(on: bool, issue: impl FnOnce() -> Option<Issue>) -> Result<(), String> {
     let mut task = system_command(SystemTool::Schtasks)?;
     // 暫存檔要保留到 schtasks 結束
     let _xml = if on {
+        account::ensure_same(issue(), "err.account_autostart")?;
         let exe = autostart_command_path()?;
         let user = current_account()?;
         let task_failed = |e: &str| trf("err.task_failed", &[("err", e)]);
@@ -1682,6 +1818,16 @@ mod autostart_tests {
         let e = autostart_command_path().unwrap_err();
         assert!(e.contains("Program Files"), "{e}");
     }
+
+    /// 不是登入者本人（或無法確認）時，在檢查位置與呼叫排程工具之前就拒絕。
+    #[test]
+    fn startup_task_is_not_created_for_another_account() {
+        for issue in [Issue::Other, Issue::Unknown] {
+            let e = set_autostart_checked(true, || Some(issue)).unwrap_err();
+            let expected = account::ensure_same(Some(issue), "err.account_autostart").unwrap_err();
+            assert_eq!(e, expected);
+        }
+    }
 }
 
 /// 以管理員權限執行 RustDesk 之前的檢查；規則本身的測試在 `winexetrust`。
@@ -1865,6 +2011,7 @@ mod elevate_tests {
     fn root_home_is_accepted_and_matches_the_service_config_dir() {
         let script = elevate::build_script(&elevate::Plan {
             exe: "/usr/bin/rustdesk",
+            service_query: &["/usr/bin/systemctl", "is-active", "rustdesk.service"],
             changes: &[("key", "")],
             dumps: &[],
             root_home: LINUX_ROOT_HOME,

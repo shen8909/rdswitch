@@ -4,7 +4,7 @@
 //! - Windows：安裝程式啟動後本程式就得結束，此時還沒安裝，不可記成功。啟動前先留下這次更新的
 //!   資料，之後啟動時依實際執行的版本記錄結果。
 
-use crate::logging::{self, AuditLog, Outcome};
+use crate::logging::{self, Actor, AuditLog, Outcome};
 use crate::platform::{self, securefs};
 use semver::Version;
 use serde::{Deserialize, Serialize};
@@ -28,8 +28,8 @@ pub struct Handover {
     version: String,
     /// 「開始」紀錄的 correlation ID。
     correlation_id: String,
-    /// 開始更新的帳號；確認結果時執行本程式的可能是別人。
-    account: String,
+    /// 開始更新的人；確認結果時執行本程式的可能是別人。
+    actor: Actor,
 }
 
 impl Handover {
@@ -38,7 +38,7 @@ impl Handover {
         Handover {
             version: version.to_string(),
             correlation_id: logging::current_id().unwrap_or_else(logging::new_correlation_id),
-            account: platform::account_label(),
+            actor: logging::current_actor(),
         }
     }
 
@@ -46,12 +46,16 @@ impl Handover {
     fn target(&self) -> io::Result<Version> {
         let id_ok = self.correlation_id.len() == CORRELATION_ID_LEN
             && self.correlation_id.bytes().all(|b| b.is_ascii_hexdigit());
-        let account_ok = !self.account.is_empty()
-            && self.account.len() <= MAX_ACCOUNT_LEN
-            && !self.account.chars().any(char::is_control);
+        let account_ok = |account: &str| {
+            !account.is_empty()
+                && account.len() <= MAX_ACCOUNT_LEN
+                && !account.chars().any(char::is_control)
+        };
+        let actor_ok = account_ok(&self.actor.account)
+            && self.actor.session_account.as_deref().is_none_or(account_ok);
         Version::parse(&self.version)
             .ok()
-            .filter(|_| id_ok && account_ok && self.version.len() <= MAX_VERSION_LEN)
+            .filter(|_| id_ok && actor_ok && self.version.len() <= MAX_VERSION_LEN)
             .ok_or_else(invalid_data)
     }
 }
@@ -218,7 +222,7 @@ pub fn confirm(
     // 刪不掉也照記：寧可下次重複（correlation ID 相同可辨識），不可漏記
     clear(store);
     logging::in_scope(&handover.correlation_id, || {
-        log.audit_as(&handover.account, ACTION, &handover.version, outcome);
+        log.audit_as(&handover.actor, ACTION, &handover.version, outcome);
         if outcome != Outcome::Success {
             logging::warn(
                 "updater",
@@ -242,16 +246,27 @@ mod tests {
 
     const ID: &str = "0123456789abcdef";
 
+    fn actor(account: &str, session_account: Option<&str>) -> Actor {
+        Actor {
+            account: account.into(),
+            session_account: session_account.map(Into::into),
+        }
+    }
+
     #[derive(Default)]
     struct Journal(RefCell<Vec<String>>);
 
     impl AuditLog for Journal {
         fn audit(&self, action: &str, target: &str, result: Outcome) {
-            self.audit_as("self", action, target, result);
+            self.audit_as(&actor("self", None), action, target, result);
         }
 
-        fn audit_as(&self, account: &str, action: &str, target: &str, result: Outcome) {
+        fn audit_as(&self, actor: &Actor, action: &str, target: &str, result: Outcome) {
             let id = logging::current_id().unwrap_or_default();
+            let account = match &actor.session_account {
+                Some(session) => format!("{} ({session})", actor.account),
+                None => actor.account.clone(),
+            };
             let line = format!("{account} {action} {target} {result:?} {id}");
             self.0.borrow_mut().push(line.trim_end().to_string());
         }
@@ -295,7 +310,7 @@ mod tests {
         Handover {
             version: version.into(),
             correlation_id: ID.into(),
-            account: "PC\\starter".into(),
+            actor: actor("PC\\starter", Some("PC\\signed-in")),
         }
     }
 
@@ -318,7 +333,7 @@ mod tests {
 
     fn recorded(result: &str) -> Vec<String> {
         vec![
-            format!("PC\\starter update.install 1.10.0 {result} {ID}"),
+            format!("PC\\starter (PC\\signed-in) update.install 1.10.0 {result} {ID}"),
             "sync".into(),
         ]
     }
@@ -335,7 +350,7 @@ mod tests {
 
     /// 安裝程式還沒裝完，本程式就結束了：這時不可有任何結果紀錄。
     #[test]
-    fn handing_over_keeps_the_id_and_account_without_recording_a_result() {
+    fn handing_over_keeps_the_id_and_actor_without_recording_a_result() {
         let dir = tempfile::tempdir().unwrap();
         let (log, store) = (Journal::default(), file_store(&dir));
         let previous = logging::in_scope(ID, || handing_over(&log, &store, "1.10.0"));
@@ -343,7 +358,7 @@ mod tests {
         assert_eq!(*log.0.borrow(), ["sync"]);
         let saved = store.load().unwrap().unwrap();
         assert_eq!(saved.correlation_id, ID);
-        assert_eq!(saved.account, platform::account_label());
+        assert_eq!(saved.actor, logging::current_actor());
     }
 
     #[test]
@@ -360,6 +375,19 @@ mod tests {
             assert_eq!(start(&store, running, false), recorded(result));
             assert!(start(&store, running, false).is_empty());
         }
+    }
+
+    /// Linux、macOS 沒有「登入帳號」這種區別。
+    #[test]
+    fn an_actor_without_a_session_account_survives_the_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = file_store(&dir);
+        let saved = Handover {
+            actor: actor("uid:1000", None),
+            ..handover("1.10.0")
+        };
+        store.save(&saved).unwrap();
+        assert_eq!(store.load().unwrap(), Some(saved));
     }
 
     #[test]
@@ -448,11 +476,19 @@ mod tests {
                 ..good.clone()
             },
             Handover {
-                account: "a\nb".into(),
+                actor: actor("a\nb", None),
                 ..good.clone()
             },
             Handover {
-                account: "a".repeat(MAX_ACCOUNT_LEN + 1),
+                actor: actor(&"a".repeat(MAX_ACCOUNT_LEN + 1), None),
+                ..good.clone()
+            },
+            Handover {
+                actor: actor("a", Some("a\nb")),
+                ..good.clone()
+            },
+            Handover {
+                actor: actor("a", Some("")),
                 ..good.clone()
             },
         ] {
