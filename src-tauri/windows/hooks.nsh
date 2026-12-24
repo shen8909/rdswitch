@@ -16,6 +16,7 @@
 ;   依 $CMDLINE 的 /R 重新啟動程式
 ;   範本以 MUI_PAGE_FINISH 建立完成頁，勾選「執行」時呼叫 MUI_FINISHPAGE_RUN_FUNCTION
 ;   範本的第一個區段是 Section WebView2，且在完成頁之後；其他地方不使用 $TEMP
+;   範本載入 WordFunc.nsh（VersionCompare）
 ;
 ; 與啟動端的約定，變數名稱不可更改（舊版程式會用同樣的名稱啟動新版安裝程式）：
 ;   RDSWITCH_RESTORE_<名稱> 不存在：不是由應用程式內更新啟動，不做任何事
@@ -52,7 +53,12 @@
   ${EndIf}
 !macroend
 
+; 接受的 WebView2 最低主要版本，與 src/platform/winwebview.rs 的 MIN_MAJOR 相同（該處的測試會比對），
+; 選擇這個版本的依據也寫在那裡。
+!define RDSWITCH_MIN_WEBVIEW2 150
+
 ; 讀取全機版 WebView2 的版本到 $R9，位置與範本的 Section WebView2 相同；沒有安裝時是空字串。
+; 可以使用時 $R8 是 1，沒有安裝或版本太舊時是 0。
 ; 依微軟文件，值不存在、是空字串或 0.0.0.0 都代表沒有安裝（範本只判斷空字串）。
 ; 不讀取個人版（HKCU）：本程式拒絕使用它（見 src/platform/winwebview.rs），裝了也無法啟動。
 !macro RDSWITCH_READ_WEBVIEW2
@@ -64,6 +70,32 @@
   ${If} $R9 == "0.0.0.0"
     StrCpy $R9 ""
   ${EndIf}
+  ${If} $R9 == ""
+    StrCpy $R8 0
+  ${Else}
+    ; 2 代表第二個版本較新
+    ${VersionCompare} "$R9" "${RDSWITCH_MIN_WEBVIEW2}.0.0.0" $R8
+    ${If} $R8 = 2
+      StrCpy $R8 0
+    ${Else}
+      StrCpy $R8 1
+    ${EndIf}
+  ${EndIf}
+!macroend
+
+; 執行內嵌的微軟安裝程式，為所有使用者安裝 WebView2；結束碼放在 $1，錯誤旗標代表沒有執行。
+!macro RDSWITCH_INSTALL_WEBVIEW2
+  CreateDirectory "$PROGRAMFILES64\rdswitch-webview2"
+  File "/oname=$PROGRAMFILES64\rdswitch-webview2\MicrosoftEdgeWebview2Setup.exe" "${WEBVIEW2BOOTSTRAPPERPATH}"
+  ClearErrors
+  ExecWait '"$PROGRAMFILES64\rdswitch-webview2\MicrosoftEdgeWebview2Setup.exe" ${WEBVIEW2INSTALLERARGS} /install' $1
+!macroend
+
+; 以 $R7（微軟的更新程式）更新已安裝的全機版 WebView2；結束碼與錯誤旗標同上。
+; 參數與範本更新 WebView2 時相同，另外加上安裝時使用的參數（不顯示視窗，也才會等到更新結束）。
+!macro RDSWITCH_UPDATE_WEBVIEW2
+  ClearErrors
+  ExecWait '"$R7" /install appguid=${WEBVIEW2APPGUID}&needsadmin=true ${WEBVIEW2INSTALLERARGS}' $1
 !macroend
 
 ; 取代範本的 Section WebView2，由這裡安裝 WebView2。
@@ -77,11 +109,16 @@
 ; 範本的區段一律停用，不能靠「已安裝就會略過」：個人版的登錄（HKCU）由使用者控制，
 ; 可以在兩次讀取之間改掉，讓這裡略過、範本卻執行 %TEMP% 的檔案。
 ;
-; 裝不起全機版時中止安裝，否則裝好的程式會拒絕啟動。更新時也一樣（範本在更新時不安裝 WebView2）：
-; 只有個人版的電腦仍可使用舊版，換成新版反而無法啟動。這個區段在複製檔案之前，中止時舊版維持原狀。
+; 已有全機版但版本太舊時，由微軟的更新程式更新；它的位置只讀 HKLM（範本找不到時會改讀使用者可改寫的
+; HKCU，並以系統管理員權限執行）。找不到更新程式時改用內嵌的安裝程式，它會一併安裝更新程式。
+;
+; 最後仍沒有可用的全機版時中止安裝，否則裝好的程式會拒絕啟動。更新時也一樣（範本在更新時不安裝
+; WebView2）：只有個人版或舊版 WebView2 的電腦仍可使用舊版程式，換成新版反而無法啟動。
+; 這個區段在複製檔案之前，中止時舊版維持原狀。
 !macro RDSWITCH_SECTION_WEBVIEW2
   Section "-RdswitchWebView2" RdswitchSectionWebView2
     Push $1
+    Push $R7
     Push $R8
     Push $R9
 
@@ -94,33 +131,46 @@
     SectionSetFlags $R8 0
 
     !insertmacro RDSWITCH_READ_WEBVIEW2
-    ${If} $R9 == ""
+    ${If} $R8 = 0
       DetailPrint "$(installingWebview2)"
-      CreateDirectory "$PROGRAMFILES64\rdswitch-webview2"
-      File "/oname=$PROGRAMFILES64\rdswitch-webview2\MicrosoftEdgeWebview2Setup.exe" "${WEBVIEW2BOOTSTRAPPERPATH}"
-      ClearErrors
+      StrCpy $R7 ""
+      ${If} $R9 != ""
+        ${If} ${RunningX64}
+          ReadRegStr $R7 HKLM "SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate" "path"
+        ${Else}
+          ReadRegStr $R7 HKLM "SOFTWARE\Microsoft\EdgeUpdate" "path"
+        ${EndIf}
+      ${EndIf}
       ; 結束碼放在 $1：範本的 webview2InstallError 訊息會顯示它
-      ExecWait '"$PROGRAMFILES64\rdswitch-webview2\MicrosoftEdgeWebview2Setup.exe" ${WEBVIEW2INSTALLERARGS} /install' $1
+      ${If} ${FileExists} "$R7"
+        !insertmacro RDSWITCH_UPDATE_WEBVIEW2
+      ${Else}
+        !insertmacro RDSWITCH_INSTALL_WEBVIEW2
+      ${EndIf}
       ${If} ${Errors}
         StrCpy $1 "unknown (not started)"
       ${EndIf}
       Delete "$PROGRAMFILES64\rdswitch-webview2\MicrosoftEdgeWebview2Setup.exe"
       RMDir "$PROGRAMFILES64\rdswitch-webview2"
 
-      ; 以登錄的結果為準：裝好了但結束碼不是 0（例如需要重新開機）時不中止
+      ; 以登錄的結果為準：裝好了但結束碼不是 0（例如需要重新開機）時不中止，結束碼是 0 但版本仍不足則中止
       !insertmacro RDSWITCH_READ_WEBVIEW2
-      ${If} $R9 != ""
+      ${If} $R8 = 1
         DetailPrint "$(webview2InstallSuccess)"
       ${Else}
         DetailPrint "$(webview2InstallError)"
+        ${If} $R9 == ""
+          StrCpy $R9 "none"
+        ${EndIf}
         ; 安裝程式介面只有英文；/S 無人值守時不顯示。網址與 winwebview.rs 相同
-        MessageBox MB_OK|MB_ICONSTOP "${PRODUCTNAME} was not installed because Microsoft Edge WebView2 could not be installed for all users (exit code: $1). A copy installed only for your account cannot be used. If ${PRODUCTNAME} is already on this computer, it was left as it is.$\n$\nCheck the internet connection and run this installer again. If it still fails, download WebView2 from the address below, right-click the file and choose $\"Run as administrator$\", then run this installer again.$\n$\nhttps://developer.microsoft.com/microsoft-edge/webview2/consumer/" /SD IDOK
+        MessageBox MB_OK|MB_ICONSTOP "${PRODUCTNAME} was not installed. It needs Microsoft Edge WebView2 ${RDSWITCH_MIN_WEBVIEW2} or later installed for all users, which could not be installed or updated (installed version: $R9, exit code: $1). A copy installed only for your account cannot be used. If ${PRODUCTNAME} is already on this computer, it was left as it is.$\n$\nCheck the internet connection and run this installer again. If it still fails, download WebView2 from the address below, right-click the file and choose $\"Run as administrator$\", then run this installer again. If your company or school manages updates, contact your administrator.$\n$\nhttps://developer.microsoft.com/microsoft-edge/webview2/consumer/" /SD IDOK
         Abort "$(webview2AbortError)"
       ${EndIf}
     ${EndIf}
 
     Pop $R9
     Pop $R8
+    Pop $R7
     Pop $1
   SectionEnd
 !macroend

@@ -60,7 +60,7 @@ test("WebView2 安裝程式不是內嵌的：失敗", () => {
   failsWith(template.replace("embedBootstrapper", "downloadBootstrapper"), /明文 HTTP/);
 });
 
-test("hooks.nsh 不沿用個人版 WebView2，裝不起全機版就中止", () => {
+test("hooks.nsh 不沿用個人版 WebView2，沒有夠新的全機版就中止", () => {
   const hooks = readFileSync(new URL("../src-tauri/windows/hooks.nsh", import.meta.url), "utf8");
   assert.deepEqual(checkHooks(hooks), []);
 
@@ -70,8 +70,11 @@ test("hooks.nsh 不沿用個人版 WebView2，裝不起全機版就中止", () =
   };
   fails(hooks.replace("ReadRegStr $R9 HKLM", "ReadRegStr $R9 HKCU"), /使用者的登錄/);
   fails(hooks.replace('Abort "$(webview2AbortError)"', "Nop"), /沒有中止/);
-  const missing = '${If} $R9 == ""\n      DetailPrint';
-  fails(hooks.replaceAll("\r\n", "\n").replace(missing, () => missing.replace("\n", "\n    ${AndIf} $UpdateMode <> 1\n")), /更新時/);
+  fails(hooks.replace("${If} $R8 = 1", "${If} $1 = 0"), /沒有中止/);
+  fails(hooks.replace("!define RDSWITCH_MIN_WEBVIEW2 150", ""), /最低版本/);
+  fails(hooks.replace("${VersionCompare}", "; ${VersionCompare}"), /最低版本/);
+  const unusable = '${If} $R8 = 0\n      DetailPrint "$(installingWebview2)"';
+  fails(hooks.replaceAll("\r\n", "\n").replace(unusable, () => unusable.replace("\n", "\n    ${AndIf} $UpdateMode <> 1\n")), /更新時/);
 });
 
 test("WebView2 區段不是第一個，或排在完成頁之前：失敗", () => {

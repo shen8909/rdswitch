@@ -93,9 +93,19 @@ export function checkHooks(text) {
   if (lines.some((line) => /\b(HKCU|HKEY_CURRENT_USER|SHCTX|SHELL_CONTEXT)\b/.test(line))) {
     problems.push("hooks.nsh 讀取了使用者的登錄：個人版 WebView2 不可沿用，程式會拒絕啟動");
   }
+  const read = block(lines, /^!macro\s+RDSWITCH_READ_WEBVIEW2$/, "!macroend") ?? [];
+  const compare = '${VersionCompare} "$R9" "${RDSWITCH_MIN_WEBVIEW2}.0.0.0" $R8';
+  if (!lines.some((line) => /^!define\s+RDSWITCH_MIN_WEBVIEW2\s+\d+$/.test(line)) || !read.includes(compare)) {
+    problems.push("hooks.nsh 沒有檢查全機版 WebView2 的最低版本：版本太舊時程式會拒絕啟動");
+  }
   const webview2 = block(lines, /^!macro\s+RDSWITCH_SECTION_WEBVIEW2$/, "!macroend") ?? [];
-  if (!webview2.includes('Abort "$(webview2AbortError)"')) {
-    problems.push("hooks.nsh 裝不起全機版 WebView2 時沒有中止安裝");
+  // 安裝或更新之後要再讀一次，以登錄的結果決定
+  const reads = indexesOf(webview2, /^!insertmacro RDSWITCH_READ_WEBVIEW2$/);
+  const runs = indexesOf(webview2, /^!insertmacro RDSWITCH_(INSTALL|UPDATE)_WEBVIEW2$/);
+  const abort = webview2.lastIndexOf('Abort "$(webview2AbortError)"');
+  const after = webview2.slice(reads[1] + 1);
+  if (reads.length !== 2 || runs.length !== 2 || reads[1] < runs[1] || abort < reads[1] || after[0] !== "${If} $R8 = 1") {
+    problems.push("hooks.nsh 沒有可用的全機版 WebView2 時沒有中止安裝");
   }
   if (webview2.some((line) => line.includes("$UpdateMode"))) {
     problems.push("hooks.nsh 在更新時的處理不同：更新後的程式同樣需要全機版 WebView2");

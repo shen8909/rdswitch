@@ -35,7 +35,19 @@ const RUNTIME_KEY: &str =
 /// 值是含版本的資料夾，例如 `C:\Program Files (x86)\Microsoft\EdgeWebView\Application\150.0.4078.44`。
 const RUNTIME_VALUE: &str = "EBWebView";
 
-/// 接受的最低主要版本：提升權限時忽略 `WEBVIEW2_*` 環境變數與 HKCU 設定的版本。
+/// 接受的最低主要版本：由這一版開始，提升權限時會忽略 `WEBVIEW2_*` 環境變數與 HKCU 的設定。
+/// windows/hooks.nsh 安裝前以相同的版本檢查。
+///
+/// 依據（2026-12 查證）：
+/// - 微軟維護者的回覆：「In Runtime 150 we added a security hardening for scenarios involving an elevated
+///   (High-integrity) host process … WebView2 now ignores command-line switch overrides and HKCU policy
+///   values when read from an elevated process.」，並說明 `WEBVIEW2_*` 也一併忽略，是刻意的設計。
+///   <https://github.com/MicrosoftEdge/WebView2Feedback/issues/5640#issuecomment-4923662109>
+///   （回報者比對：149.0.4022.98 仍採用，150.0.4078.48 不採用）；另一則相同的回覆：
+///   <https://github.com/MicrosoftEdge/WebView2Feedback/issues/5645#issuecomment-4934355430>
+/// - 微軟的文件描述了這個行為，但沒有寫是哪一版開始：
+///   <https://learn.microsoft.com/microsoft-edge/webview2/concepts/security#for-an-elevated-host-app-use-appropriate-override-flags>
+/// - 150 的發行紀錄（首個正式版 150.0.4078.44，2026-07-07）沒有列出這項變更，所以只能以上面的回覆為準。
 const MIN_MAJOR: u32 = 150;
 
 /// 瀏覽器行程的執行檔。
@@ -467,6 +479,14 @@ mod tests {
         let real = verify_runtime(Path::new(folder), &winacl::verify).unwrap();
         assert!(real.join(BROWSER_EXE).is_file());
         assert!(major_version(&real).is_some(), "{}", real.display());
+    }
+
+    /// 安裝程式在複製檔案之前就要用相同的版本檢查，否則會換成一個無法啟動的程式。
+    #[test]
+    fn the_installer_requires_the_same_version() {
+        let hooks = include_str!("../../windows/hooks.nsh");
+        let define = format!("!define RDSWITCH_MIN_WEBVIEW2 {MIN_MAJOR}");
+        assert!(hooks.lines().any(|line| line == define));
     }
 
     #[test]
