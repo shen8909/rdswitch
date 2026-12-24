@@ -192,6 +192,14 @@ impl Position {
         }
     }
 
+    /// 資料夾本身也不讓非管理員新增項目，上層的規則與 `above_all` 相同。
+    fn closed_folder(level: &Path, above: usize) -> Self {
+        match above {
+            0 => Self::LoadedFolder,
+            _ => Self::above_all(level, above),
+        }
+    }
+
     fn others_may(self) -> OthersMay {
         match self {
             Self::LoadedFile | Self::LoadedFolder => OthersMay::READ,
@@ -213,7 +221,8 @@ pub fn verify(path: &Path) -> Result<TrustedExe, Untrusted> {
     verify_with(path, &winacl::verify)
 }
 
-fn verify_with(path: &Path, acl: AclCheck) -> Result<TrustedExe, Untrusted> {
+/// `verify` 的本體；權限的檢查方式由呼叫端注入（測試用）。
+pub fn verify_with(path: &Path, acl: AclCheck) -> Result<TrustedExe, Untrusted> {
     let (path, mut held) = hold_path(path, Position::of, acl)?;
     held.extend(open_loaded_files(&path, acl, MAX_LOADED)?);
     Ok(TrustedExe { path, _held: held })
@@ -227,6 +236,16 @@ pub fn verify_folder(path: &Path) -> Result<TrustedFolder, Untrusted> {
 /// `verify_folder` 的本體；權限的檢查方式由呼叫端注入（測試用）。
 pub fn verify_folder_with(path: &Path, acl: AclCheck) -> Result<TrustedFolder, Untrusted> {
     let (path, held) = hold_path(path, Position::above_all, acl)?;
+    Ok(TrustedFolder { path, _held: held })
+}
+
+/// 與 `verify_folder` 相同，另外要求非管理員不能在 `path` 裡新增項目。
+pub fn verify_closed_folder(path: &Path) -> Result<TrustedFolder, Untrusted> {
+    verify_closed_folder_with(path, &winacl::verify)
+}
+
+fn verify_closed_folder_with(path: &Path, acl: AclCheck) -> Result<TrustedFolder, Untrusted> {
+    let (path, held) = hold_path(path, Position::closed_folder, acl)?;
     Ok(TrustedFolder { path, _held: held })
 }
 
@@ -591,6 +610,26 @@ mod tests {
         assert_eq!(Position::of(root, 1), Position::LoadedFolder);
         assert_eq!(Position::of(root, 2), Position::VolumeRoot);
         assert_eq!(Position::of(Path::new(r"C:\a"), 2), Position::Ancestor);
+    }
+
+    /// 只有資料夾本身適用較嚴格的規則，上層仍允許新增項目（例如 Windows 預設的磁碟根目錄）。
+    #[test]
+    fn a_closed_folder_accepts_no_new_entries_from_others() {
+        let t = Fixture::new("closed");
+        let folder = t.folder();
+        let rules = |verify: fn(&Path, AclCheck) -> Result<TrustedFolder, Untrusted>| {
+            let seen = std::cell::RefCell::new(vec![]);
+            verify(&folder, &|_, others| {
+                seen.borrow_mut().push(others);
+                Ok(())
+            })
+            .unwrap();
+            seen.into_inner()
+        };
+        let mut expected = rules(verify_folder_with);
+        assert_eq!(expected.pop(), Some(OthersMay::ADD_ENTRIES));
+        expected.push(OthersMay::READ);
+        assert_eq!(rules(verify_closed_folder_with), expected);
     }
 
     /// 任何一層不符合都要拒絕，並指出是哪一層；之後的層級不再檢查。

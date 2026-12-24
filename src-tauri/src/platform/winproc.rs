@@ -19,18 +19,19 @@ use windows_sys::Win32::Foundation::{
 };
 use windows_sys::Win32::Security::{
     DuplicateTokenEx, GetTokenInformation, SecurityImpersonation, TokenElevation,
-    TokenElevationType, TokenPrimary, TOKEN_ACCESS_MASK, TOKEN_ADJUST_DEFAULT,
-    TOKEN_ADJUST_SESSIONID, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_ELEVATION,
-    TOKEN_ELEVATION_TYPE, TOKEN_INFORMATION_CLASS, TOKEN_QUERY,
+    TokenElevationType, TokenImpersonation, TokenImpersonationLevel, TokenPrimary,
+    SECURITY_IMPERSONATION_LEVEL, TOKEN_ACCESS_MASK, TOKEN_ADJUST_DEFAULT, TOKEN_ADJUST_SESSIONID,
+    TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_ELEVATION, TOKEN_ELEVATION_TYPE,
+    TOKEN_IMPERSONATE, TOKEN_INFORMATION_CLASS, TOKEN_QUERY, TOKEN_TYPE,
 };
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
 };
 use windows_sys::Win32::System::RemoteDesktop::ProcessIdToSessionId;
 use windows_sys::Win32::System::Threading::{
-    GetCurrentProcess, OpenProcess, OpenProcessToken, QueryFullProcessImageNameW, TerminateProcess,
-    WaitForSingleObject, PROCESS_ACCESS_RIGHTS, PROCESS_NAME_WIN32,
-    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
+    GetCurrentProcess, GetCurrentThread, OpenProcess, OpenProcessToken, OpenThreadToken,
+    QueryFullProcessImageNameW, TerminateProcess, WaitForSingleObject, PROCESS_ACCESS_RIGHTS,
+    PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
 };
 
 /// 正在結束、但還沒完全退出的行程，查詢與結束都會失敗（例如「存取被拒」）；
@@ -132,16 +133,29 @@ impl Process {
             | TOKEN_ASSIGN_PRIMARY
             | TOKEN_ADJUST_DEFAULT
             | TOKEN_ADJUST_SESSIONID;
+        self.duplicate_token(ACCESS, TokenPrimary)
+    }
+
+    /// 複製這個行程的權杖，成為可讓執行緒模擬的權杖（見 `winimpersonate`）。
+    pub fn duplicate_impersonation_token(&self) -> io::Result<OwnedHandle> {
+        self.duplicate_token(TOKEN_QUERY | TOKEN_IMPERSONATE, TokenImpersonation)
+    }
+
+    fn duplicate_token(
+        &self,
+        access: TOKEN_ACCESS_MASK,
+        kind: TOKEN_TYPE,
+    ) -> io::Result<OwnedHandle> {
         let source = open_process_token(self.handle.as_handle(), TOKEN_QUERY | TOKEN_DUPLICATE)?;
         let mut token: HANDLE = null_mut();
         // SAFETY: source 有效且具有 TOKEN_DUPLICATE；token 指向可寫入的區域變數。
         let ok = unsafe {
             DuplicateTokenEx(
                 source.as_raw_handle(),
-                ACCESS,
+                access,
                 null(),
                 SecurityImpersonation,
-                TokenPrimary,
+                kind,
                 &mut token,
             )
         };
@@ -319,6 +333,25 @@ fn open_process_token(
     }
     // SAFETY: 成功時 token 是由本函式獨有、必須關閉的代碼。
     Ok(unsafe { OwnedHandle::from_raw_handle(token) })
+}
+
+/// 目前執行緒正在模擬的權杖，只供查詢；沒有模擬時是錯誤。
+pub fn current_thread_token() -> io::Result<OwnedHandle> {
+    /// 以行程（而不是正在模擬的使用者）的權限開啟。
+    const AS_PROCESS: i32 = 1;
+    let mut token: HANDLE = null_mut();
+    // SAFETY: GetCurrentThread 回傳永遠有效的虛擬代碼，不需要關閉；token 指向可寫入的區域變數。
+    if unsafe { OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, AS_PROCESS, &mut token) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: 成功時 token 是由本函式獨有、必須關閉的代碼。
+    Ok(unsafe { OwnedHandle::from_raw_handle(token) })
+}
+
+/// 模擬權杖的等級；`token` 是主要權杖時是錯誤。
+pub fn token_impersonation_level(token: &OwnedHandle) -> io::Result<SECURITY_IMPERSONATION_LEVEL> {
+    // SAFETY: TokenImpersonationLevel 的內容就是 SECURITY_IMPERSONATION_LEVEL（整數）。
+    unsafe { token_information(token, TokenImpersonationLevel) }
 }
 
 pub fn token_is_elevated(token: &OwnedHandle) -> io::Result<bool> {

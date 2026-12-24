@@ -6,10 +6,10 @@
 // 沒有給路徑時讀 src-tauri/target/debug/nsis/x64/installer.nsi。
 // 純函式在 nsis-lib.mjs，測試在 nsis-lib.test.mjs。
 
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { checkCloseMacro, checkFinishPageMacro, checkInstallerScript } from "./nsis-lib.mjs";
+import { checkCloseMacro, checkFinishPageMacro, checkHooks, checkInstallerScript } from "./nsis-lib.mjs";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 const script = process.argv[2] ?? join(root, "src-tauri/target/debug/nsis/x64/installer.nsi");
@@ -24,11 +24,16 @@ const finishPage = join(localAppData, "tauri/NSIS/Contrib/Modern UI 2/Pages/Fini
 
 // 範本的巨集，Tauri CLI 產生在 installer.nsi 旁邊
 const utils = join(dirname(script), "utils.nsh");
-const closeOverride = join(root, "src-tauri/windows/close-running-app.nsh");
+const windows = join(root, "src-tauri/windows");
+const closeOverride = join(windows, "close-running-app.nsh");
+// hooks.nsh 與它載入的檔案
+const scripts = readdirSync(windows).filter((name) => name.endsWith(".nsh"));
+const hooks = scripts.map((name) => readFileSync(join(windows, name), "utf8")).join("\n");
 
 const problems = [
   ...checkInstallerScript(readFileSync(script, "utf8")),
   ...checkFinishPageMacro(readFileSync(finishPage, "utf8")),
+  ...checkHooks(hooks),
   ...checkCloseMacro(readFileSync(closeOverride, "utf8"), readFileSync(utils, "utf8")),
 ];
 

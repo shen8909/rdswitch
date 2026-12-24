@@ -14,11 +14,15 @@
 ; 升級時要再確認；CI 以 scripts/check-nsis.mjs 檢查產生的安裝腳本）：
 ;   範本在 Section Install 的結尾插入 NSIS_HOOK_POSTINSTALL，之後才在 .onInstSuccess
 ;   依 $CMDLINE 的 /R 重新啟動程式
-;   範本在 Section Uninstall 插入 NSIS_HOOK_POSTUNINSTALL；由更新觸發的解除安裝 $UpdateMode 是 1
+;   範本在 Section Uninstall 的開頭插入 NSIS_HOOK_PREUNINSTALL，之後才刪除執行檔，最後插入
+;   NSIS_HOOK_POSTUNINSTALL；由更新觸發的解除安裝 $UpdateMode 是 1
 ;   範本只在兩個區段以 CheckIfAppIsRunning 關閉執行中的程式，且在 NSIS_HOOK_PREINSTALL、
 ;   NSIS_HOOK_PREUNINSTALL 之後；安裝程式執行舊的解除安裝程式時還沒進入 Section Install（不會互相等待）
+;   安裝時把安裝位置寫入 HKLM 的 ${MANUPRODUCTKEY}
+;   勾選「刪除應用程式資料」時 $DeleteAppDataCheckboxState 是 1；範本只在這時使用 RMDir /r
 ;   範本以 MUI_PAGE_FINISH 建立完成頁，勾選「執行」時呼叫 MUI_FINISHPAGE_RUN_FUNCTION
 ;   範本的第一個區段是 Section WebView2，且在完成頁之後；其他地方不使用 $TEMP
+;   範本載入 WordFunc.nsh（VersionCompare）
 ;
 ; 與啟動端的約定，變數名稱不可更改（舊版程式會用同樣的名稱啟動新版安裝程式）：
 ;   RDSWITCH_RESTORE_<名稱> 不存在：不是由應用程式內更新啟動，不做任何事
@@ -55,22 +59,58 @@
   ${EndIf}
 !macroend
 
-; 讀取一處登錄的 WebView2 版本到 $R9；沒有安裝時是空字串。
+; 接受的 WebView2 最低主要版本，與 src/platform/winwebview.rs 的 MIN_MAJOR 相同（該處的測試會比對），
+; 選擇這個版本的依據也寫在那裡。
+!define RDSWITCH_MIN_WEBVIEW2 150
+
+; 讀取全機版 WebView2 的版本到 $R9，位置與範本的 Section WebView2 相同；沒有安裝時是空字串。
+; 可以使用時 $R8 是 1，沒有安裝或版本太舊時是 0。
 ; 依微軟文件，值不存在、是空字串或 0.0.0.0 都代表沒有安裝（範本只判斷空字串）。
-!macro RDSWITCH_READ_WEBVIEW2_AT ROOT SOFTWARE
-  ReadRegStr $R9 ${ROOT} "${SOFTWARE}\Microsoft\EdgeUpdate\Clients\${WEBVIEW2APPGUID}" "pv"
+; 不讀取個人版（HKCU）：本程式拒絕使用它（見 src/platform/winwebview.rs），裝了也無法啟動。
+!macro RDSWITCH_READ_WEBVIEW2
+  ${If} ${RunningX64}
+    ReadRegStr $R9 HKLM "SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\${WEBVIEW2APPGUID}" "pv"
+  ${Else}
+    ReadRegStr $R9 HKLM "SOFTWARE\Microsoft\EdgeUpdate\Clients\${WEBVIEW2APPGUID}" "pv"
+  ${EndIf}
   ${If} $R9 == "0.0.0.0"
     StrCpy $R9 ""
   ${EndIf}
+  ${If} $R9 == ""
+    StrCpy $R8 0
+  ${Else}
+    ; 2 代表第二個版本較新
+    ${VersionCompare} "$R9" "${RDSWITCH_MIN_WEBVIEW2}.0.0.0" $R8
+    ${If} $R8 = 2
+      StrCpy $R8 0
+    ${Else}
+      StrCpy $R8 1
+    ${EndIf}
+  ${EndIf}
 !macroend
 
-; 讀取全機版 WebView2 的版本到 $R9，位置與範本的 Section WebView2 相同。
-!macro RDSWITCH_READ_WEBVIEW2
-  ${If} ${RunningX64}
-    !insertmacro RDSWITCH_READ_WEBVIEW2_AT HKLM "SOFTWARE\WOW6432Node"
-  ${Else}
-    !insertmacro RDSWITCH_READ_WEBVIEW2_AT HKLM "SOFTWARE"
+; 結束碼放在 $1：範本的 webview2InstallError 訊息會顯示它。
+!macro RDSWITCH_RUN_WEBVIEW2 COMMAND
+  ClearErrors
+  ExecWait '${COMMAND}' $1
+  ${If} ${Errors}
+    StrCpy $1 "unknown (not started)"
   ${EndIf}
+!macroend
+
+; 執行內嵌的微軟安裝程式，為所有使用者安裝 WebView2。
+!macro RDSWITCH_INSTALL_WEBVIEW2
+  CreateDirectory "$PROGRAMFILES64\rdswitch-webview2"
+  File "/oname=$PROGRAMFILES64\rdswitch-webview2\MicrosoftEdgeWebview2Setup.exe" "${WEBVIEW2BOOTSTRAPPERPATH}"
+  !insertmacro RDSWITCH_RUN_WEBVIEW2 '"$PROGRAMFILES64\rdswitch-webview2\MicrosoftEdgeWebview2Setup.exe" ${WEBVIEW2INSTALLERARGS} /install'
+  Delete "$PROGRAMFILES64\rdswitch-webview2\MicrosoftEdgeWebview2Setup.exe"
+  RMDir "$PROGRAMFILES64\rdswitch-webview2"
+!macroend
+
+; 以 $R7（微軟的更新程式）更新已安裝的全機版 WebView2。
+; 參數與範本更新 WebView2 時相同，另外加上安裝時使用的參數（不顯示視窗，也才會等到更新結束）。
+!macro RDSWITCH_UPDATE_WEBVIEW2
+  !insertmacro RDSWITCH_RUN_WEBVIEW2 '"$R7" /install appguid=${WEBVIEW2APPGUID}&needsadmin=true ${WEBVIEW2INSTALLERARGS}'
 !macroend
 
 ; 取代範本的 Section WebView2，由這裡安裝 WebView2。
@@ -83,10 +123,18 @@
 ;
 ; 範本的區段一律停用，不能靠「已安裝就會略過」：個人版的登錄（HKCU）由使用者控制，
 ; 可以在兩次讀取之間改掉，讓這裡略過、範本卻執行 %TEMP% 的檔案。
-; 個人版因此只用來決定裝不起全機版時要不要繼續（例如離線的電腦），不會用來略過安裝。
+;
+; 已有全機版但版本太舊時，由微軟的更新程式更新；它的位置只讀 HKLM（範本找不到時會改讀使用者可改寫的
+; HKCU，並以系統管理員權限執行）。找不到更新程式，或更新之後版本仍不足時，再試內嵌的安裝程式，
+; 它會一併安裝更新程式。
+;
+; 最後仍沒有可用的全機版時中止安裝，否則裝好的程式會拒絕啟動。更新時也一樣（範本在更新時不安裝
+; WebView2）：只有個人版或舊版 WebView2 的電腦仍可使用舊版程式，換成新版反而無法啟動。
+; 這個區段在複製檔案之前，中止時舊版維持原狀。
 !macro RDSWITCH_SECTION_WEBVIEW2
   Section "-RdswitchWebView2" RdswitchSectionWebView2
     Push $1
+    Push $R7
     Push $R8
     Push $R9
 
@@ -99,37 +147,41 @@
     SectionSetFlags $R8 0
 
     !insertmacro RDSWITCH_READ_WEBVIEW2
-    ; 更新時不安裝，與範本相同
-    ${If} $R9 == ""
-    ${AndIf} $UpdateMode <> 1
+    ${If} $R8 = 0
       DetailPrint "$(installingWebview2)"
-      CreateDirectory "$PROGRAMFILES64\rdswitch-webview2"
-      File "/oname=$PROGRAMFILES64\rdswitch-webview2\MicrosoftEdgeWebview2Setup.exe" "${WEBVIEW2BOOTSTRAPPERPATH}"
-      ClearErrors
-      ; 結束碼放在 $1：範本的 webview2InstallError 訊息會顯示它
-      ExecWait '"$PROGRAMFILES64\rdswitch-webview2\MicrosoftEdgeWebview2Setup.exe" ${WEBVIEW2INSTALLERARGS} /install' $1
-      ${If} ${Errors}
-        StrCpy $1 "unknown (not started)"
-      ${EndIf}
-      Delete "$PROGRAMFILES64\rdswitch-webview2\MicrosoftEdgeWebview2Setup.exe"
-      RMDir "$PROGRAMFILES64\rdswitch-webview2"
-
-      ; 以登錄的結果為準：裝好了但結束碼不是 0（例如需要重新開機）時不中止
-      !insertmacro RDSWITCH_READ_WEBVIEW2
+      ; 以登錄的結果為準：裝好了但結束碼不是 0（例如需要重新開機）時不中止，結束碼是 0 但版本仍不足則繼續處理
       ${If} $R9 != ""
+        ${If} ${RunningX64}
+          ReadRegStr $R7 HKLM "SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate" "path"
+        ${Else}
+          ReadRegStr $R7 HKLM "SOFTWARE\Microsoft\EdgeUpdate" "path"
+        ${EndIf}
+        ${If} ${FileExists} "$R7"
+          !insertmacro RDSWITCH_UPDATE_WEBVIEW2
+          !insertmacro RDSWITCH_READ_WEBVIEW2
+        ${EndIf}
+      ${EndIf}
+      ${If} $R8 = 0
+        !insertmacro RDSWITCH_INSTALL_WEBVIEW2
+        !insertmacro RDSWITCH_READ_WEBVIEW2
+      ${EndIf}
+
+      ${If} $R8 = 1
         DetailPrint "$(webview2InstallSuccess)"
       ${Else}
         DetailPrint "$(webview2InstallError)"
-        !insertmacro RDSWITCH_READ_WEBVIEW2_AT HKCU "SOFTWARE"
         ${If} $R9 == ""
-          Abort "$(webview2AbortError)"
+          StrCpy $R9 "none"
         ${EndIf}
-        DetailPrint "Using the WebView2 installed for the current user"
+        ; 安裝程式介面只有英文；/S 無人值守時不顯示。網址與 winwebview.rs 相同
+        MessageBox MB_OK|MB_ICONSTOP "${PRODUCTNAME} was not installed. It needs Microsoft Edge WebView2 ${RDSWITCH_MIN_WEBVIEW2} or later installed for all users, which could not be installed or updated (installed version: $R9, exit code: $1). A copy installed only for your account cannot be used. If ${PRODUCTNAME} is already on this computer, it was left as it is.$\n$\nCheck the internet connection and run this installer again. If it still fails, download WebView2 from the address below, right-click the file and choose $\"Run as administrator$\", then run this installer again. If your company or school manages updates, contact your administrator.$\n$\nhttps://developer.microsoft.com/microsoft-edge/webview2/consumer/" /SD IDOK
+        Abort "$(webview2AbortError)"
       ${EndIf}
     ${EndIf}
 
     Pop $R9
     Pop $R8
+    Pop $R7
     Pop $1
   SectionEnd
 !macroend
@@ -156,6 +208,7 @@
 !include "${__FILEDIR__}\operation-lock.nsh"
 !include "${__FILEDIR__}\close-running-app.nsh"
 !include "${__FILEDIR__}\autostart-task.nsh"
+!include "${__FILEDIR__}\remove-data.nsh"
 
 ; 由應用程式內更新啟動（有 /R）時，還原環境並重新啟動本程式，之後 $CMDLINE 是空字串；否則只還原環境。
 ; 條件與範本的 .onInstSuccess 相同；一般模式由完成頁決定要不要啟動。
@@ -205,13 +258,20 @@
     Abort "${RDSWITCH_LOCK_REFUSED}"
   ${EndIf}
   !insertmacro RDSWITCH_RESOLVE_EXE "$INSTDIR\${MAINBINARYNAME}.exe"
+  ${If} $UpdateMode <> 1
+    ; 移除資料要用還沒刪除的執行檔，所以先以範本的方式結束本程式；使用者不同意時在這裡中止，還沒有任何變更
+    !insertmacro CheckIfAppIsRunning "$INSTDIR\${MAINBINARYNAME}.exe" "${PRODUCTNAME}"
+    !insertmacro RDSWITCH_REMOVE_DATA
+  ${EndIf}
 !macroend
 
-; 更新時保留操作鎖的資料夾與開機排程。日誌與操作紀錄一律保留。
+; 更新時保留操作鎖的資料夾、開機排程與 WebView2 的資料。profile、設定、日誌與操作紀錄一律保留。
 !macro NSIS_HOOK_POSTUNINSTALL
+  !insertmacro RDSWITCH_REMOVE_REGISTRY
   !insertmacro RDSWITCH_RELEASE_LOCK
   ${If} $UpdateMode <> 1
     !insertmacro RDSWITCH_REMOVE_LOCK
     !insertmacro RDSWITCH_REMOVE_OWN_TASK
+    !insertmacro RDSWITCH_REPORT_DATA
   ${EndIf}
 !macroend
