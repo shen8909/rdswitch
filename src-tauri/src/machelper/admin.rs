@@ -17,7 +17,7 @@ use std::io;
 use std::time::Duration;
 
 /// 小工具執行檔的大小上限。
-const MAX_HELPER: u64 = 32 * 1024 * 1024;
+pub const MAX_HELPER: u64 = 32 * 1024 * 1024;
 const HELPER_MODE: u32 = 0o755;
 const SUDOERS_MODE: u32 = 0o440;
 /// 解除安裝等待進行中的切換：每半秒試一次，最多一分鐘。

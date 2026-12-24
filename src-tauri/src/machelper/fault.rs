@@ -4,9 +4,13 @@
 //! `detail` 只寫進系統日誌，不回傳給呼叫者——呼叫者沒有 root 權限，不該從錯誤訊息得知
 //! root 檔案的內容。`detail` 本身也不可放入檔案內容。
 
+use serde::de::value::{Error, StrDeserializer};
+use serde::de::IntoDeserializer;
+use serde::Deserialize;
 use std::io;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Code {
     /// 參數不是任何已知的指令。
     Usage,
@@ -63,6 +67,13 @@ pub enum Code {
 }
 
 impl Code {
+    /// 介面由 `as_str` 的文字還原代碼；不認得的（例如較新的小工具）回傳 `None`。
+    #[allow(dead_code)]
+    pub fn parse(text: &str) -> Option<Self> {
+        let text: StrDeserializer<Error> = text.into_deserializer();
+        Self::deserialize(text).ok()
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Usage => "usage",
@@ -116,5 +127,51 @@ impl Fault {
     /// 把 I/O 錯誤轉成 `code`；`what` 說明當時在做什麼。
     pub fn io(code: Code, what: &str) -> impl FnOnce(io::Error) -> Self + '_ {
         move |e| Self::new(code, format!("{what}: {e}"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 介面以文字還原代碼，所以兩個方向必須一致。
+    #[test]
+    fn codes_survive_a_round_trip_through_text() {
+        for code in [
+            Code::Usage,
+            Code::NotRoot,
+            Code::BadCaller,
+            Code::BadRequest,
+            Code::Busy,
+            Code::NotInstalled,
+            Code::ListInvalid,
+            Code::CallerMismatch,
+            Code::NotApproved,
+            Code::ListFull,
+            Code::ServiceMissing,
+            Code::ServiceStopped,
+            Code::AppSignatureInvalid,
+            Code::AppNotOfficial,
+            Code::AppCheckFailed,
+            Code::LaunchdQuery,
+            Code::ConfigUnreadable,
+            Code::ConfigInvalid,
+            Code::StopFailed,
+            Code::BackupFailed,
+            Code::WriteFailed,
+            Code::StartFailed,
+            Code::VerifyFailed,
+            Code::StagedInvalid,
+            Code::SudoersRejected,
+            Code::InstallFailed,
+            Code::UninstallFailed,
+            Code::IsolateFailed,
+            Code::Interrupted,
+        ] {
+            assert_eq!(Code::parse(code.as_str()), Some(code));
+        }
+        for unknown in ["", "internal", "Busy", "busy "] {
+            assert_eq!(Code::parse(unknown), None, "{unknown:?}");
+        }
     }
 }

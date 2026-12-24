@@ -44,6 +44,12 @@ impl ApprovedList {
         self.uid
     }
 
+    /// 介面顯示清單時使用；小工具只以 ID 查找。
+    #[allow(dead_code)]
+    pub fn servers(&self) -> &[Server] {
+        &self.servers
+    }
+
     pub fn find(&self, id: &ServerId) -> Option<&Server> {
         self.servers.iter().find(|s| s.id() == *id)
     }

@@ -37,7 +37,7 @@ pub mod switch;
 #[cfg(unix)]
 pub mod system;
 #[cfg(test)]
-mod testkit;
+pub(crate) mod testkit;
 
 /// 固定路徑。macOS 的 `/etc` 與 `/var` 是指向 `/private` 的 symlink，而檔案層不跟隨任何
 /// symlink，所以一律寫實際路徑。

@@ -10,7 +10,7 @@ use super::switch::{ConfigState, Failure, ServiceState};
 use serde::Serialize;
 
 /// 輸出格式的版本；介面以它判斷已安裝的小工具是否需要升級。
-const PROTOCOL: u32 = 1;
+pub const PROTOCOL: u32 = 1;
 
 /// 成功時的附加資訊。
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
