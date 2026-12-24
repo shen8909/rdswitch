@@ -24,13 +24,29 @@ SERVICE=system/com.carriez.RustDesk_service
 AGENT=gui/$(id -u)/com.carriez.RustDesk_server
 status() { for j in $SERVICE $AGENT; do sudo launchctl print $j >/dev/null 2>&1 && echo "$j 已載入" || echo "$j 沒有載入"; done; }
 servers() { echo "root："; sudo grep -E "custom-rendezvous-server|relay-server|api-server" "$ROOT_CONFIG"; echo "使用者："; grep -E "custom-rendezvous-server|relay-server|api-server" "$USER_CONFIG"; }
+restored() { sudo cmp ~/rdswitch-test/root-RustDesk2.toml "$ROOT_CONFIG" && cmp ~/rdswitch-test/user-RustDesk2.toml "$USER_CONFIG"; }
 ```
 
-備份並記錄原本的狀態（備份含公鑰，測完請刪除）：
+備份原本的設定。**只在第一次測試、還沒切換過之前做一次**；已經有備份時，下面的指令不會覆蓋它（備份含公鑰，第 9 節會刪除）：
 
 ```sh
-sudo cp -p "$ROOT_CONFIG" root-RustDesk2.toml
-cp -p "$USER_CONFIG" user-RustDesk2.toml
+if [ -e ~/rdswitch-test/root-RustDesk2.toml ] || [ -e ~/rdswitch-test/user-RustDesk2.toml ]; then
+  echo "停止：備份已存在，沒有覆蓋"
+elif sudo cp -p "$ROOT_CONFIG" ~/rdswitch-test/root-RustDesk2.toml && cp -p "$USER_CONFIG" ~/rdswitch-test/user-RustDesk2.toml && restored; then
+  echo "備份完成"
+else
+  echo "停止：備份失敗"
+fi
+```
+
+預期：「備份完成」。其他結果都不要往下做：
+
+- 「備份已存在」：上一次的測試沒有還原。現在的設定可能是測試用的伺服器，備份才是原本的。先做第 9 節，備份刪除之後再從頭開始。
+- 「備份失敗」：只有還沒做過第 3 節以後的任何步驟時，才可以刪除 `~/rdswitch-test` 內的兩個 `.toml` 再試一次。
+
+記錄原本的狀態：
+
+```sh
 sw_vers; uname -m; status; servers
 ```
 
@@ -55,14 +71,14 @@ sw_vers; uname -m; status; servers
    launchctl print gui/$(id -u)/com.example.none >/dev/null 2>&1; echo $?
    ```
 
-3. 官方簽章檢查的結果與時間（ADR 第 7 項）：
+3. 官方簽章檢查的結果與時間（ADR 第 7 項）。只修改測試資料夾裡的副本，不可更動 `/Applications` 的 RustDesk：
 
    ```sh
    CHECK='=identifier "com.carriez.rustdesk" and anchor apple generic and certificate leaf[subject.OU] = "HZF9JMC8YN"'
    time codesign --verify --deep --strict -R "$CHECK" /Applications/RustDesk.app; echo "結束碼 $?"
-   cp -R /Applications/RustDesk.app . && printf x >> RustDesk.app/Contents/MacOS/service
-   codesign --verify --deep --strict -R "$CHECK" RustDesk.app; echo "結束碼 $?"
-   rm -rf RustDesk.app
+   mkdir ~/rdswitch-test/copy && cp -RH /Applications/RustDesk.app ~/rdswitch-test/copy/RustDesk.app && printf x >> ~/rdswitch-test/copy/RustDesk.app/Contents/MacOS/service
+   codesign --verify --deep --strict -R "$CHECK" ~/rdswitch-test/copy/RustDesk.app; echo "結束碼 $?"
+   rm -rf ~/rdswitch-test/copy
    ```
 
    預期：第一次結束碼 0，並記下時間（上限是 60 秒）；改過的副本結束碼不是 0。
@@ -169,9 +185,11 @@ sudo launchctl disable $SERVICE
 
 切換到另一個已核准的伺服器。這次需要較久（可能超過一分鐘）。預期：顯示服務沒能重新啟動、設定與切換之前相同、無法確認服務是否在執行，以及恢復的步驟。
 
+**先解除停用**，再照訊息恢復。沒有做這一步的話，那兩行指令與重新開機都無法啟動服務；中途放棄這一節時也一定要做：
+
 ```sh
-servers | diff before.txt - && echo 設定相同
 sudo launchctl enable $SERVICE
+servers | diff before.txt - && echo 設定相同
 ```
 
 照訊息執行那兩行指令。預期：`status` 顯示兩個工作都已載入，之後可以正常切換。若使用者的設定檔沒有回到舊值，請記下來。
@@ -226,24 +244,41 @@ sudo launchctl enable $SERVICE
 2. 還原 RustDesk 的設定。先停止服務再放回備份，否則 RustDesk 結束時會把目前的設定寫回：
 
    ```sh
-   cd ~/rdswitch-test
    sudo launchctl bootout $AGENT; sudo launchctl bootout $SERVICE; sleep 5
-   sudo cp -p root-RustDesk2.toml "$ROOT_CONFIG"; cp -p user-RustDesk2.toml "$USER_CONFIG"
+   sudo cp -p ~/rdswitch-test/root-RustDesk2.toml "$ROOT_CONFIG"; cp -p ~/rdswitch-test/user-RustDesk2.toml "$USER_CONFIG"
+   restored && echo "設定與備份相同" || echo "停止：還沒有還原"
    sudo launchctl enable $SERVICE
    sudo launchctl bootstrap system /Library/LaunchDaemons/com.carriez.RustDesk_service.plist
    launchctl bootstrap gui/$(id -u) /Library/LaunchAgents/com.carriez.RustDesk_server.plist
    sleep 5; status; servers
    ```
 
-   預期：兩個工作都已載入，設定與第 0 節相同。若服務仍無法載入，重新開機；還是不行時，在 RustDesk 重新安裝服務。
+   預期：「設定與備份相同」，兩個工作都已載入，`servers` 與第 0 節相同。出現「還沒有還原」時保留備份，再做一次這一步。若服務仍無法載入，重新開機；還是不行時，在 RustDesk 重新安裝服務。
 
-3. 清除測試留下的東西：
+3. 匯出小工具的紀錄。第 10 節會用到，而下一步會刪除原本的紀錄：
+
+   ```sh
+   [ -e ~/rdswitch-test-logs ] && echo "停止：~/rdswitch-test-logs 已存在，請先移走" || { sudo cp -Rp "/Library/Application Support/rdswitch/logs" ~/rdswitch-test-logs && sudo chown -R $(id -u) ~/rdswitch-test-logs; }
+   ls -l ~/rdswitch-test-logs
+   ```
+
+   預期：列出 `audit_rCURRENT.log` 等檔案。從來沒有安裝過小工具時沒有紀錄，這一步與下一步的紀錄部分會顯示錯誤，可以略過。
+
+4. 清除測試留下的東西。紀錄已完整匯出、設定確定已還原，才會刪除：
 
    ```sh
    sudo rm -f /Applications/RustDesk.app/Contents/Resources/rdswitch-test
-   sudo rm -rf "/Library/Application Support/rdswitch"
-   cd ~ && sudo rm -rf ~/rdswitch-test
+   sudo diff -r "/Library/Application Support/rdswitch/logs" ~/rdswitch-test-logs && sudo rm -rf "/Library/Application Support/rdswitch" || echo "停止：紀錄還沒有完整匯出，沒有刪除"
+   cd ~; restored && sudo rm -rf ~/rdswitch-test || echo "停止：設定與備份不同，備份沒有刪除"
    ```
+
+   預期：沒有出現「停止」。設定與備份不同時，先看差在哪裡（內容含公鑰，不要貼到回報裡）：
+
+   ```sh
+   sudo diff ~/rdswitch-test/root-RustDesk2.toml "$ROOT_CONFIG"; diff ~/rdswitch-test/user-RustDesk2.toml "$USER_CONFIG"
+   ```
+
+   `custom-rendezvous-server`、`relay-server`、`api-server`、`key` 有任何一項不同，就回到第 2 步再還原一次。這四項都相同，只有 RustDesk 重新啟動後自己更新的其他項目不同時，才手動刪除備份：`sudo rm -rf ~/rdswitch-test`。
 
    再刪除測試用的 profile；不再使用 rdswitch 的話，把 App 移到垃圾桶。若曾允許「終端機」管理 App，請改回原本的設定。
 
@@ -252,9 +287,17 @@ sudo launchctl enable $SERVICE
 ```sh
 sudo rm -f /etc/sudoers.d/rdswitch
 sudo rm -f /Library/PrivilegedHelperTools/rdswitch-helper /Library/PrivilegedHelperTools/rdswitch-helper.new
-sudo rm -rf "/Library/Application Support/rdswitch"
+sudo launchctl enable system/com.carriez.RustDesk_service
 ```
+
+最後一行解除第 6 節的停用；沒有停用過也可以執行。接著重新執行第 0 節的「設定變數」，從本節第 2 步繼續：還原設定、匯出紀錄，再刪除小工具的資料夾。
 
 ## 10. 結果
 
-請回報 macOS 與 RustDesk 的版本、Mac 的晶片，以及每一節的結果（通過、不符、未驗證）。不符的項目附上畫面訊息與 `sudo sh -c "cat '/Library/Application Support/rdswitch/logs/'*.log" | tail -4` 的輸出；紀錄不含伺服器位址與公鑰，`uid` 是這台 Mac 的帳號編號。
+請回報 macOS 與 RustDesk 的版本、Mac 的晶片，以及每一節的結果（通過、不符、未驗證）。不符的項目附上畫面訊息，以及第 9 節匯出的紀錄中對應的幾行：
+
+```sh
+tail -n 20 ~/rdswitch-test-logs/audit_rCURRENT.log
+```
+
+紀錄不含伺服器位址與公鑰，`uid` 是這台 Mac 的帳號編號。回報之後就可以刪除 `~/rdswitch-test-logs`。
