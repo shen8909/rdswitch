@@ -10,6 +10,7 @@ use semver::Version;
 use serde::{Deserialize, Serialize};
 use std::io::{self, Write};
 use std::path::PathBuf;
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 /// 與指令層記「開始」、「失敗」用的名稱相同。
 pub const ACTION: &str = "update.install";
@@ -33,7 +34,6 @@ pub struct Handover {
 }
 
 impl Handover {
-    #[cfg_attr(not(windows), allow(dead_code))]
     fn new(version: &str) -> Self {
         Handover {
             version: version.to_string(),
@@ -140,6 +140,41 @@ impl PendingStore for FileStore {
 
     fn clear(&self) -> io::Result<()> {
         ignore_missing(self.open_dir()?.remove_file(MARKER))
+    }
+}
+
+/// 正在下載、還沒有結果的更新。指令層等不到下載結束時（程式結束），由這裡補記。
+pub struct Downloading(Mutex<Option<Handover>>);
+
+impl Downloading {
+    pub const fn new() -> Self {
+        Downloading(Mutex::new(None))
+    }
+
+    fn slot(&self) -> MutexGuard<'_, Option<Handover>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// 開始下載；沿用目前範圍的 correlation ID。
+    pub fn begin(&self, version: &str) {
+        *self.slot() = Some(Handover::new(version));
+    }
+
+    /// 下載結束（成功或失敗）。回傳 false 表示已由 `interrupted` 記下結果。
+    pub fn end(&self) -> bool {
+        self.slot().take().is_some()
+    }
+
+    /// 程式即將結束：還在下載的更新沒有安裝，記為失敗。沒有時什麼都不做。
+    pub fn interrupted(&self, log: &dyn AuditLog) {
+        let Some(handover) = self.slot().take() else {
+            return;
+        };
+        logging::in_scope(&handover.correlation_id, || {
+            log.audit_as(&handover.actor, ACTION, &handover.version, Outcome::Failure);
+            logging::warn("updater", "程式在下載更新途中結束，更新沒有安裝");
+            log.sync();
+        });
     }
 }
 
@@ -346,6 +381,28 @@ mod tests {
             *log.0.borrow(),
             ["self update.install 1.2.0 Success", "sync"]
         );
+    }
+
+    #[test]
+    fn a_download_cut_short_by_exit_is_recorded_once() {
+        let (log, downloading) = (Journal::default(), Downloading::new());
+        logging::in_scope(ID, || downloading.begin("1.10.0"));
+        downloading.interrupted(&log);
+        downloading.interrupted(&log);
+        assert!(!downloading.end());
+        let lines = log.0.into_inner();
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(lines[0].ends_with(&format!("update.install 1.10.0 Failure {ID}")));
+        assert_eq!(lines[1], "sync");
+    }
+
+    #[test]
+    fn a_finished_download_leaves_nothing_to_record() {
+        let (log, downloading) = (Journal::default(), Downloading::new());
+        downloading.begin("1.10.0");
+        assert!(downloading.end());
+        downloading.interrupted(&log);
+        assert!(log.0.into_inner().is_empty());
     }
 
     /// 安裝程式還沒裝完，本程式就結束了：這時不可有任何結果紀錄。

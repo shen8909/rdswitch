@@ -847,8 +847,11 @@ pub fn run() {
         .expect("error while running tauri application")
         .run(|_, event| {
             // 不經過選單的結束方式無法取消，只能在離開前等待；從選單結束時閘門已經關閉，不會等待
-            if matches!(event, RunEvent::Exit) && !OPERATIONS.close_within(EXIT_WAIT) {
-                logging::error("app", "程式結束時仍有操作在進行，設定可能不完整");
+            if matches!(event, RunEvent::Exit) {
+                updater::record_interrupted_download();
+                if !OPERATIONS.close_within(EXIT_WAIT) {
+                    logging::error("app", "程式結束時仍有操作在進行，設定可能不完整");
+                }
             }
         });
 }

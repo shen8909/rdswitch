@@ -19,6 +19,14 @@ const FIRST_CHECK_DELAY: Duration = Duration::from_secs(5);
 /// 之後的檢查間隔。
 const CHECK_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
 
+/// 正在下載的更新；程式在下載途中結束時，用來補記結果。
+static DOWNLOADING: audit::Downloading = audit::Downloading::new();
+
+/// 程式即將結束時呼叫：下載中的更新記為失敗。強制終止行程時不會執行到。
+pub fn record_interrupted_download() {
+    DOWNLOADING.interrupted(&crate::logging::Global);
+}
+
 /// 找到、尚未安裝的更新。
 #[derive(Default)]
 pub struct Pending(pub Mutex<Option<Update>>);
@@ -153,6 +161,7 @@ pub async fn install(app: &AppHandle) -> Result<(), String> {
         .map_err(|e| e.to_string())?
         .take()
         .ok_or_else(|| crate::i18n::tr("err.update_missing"))?;
+    crate::logging::in_scope(&id, || DOWNLOADING.begin(&update.version));
     let mut downloaded: u64 = 0;
     let (a, b) = (app.clone(), app.clone());
     let downloading = update
@@ -168,6 +177,10 @@ pub async fn install(app: &AppHandle) -> Result<(), String> {
         )
         .await
         .map_err(|e| e.to_string());
+    // 程式正在結束、結果已經記下：不可再開始安裝
+    if !DOWNLOADING.end() {
+        return Ok(());
+    }
     let (update, res) = match downloading {
         Ok(installer) => {
             let app = app.clone();
