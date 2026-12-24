@@ -188,11 +188,37 @@ pub fn hold_operation_lock() -> Result<OperationLock, String> {
         return Ok(None);
     }
     let strict = elevation().requires_strict_checks();
+    let (path, held) = lock_operations(strict, OTHERS_LIMIT);
+    operation_lock_result(held, &path, strict, |m| crate::logging::warn("platform", m))
+}
+
+/// 同 `hold_operation_lock`，但不等待：供可以延後的工作使用。其他行程正持有是正常情況，不留警告。
+pub fn try_operation_lock() -> Option<OperationLock> {
+    // 測試不可寫進真實的系統資料夾
+    if cfg!(test) {
+        return Some(None);
+    }
+    let strict = elevation().requires_strict_checks();
+    let (path, held) = lock_operations(strict, Duration::ZERO);
+    if matches!(held, Err(filelock::LockError::Busy)) {
+        return None;
+    }
+    operation_lock_result(held, &path, strict, |m| crate::logging::warn("platform", m)).ok()
+}
+
+/// 開啟並取得操作鎖，最多等 `limit`；路徑見 `open_operation_lock`。
+fn lock_operations(
+    strict: bool,
+    limit: Duration,
+) -> (
+    PathBuf,
+    Result<filelock::Held<filelock::FileLock>, filelock::LockError>,
+) {
     let (path, lock) = open_operation_lock(strict);
     let held = lock
         .map_err(filelock::LockError::from)
-        .and_then(|lock| filelock::hold(lock, OTHERS_LIMIT));
-    operation_lock_result(held, &path, strict, |m| crate::logging::warn("platform", m))
+        .and_then(|lock| filelock::hold(lock, limit));
+    (path, held)
 }
 
 /// 取得自己的設定檔（profile、最愛、語言）的鎖：同一個帳號可能同時有兩個工作階段，
@@ -1743,15 +1769,13 @@ pub fn install_app_update(archive: &[u8], download_page: &str) -> Result<(), Str
     })
 }
 
-/// 安裝與清除不可同時進行（清除會刪掉剛寫好、還沒啟動的安裝檔）。
-#[cfg(windows)]
-static UPDATE_STAGING: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
 /// 啟動已驗證簽章的更新安裝檔。成功後呼叫端必須立刻結束本程式，安裝程式才能替換檔案。
+///
+/// 安裝檔的位置全機共用：這裡與 `clean_update_staging` 都要在持有操作鎖時呼叫
+/// （`gate::OPERATIONS`），否則清除會刪掉另一個工作階段剛寫好、還沒啟動的安裝檔。
 #[cfg(windows)]
 pub fn launch_update_installer(installer: &[u8], start_minimized: bool) -> Result<(), String> {
     use winupdate::{installer_command, temp_inside, Location, OriginalTemp, Stage, StageError};
-    let _guard = UPDATE_STAGING.lock().unwrap_or_else(|e| e.into_inner());
     let original_temp = OriginalTemp::read(&|name| env::var_os(name))
         .map_err(|name| trf("err.update_invalid_temp", &[("name", name)]))?;
     let unsafe_staging =
@@ -1777,10 +1801,9 @@ pub fn launch_update_installer(installer: &[u8], start_minimized: bool) -> Resul
 }
 
 /// 移除上次更新留下的安裝檔。安裝程式重新啟動本程式時可能還沒結束，刪不掉就留待下次；
-/// 本程式的 TEMP、TMP 若仍在裡面（安裝掛鉤沒有還原），也留待下次。
+/// 本程式的 TEMP、TMP 若仍在裡面（安裝掛鉤沒有還原），也留待下次。要在持有操作鎖時呼叫。
 #[cfg(windows)]
 pub fn clean_update_staging() -> Result<(), String> {
-    let _guard = UPDATE_STAGING.lock().unwrap_or_else(|e| e.into_inner());
     let program_files = known_folder(&FOLDERID_PROGRAM_FILES)?;
     // 沒有東西可清就不檢查位置：否則位置不符合要求時每次都失敗，會被當成安裝程式還在執行
     if !winupdate::has_leftovers(&program_files).map_err(|e| e.to_string())? {

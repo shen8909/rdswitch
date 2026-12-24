@@ -21,6 +21,8 @@ pub trait Exclusion {
     type Held;
     /// 在有限的時間內取得；取得不到時回傳給使用者看的原因。
     fn acquire(&self) -> Result<Self::Held, String>;
+    /// 同 `acquire`，但不等待；取得不到時回傳 `None`。
+    fn try_acquire(&self) -> Option<Self::Held>;
     /// 只與同一個帳號的行程互斥，保護自己的設定檔；取得不到也不影響操作。
     fn acquire_own(&self) -> Option<Self::Held>;
 }
@@ -33,6 +35,10 @@ impl Exclusion for OtherProcesses {
 
     fn acquire(&self) -> Result<Self::Held, String> {
         platform::hold_operation_lock()
+    }
+
+    fn try_acquire(&self) -> Option<Self::Held> {
+        platform::try_operation_lock()
     }
 
     fn acquire_own(&self) -> Option<Self::Held> {
@@ -83,6 +89,17 @@ impl<X: Exclusion> Gate<X> {
         f: impl FnOnce() -> Result<T, String>,
     ) -> Result<T, String> {
         self.next(|| self.exclusively(refused, f))
+    }
+
+    /// 沒有任何操作在進行（包含其他行程）時執行 `f`，期間也不會有新的操作開始。
+    /// 有操作在進行或已關閉時不等待，回傳 `None`，由呼叫端稍後再試。用於可以延後的整理工作。
+    pub fn when_idle<T>(&self, f: impl FnOnce() -> T) -> Option<T> {
+        let closed = self.try_lock()?;
+        if *closed {
+            return None;
+        }
+        let _held = self.others.try_acquire()?;
+        Some(f())
     }
 
     /// 同 `run`，但不與其他帳號的行程互斥：只用於自己的偏好設定（最愛、語言），
@@ -226,6 +243,9 @@ mod tests {
         fn acquire(&self) -> Result<(), String> {
             Ok(())
         }
+        fn try_acquire(&self) -> Option<()> {
+            Some(())
+        }
         fn acquire_own(&self) -> Option<()> {
             None
         }
@@ -255,6 +275,9 @@ mod tests {
             }
             self.held.fetch_add(1, SeqCst);
             Ok(Token(&self.held))
+        }
+        fn try_acquire(&self) -> Option<Token<'a>> {
+            self.acquire().ok()
         }
         fn acquire_own(&self) -> Option<Token<'a>> {
             self.own.fetch_add(1, SeqCst);
@@ -291,6 +314,7 @@ mod tests {
             Some(("busy".to_string(), true)),
             "要在釋放閘門之前留下紀錄，否則等著結束程式的一方可能先離開"
         );
+        assert_eq!(gate.when_idle(|| panic!("不應該執行")), None::<()>);
         assert_eq!(gate.finish(|| panic!("不應該執行")), refused);
         let local = gate.run_local(|| Ok((held(), own())));
         assert_eq!(local, Ok((0, 1)), "偏好設定不受影響，但仍持有自己的鎖");
@@ -298,6 +322,8 @@ mod tests {
 
         others.busy.store(false, SeqCst);
         assert_eq!(run(&gate, || Ok((held(), own()))), Ok((1, 1)));
+        assert_eq!(held(), 0);
+        assert_eq!(gate.when_idle(held), Some(1));
         assert_eq!(held(), 0);
         assert_eq!(run(&gate, || Err::<(), _>("x".into())), Err("x".into()));
         assert_eq!(held(), 0);
@@ -401,6 +427,17 @@ mod tests {
             assert!(gate.close_within(STEP * 1000));
             release.send(()).unwrap();
         });
+    }
+
+    /// 整理工作不可等待操作，也不可在程式結束途中開始。
+    #[test]
+    fn idle_work_is_skipped_while_busy_or_closed() {
+        let gate = Gate::new(Alone);
+        let skipped = close_during(&gate, Ok(()), |g| g.when_idle(|| ()));
+        assert_eq!(skipped, (None, false));
+        assert_eq!(gate.when_idle(|| 7), Some(7));
+        assert_eq!(close(&gate), Closing::Closed);
+        assert_eq!(gate.when_idle(|| 7), None);
     }
 
     #[test]
