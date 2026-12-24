@@ -19,6 +19,26 @@ function block(lines, start, end) {
 
 const indexesOf = (lines, pattern) => lines.flatMap((line, i) => (pattern.test(line) ? [i] : []));
 
+// 範本「刪除應用程式資料」的內容。hooks.nsh 的 NSIS_HOOK_PREUNINSTALL 讓範本略過它，並自己清除其中的登錄
+const REGISTRY_CLEANUP = [
+  'DeleteRegKey SHCTX "${MANUPRODUCTKEY}"',
+  'DeleteRegKey /ifempty SHCTX "${MANUKEY}"',
+  'DeleteRegValue HKCU "${MANUPRODUCTKEY}" "Installer Language"',
+  'DeleteRegKey /ifempty HKCU "${MANUPRODUCTKEY}"',
+  'DeleteRegKey /ifempty HKCU "${MANUKEY}"',
+];
+const APP_DATA_CLEANUP = [
+  "${If} $DeleteAppDataCheckboxState = 1",
+  "${AndIf} $UpdateMode <> 1",
+  ...REGISTRY_CLEANUP,
+  "SetShellVarContext current",
+  'RmDir /r "$APPDATA\\${BUNDLEID}"',
+  'RmDir /r "$LOCALAPPDATA\\${BUNDLEID}"',
+  "${EndIf}",
+];
+// 會進入 junction，刪除連結指向的內容
+const RECURSIVE_DELETE = /^RMDir\s+(\/REBOOTOK\s+)?\/r\b/i;
+
 const includesAll = (lines, expected) => lines.join("\n").includes(expected.join("\n"));
 
 /** 回傳問題清單，空陣列代表通過。 */
@@ -36,14 +56,6 @@ export function checkInstallerScript(text) {
   const install = block(lines, /^Section\s+Install$/, "SectionEnd");
   if (!install?.includes("!insertmacro NSIS_HOOK_POSTINSTALL")) {
     problems.push("Section Install 沒有插入 NSIS_HOOK_POSTINSTALL");
-  }
-
-  // 解除安裝時移除操作鎖與 WebView2 的使用者資料夾；要在範本結束本程式之後，更新時則保留
-  const uninstall = block(lines, /^Section\s+Uninstall$/, "SectionEnd") ?? [];
-  const closed = uninstall.findIndex((line) => line.startsWith("!insertmacro CheckIfAppIsRunning"));
-  const removed = uninstall.indexOf("!insertmacro NSIS_HOOK_POSTUNINSTALL");
-  if (closed === -1 || removed < closed || !lines.includes("Var UpdateMode")) {
-    problems.push("Section Uninstall 沒有在結束本程式之後插入 NSIS_HOOK_POSTUNINSTALL，或沒有 UpdateMode 變數");
   }
 
   if (!lines.includes("Var PassiveMode")) {
@@ -69,7 +81,35 @@ export function checkInstallerScript(text) {
     problems.push("範本直接呼叫 RunMainBinary，不經過被取代的完成頁");
   }
 
-  return [...problems, ...checkWebview2(lines, page[0] ?? Infinity)];
+  return [...problems, ...checkUninstall(lines), ...checkWebview2(lines, page[0] ?? Infinity)];
+}
+
+// 解除安裝時由掛鉤移除 WebView2 的資料夾（需要還沒刪除的執行檔）與操作鎖，更新時則保留
+function checkUninstall(lines) {
+  const problems = [];
+  const uninstall = block(lines, /^Section\s+Uninstall$/, "SectionEnd") ?? [];
+
+  const before = uninstall.indexOf("!insertmacro NSIS_HOOK_PREUNINSTALL");
+  // 掛鉤以同樣的方式結束本程式
+  const closed = uninstall.indexOf('!insertmacro CheckIfAppIsRunning "$INSTDIR\\${MAINBINARYNAME}.exe" "${PRODUCTNAME}"');
+  const deleted = uninstall.indexOf('Delete "$INSTDIR\\${MAINBINARYNAME}.exe"');
+  const after = uninstall.indexOf("!insertmacro NSIS_HOOK_POSTUNINSTALL");
+  if (before === -1 || !(before < closed && closed < deleted && deleted < after) || !lines.includes("Var UpdateMode")) {
+    problems.push("Section Uninstall 的順序不是 NSIS_HOOK_PREUNINSTALL、結束本程式、刪除執行檔、NSIS_HOOK_POSTUNINSTALL，或沒有 UpdateMode 變數");
+  }
+
+  if (!lines.includes('WriteRegStr SHCTX "${MANUPRODUCTKEY}" "" $INSTDIR')) {
+    problems.push("範本沒有把安裝位置寫入登錄，掛鉤無法確認要執行的程式，不會移除資料");
+  }
+
+  if (!lines.includes("Var DeleteAppDataCheckboxState") || !includesAll(uninstall.slice(before + 1), APP_DATA_CLEANUP)) {
+    problems.push("範本「刪除應用程式資料」的內容已改變，hooks.nsh 的 NSIS_HOOK_PREUNINSTALL 要同步更新");
+  }
+  const skipped = indexesOf(APP_DATA_CLEANUP, RECURSIVE_DELETE).length;
+  if (indexesOf(lines, RECURSIVE_DELETE).length !== skipped) {
+    problems.push("範本在別處使用 RMDir /r：它會進入 junction，要確認一般使用者不能更改那個資料夾");
+  }
+  return problems;
 }
 
 // 掛鉤停用範本的 Section WebView2（以「自己的下一個區段」定位），改由受保護的位置安裝
@@ -100,7 +140,8 @@ export function checkHooks(text) {
   const lines = statements(text);
   const problems = [];
 
-  if (lines.some((line) => /\b(HKCU|HKEY_CURRENT_USER|SHCTX|SHELL_CONTEXT)\b/.test(line))) {
+  // 只能刪除，不能讀取
+  if (lines.some((line) => /\b(HKCU|HKEY_CURRENT_USER|SHCTX|SHELL_CONTEXT)\b/.test(line) && !/^DeleteReg(Key|Value)\b/.test(line))) {
     problems.push("hooks.nsh 讀取了使用者的登錄：個人版 WebView2 不可沿用，程式會拒絕啟動");
   }
   const read = block(lines, /^!macro\s+RDSWITCH_READ_WEBVIEW2$/, "!macroend") ?? [];
@@ -128,6 +169,19 @@ export function checkHooks(text) {
   }
   if (webview2.some((line) => line.includes("$UpdateMode"))) {
     problems.push("hooks.nsh 在更新時的處理不同：更新後的程式同樣需要全機版 WebView2");
+  }
+
+  if (lines.some((line) => RECURSIVE_DELETE.test(line))) {
+    problems.push("hooks.nsh 使用了 RMDir /r：它會進入 junction，刪除連結指向的內容");
+  }
+  const uninstall = block(lines, /^!macro\s+NSIS_HOOK_PREUNINSTALL$/, "!macroend") ?? [];
+  const skip = ["${If} $DeleteAppDataCheckboxState = 1", "StrCpy $DeleteAppDataCheckboxState 0", ...REGISTRY_CLEANUP];
+  if (uninstall[0] !== "${If} $UpdateMode <> 1" || !includesAll(uninstall, skip)) {
+    problems.push("hooks.nsh 沒有讓範本略過「刪除應用程式資料」：範本的 RMDir /r 會進入 junction");
+  }
+  const run = uninstall.findIndex((line) => line.startsWith("ExecWait "));
+  if (uninstall[run - 2] !== "${If} $R8 == $INSTDIR") {
+    problems.push("hooks.nsh 沒有確認 $INSTDIR 是登錄的安裝位置就執行其中的程式");
   }
   return problems;
 }

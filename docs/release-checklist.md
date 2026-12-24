@@ -194,7 +194,13 @@ CI 以系統管理員權限驗證 WebView2 的位置、使用者資料夾的權�
 5. 停用 WebView2 的自動更新並安裝 150 以前的全機版，啟動程式；再依畫面說明更新，重新啟動程式。
 6. 程式執行中，以一般權限的檔案總管開啟 `C:\Program Files\rdswitch-webview-data`；再啟動一次程式。
 7. 結束程式，在系統管理員的命令提示字元執行 `icacls "C:\Program Files\rdswitch-webview-data" /grant *S-1-5-32-545:M` 後啟動程式；再刪除整個資料夾，重新啟動程式。
-8. 重新安裝新版（不更新），再解除安裝。
+8. 重新安裝新版（不更新）並啟動一次。以一般權限的命令提示字元準備連結，再於程式執行中解除安裝，勾選刪除應用程式資料：
+
+   ```bat
+   mkdir C:\Users\Public\rdswitch-keep "%LOCALAPPDATA%\dev.rdswitch.app"
+   echo keep> C:\Users\Public\rdswitch-keep\keep.txt
+   mklink /J "%LOCALAPPDATA%\dev.rdswitch.app\link" C:\Users\Public\rdswitch-keep
+   ```
 
 預期：
 
@@ -202,7 +208,7 @@ CI 以系統管理員權限驗證 WebView2 的位置、使用者資料夾的權�
 - 步驟 4、5：先說明原因、處理方式與下載網址，語言與設定相同，按確定後程式結束，日誌有一筆 `startup` 錯誤；照說明處理後正常啟動。若微軟的安裝程式無法更新既有的舊版，要改寫畫面與 README 的說明。
 - 步驟 6：檔案總管沒有權限開啟（不要按「繼續」，否則會加入自己的權限）；再次啟動時叫出既有的視窗，沒有錯誤訊息。
 - 步驟 7：先說明 `rdswitch-webview-data` 可以由非系統管理員更改並結束；刪除後正常啟動，profile 與設定都還在。
-- 步驟 8：重新安裝後正常啟動；解除安裝後 `rdswitch-webview-data` 消失。
+- 步驟 8：重新安裝後正常啟動；解除安裝時詢問是否結束程式，之後沒有錯誤訊息；`rdswitch-webview-data` 與 `%LOCALAPPDATA%\dev.rdswitch.app` 消失，`C:\Users\Public\rdswitch-keep\keep.txt` 還在（測完刪除），`%APPDATA%\rdswitch` 的 profile 也還在。
 
 ## 收尾
 

@@ -761,6 +761,10 @@ pub fn run() {
     logging::install_panic_hook();
     // 無法限制時不繼續執行（原因由 panic hook 寫入日誌）
     platform::restrict_library_search().expect("cannot restrict the DLL search path");
+    // 由解除安裝程式執行時只移除資料，不讀取設定，也不啟動畫面
+    if let Some(code) = platform::remove_data_if_asked(std::env::args_os().skip(1)) {
+        std::process::exit(code);
+    }
     // 設定檔損毀時仍要能啟動：先跟隨系統語言，錯誤由系統匣選單顯示（見 build_menu）
     i18n::set(i18n::resolve(
         &settings::load().unwrap_or_default().language,

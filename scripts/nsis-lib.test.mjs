@@ -9,6 +9,7 @@ const template = String.raw`!include MUI2.nsh
 !define INSTALLWEBVIEW2MODE "embedBootstrapper"
 Var PassiveMode
 Var UpdateMode
+Var DeleteAppDataCheckboxState
 !define MUI_FINISHPAGE_RUN_FUNCTION RunMainBinary
 !insertmacro MUI_PAGE_FINISH
 Function RunMainBinary
@@ -19,10 +20,30 @@ Section WebView2
   ExecWait "$6 /install" $1
 SectionEnd
 Section Install
+  WriteRegStr SHCTX "${"$"}{MANUPRODUCTKEY}" "" $INSTDIR
   !insertmacro NSIS_HOOK_POSTINSTALL
 SectionEnd
 Section Uninstall
-  !insertmacro CheckIfAppIsRunning "$INSTDIR\app.exe" "app"
+  !ifmacrodef NSIS_HOOK_PREUNINSTALL
+    !insertmacro NSIS_HOOK_PREUNINSTALL
+  !endif
+  !insertmacro CheckIfAppIsRunning "$INSTDIR\${MAINBINARYNAME}.exe" "${"$"}{PRODUCTNAME}"
+  Delete "$INSTDIR\${MAINBINARYNAME}.exe"
+  ${"$"}{If} $DeleteAppDataCheckboxState = 1
+  ${"$"}{AndIf} $UpdateMode <> 1
+    ; Clear the install location $INSTDIR from registry
+    DeleteRegKey SHCTX "${"$"}{MANUPRODUCTKEY}"
+    DeleteRegKey /ifempty SHCTX "${"$"}{MANUKEY}"
+
+    ; Clear the install language from registry
+    DeleteRegValue HKCU "${"$"}{MANUPRODUCTKEY}" "Installer Language"
+    DeleteRegKey /ifempty HKCU "${"$"}{MANUPRODUCTKEY}"
+    DeleteRegKey /ifempty HKCU "${"$"}{MANUKEY}"
+
+    SetShellVarContext current
+    RmDir /r "$APPDATA\${BUNDLEID}"
+    RmDir /r "$LOCALAPPDATA\${BUNDLEID}"
+  ${"$"}{EndIf}
   !insertmacro NSIS_HOOK_POSTUNINSTALL
 SectionEnd
 Function .onInstSuccess
@@ -48,11 +69,29 @@ test("安裝後掛鉤沒有插入，或只剩註解：失敗", () => {
   failsWith(template.replace("  !insertmacro NSIS_HOOK_POSTINSTALL", "  ; !insertmacro NSIS_HOOK_POSTINSTALL"), /NSIS_HOOK_POSTINSTALL/);
 });
 
-test("解除安裝的掛鉤沒有插入，或在結束本程式之前：失敗", () => {
-  const hook = "  !insertmacro NSIS_HOOK_POSTUNINSTALL\n";
-  failsWith(template.replace(hook, ""), /NSIS_HOOK_POSTUNINSTALL/);
-  failsWith(template.replace(hook, "").replace("Section Uninstall\n", `Section Uninstall\n${hook}`), /NSIS_HOOK_POSTUNINSTALL/);
+test("解除安裝的掛鉤沒有插入，或順序不對：失敗", () => {
+  const start = "Section Uninstall\n";
+  const end = "SectionEnd\nFunction .onInstSuccess";
+  for (const name of ["PREUNINSTALL", "POSTUNINSTALL"]) {
+    failsWith(template.replace(`!insertmacro NSIS_HOOK_${name}`, "Nop"), /NSIS_HOOK_PREUNINSTALL/);
+  }
+  const before = "!insertmacro NSIS_HOOK_PREUNINSTALL\n";
+  const after = "!insertmacro NSIS_HOOK_POSTUNINSTALL\n";
+  failsWith(template.replace(before, "\n").replace(end, before + end), /順序/);
+  failsWith(template.replace(after, "\n").replace(start, start + after), /順序/);
   failsWith(template.replace("Var UpdateMode", "Var Updating"), /UpdateMode/);
+  failsWith(template.replace('Delete "$INSTDIR\\${MAINBINARYNAME}.exe"', "Nop"), /順序/);
+});
+
+test("範本刪除應用程式資料的內容改變，或別處使用 RMDir /r：失敗", () => {
+  failsWith(template.replace("Var DeleteAppDataCheckboxState", "Var DeleteAppData"), /已改變/);
+  failsWith(template.replace("DeleteRegKey /ifempty HKCU", "DeleteRegKey HKCU"), /已改變/);
+  failsWith(template.replace("SetShellVarContext current", 'SetShellVarContext current\nRmDir /r "$APPDATA\\app"'), /已改變[^]*別處/);
+  failsWith(template.replace("Section Install\n", 'Section Install\n  rmdir /REBOOTOK /r "$INSTDIR"\n'), /別處使用/);
+});
+
+test("範本不再記錄安裝位置：失敗", () => {
+  failsWith(template.replace("WriteRegStr SHCTX", "WriteRegStr HKCU"), /安裝位置/);
 });
 
 test("PassiveMode 改名：失敗", () => {
@@ -88,6 +127,20 @@ test("hooks.nsh 不沿用個人版 WebView2，沒有夠新的全機版就中止"
   fails(hooks.replace("${VersionCompare}", "; ${VersionCompare}"), /最低版本/);
   const unusable = '${If} $R8 = 0\n      DetailPrint "$(installingWebview2)"';
   fails(hooks.replaceAll("\r\n", "\n").replace(unusable, () => unusable.replace("\n", "\n    ${AndIf} $UpdateMode <> 1\n")), /更新時/);
+});
+
+test("hooks.nsh 解除安裝時不以會進入 junction 的方式刪除", () => {
+  const hooks = readFileSync(new URL("../src-tauri/windows/hooks.nsh", import.meta.url), "utf8").replaceAll("\r\n", "\n");
+  const fails = (text, pattern) => {
+    assert.notEqual(text, hooks); // 確認真的有改到
+    assert.match(checkHooks(text).join("\n"), pattern);
+  };
+  const post = "!macro NSIS_HOOK_POSTUNINSTALL\n";
+  fails(hooks.replace(post, `${post}  RMDir /r "$PROGRAMFILES64\\x"\n`), /使用了 RMDir/);
+  fails(hooks.replace("StrCpy $DeleteAppDataCheckboxState 0", ""), /略過/);
+  fails(hooks.replace('DeleteRegKey /ifempty HKCU "${MANUKEY}"', ""), /略過/);
+  fails(hooks.replace("!macro NSIS_HOOK_PREUNINSTALL\n  ${If} $UpdateMode <> 1", "!macro NSIS_HOOK_PREUNINSTALL\n  ${If} 1 = 1"), /略過/);
+  fails(hooks.replace("${If} $R8 == $INSTDIR", '${If} $R8 != ""'), /登錄的安裝位置/);
 });
 
 test("WebView2 區段不是第一個，或排在完成頁之前：失敗", () => {

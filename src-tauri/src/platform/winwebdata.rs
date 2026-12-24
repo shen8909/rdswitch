@@ -4,7 +4,7 @@
 //! `%LOCALAPPDATA%`，一般權限的程式可以事先放入或更改內容，因此改放在
 //! `Program Files\rdswitch-webview-data\<執行本程式的帳號的 SID>`：
 //! - 不放在 `%ProgramData%`：一般使用者可以在那裡搶先建立同名的資料夾，讓本程式無法啟動。
-//! - 不放在安裝資料夾內，避免解除安裝時因資料夾不是空的而留下；由 windows/hooks.nsh 移除。
+//! - 不放在安裝資料夾內，避免解除安裝時因資料夾不是空的而留下；由 winuninstall 移除。
 //! - 依帳號分開：不同帳號同時執行本程式時，瀏覽器不能共用同一個資料夾。
 //!
 //! 建立時就帶有最終的權限，沒有「建立後、收緊前」的空窗。既有的資料夾要通過相同的檢查才使用，
@@ -21,7 +21,7 @@ use crate::account::AccountSource;
 use std::path::{Path, PathBuf};
 use std::{fmt, io, thread};
 
-/// 所有帳號共用的上層資料夾；windows/hooks.nsh 以相同的名稱移除它。
+/// 所有帳號共用的上層資料夾；解除安裝時移除（見 winuninstall）。
 pub const FOLDER_NAME: &str = "rdswitch-webview-data";
 
 /// 沒有可以使用的資料夾的原因。
@@ -233,13 +233,5 @@ mod tests {
             icacls(&folder, &["/remove:g", "*S-1-5-32-545"]);
             prepare().unwrap();
         }
-    }
-
-    /// 解除安裝時由掛鉤移除；掛鉤是獨立的 NSIS 檔案，編譯器不會檢查兩邊的名稱。
-    #[test]
-    fn the_uninstall_hook_removes_the_same_folder() {
-        let hooks = include_str!("../../windows/hooks.nsh");
-        let remove = format!(r#"RMDir /r "$PROGRAMFILES64\{FOLDER_NAME}""#);
-        assert!(hooks.lines().any(|line| line.trim() == remove));
     }
 }

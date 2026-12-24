@@ -56,6 +56,8 @@ mod winreg;
 #[cfg(windows)]
 mod winservice;
 #[cfg(windows)]
+mod winuninstall;
+#[cfg(windows)]
 mod winupdate;
 #[cfg(windows)]
 mod winwebdata;
@@ -462,6 +464,20 @@ pub fn elevation() -> Elevation {
 pub fn refuse_unsafe_install(download_page: &str) {
     #[cfg(windows)]
     wininstall::enforce(download_page);
+}
+
+/// Windows：由解除安裝程式以 `--remove-data` 執行時，移除 WebView2 留下的資料夾並回傳結束碼
+/// （見 `winuninstall`）；其他情況回傳 `None`，照常啟動。`args` 是不含程式名稱的命令列。
+pub fn remove_data_if_asked(args: impl Iterator<Item = std::ffi::OsString>) -> Option<i32> {
+    #[cfg(windows)]
+    {
+        winuninstall::run(args)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = args;
+        None
+    }
 }
 
 /// Windows：以系統管理員權限執行時，指定只有系統管理員能更改的全機版 WebView2 與使用者資料夾；
@@ -1490,6 +1506,24 @@ const FOLDERID_SYSTEM: Guid = Guid(
     [0xb7, 0x44, 0x2e, 0xb1, 0xae, 0x51, 0x98, 0xb7],
 );
 
+/// {3EB685DB-65F9-4CF6-A03A-E3EF65729F3D}（%APPDATA%）。位置由使用者的登錄（HKCU）決定。
+#[cfg(windows)]
+const FOLDERID_ROAMING_APP_DATA: Guid = Guid(
+    0x3eb685db,
+    0x65f9,
+    0x4cf6,
+    [0xa0, 0x3a, 0xe3, 0xef, 0x65, 0x72, 0x9f, 0x3d],
+);
+
+/// {F1B32785-6FBA-4FCF-9D55-7B8E7F157091}（%LOCALAPPDATA%）。位置由使用者的登錄（HKCU）決定。
+#[cfg(windows)]
+const FOLDERID_LOCAL_APP_DATA: Guid = Guid(
+    0xf1b32785,
+    0x6fba,
+    0x4fcf,
+    [0x9d, 0x55, 0x7b, 0x8e, 0x7f, 0x15, 0x70, 0x91],
+);
+
 /// 本程式會呼叫的 Windows 系統工具（白名單；不接受任意字串，避免組出任意路徑）。
 #[cfg(windows)]
 #[derive(Clone, Copy, Debug)]
@@ -1531,8 +1565,8 @@ fn system_command(tool: SystemTool) -> Result<Command, String> {
     Ok(command(system_tool(tool)?))
 }
 
-/// 以 SHGetKnownFolderPath 取得系統資料夾（來源是 HKLM 與系統設定，不是可被使用者
-/// 改寫的環境變數）。取不到或為空字串回傳錯誤，不退回環境變數。
+/// 以 SHGetKnownFolderPath 取得資料夾。系統資料夾的來源是 HKLM 與系統設定，不是可被使用者
+/// 改寫的環境變數；使用者自己的資料夾則仍由使用者決定。取不到或為空字串回傳錯誤，不退回環境變數。
 #[cfg(windows)]
 fn known_folder(id: &Guid) -> Result<PathBuf, String> {
     use std::ffi::c_void;
