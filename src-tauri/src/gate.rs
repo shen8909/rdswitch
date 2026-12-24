@@ -75,8 +75,14 @@ impl<X: Exclusion> Gate<X> {
 
     /// 等前一個操作結束後執行 `f`；已關閉，或其他行程的操作一直沒做完時，不執行並回傳錯誤。操作可能持續數秒以上
     /// （例如等待使用者輸入密碼），不可在主執行緒呼叫。
-    pub fn run<T>(&self, f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
-        self.next(|| self.exclusively(f))
+    ///
+    /// 因為其他行程而不執行時，先以 `refused` 留下紀錄再釋放閘門：`f` 裡的操作紀錄這時還沒有機會寫。
+    pub fn run<T>(
+        &self,
+        refused: impl FnOnce(&str),
+        f: impl FnOnce() -> Result<T, String>,
+    ) -> Result<T, String> {
+        self.next(|| self.exclusively(refused, f))
     }
 
     /// 同 `run`，但不與其他帳號的行程互斥：只用於自己的偏好設定（最愛、語言），
@@ -107,7 +113,8 @@ impl<X: Exclusion> Gate<X> {
             return Err(tr("err.previous_failed"));
         }
         self.finishing.store(true, SeqCst);
-        let result = self.counted(self.exclusively(f));
+        // 失敗一律由呼叫端記錄（見 `install_update` 指令），不必另外通知
+        let result = self.counted(self.exclusively(|_| {}, f));
         self.finishing.store(false, SeqCst);
         *closed = result.is_ok();
         result
@@ -167,9 +174,13 @@ impl<X: Exclusion> Gate<X> {
         self.try_lock().is_none()
     }
 
-    /// 持有跨行程的鎖執行 `f`；取得不到就不執行。
-    fn exclusively<T>(&self, f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
-        let _held = self.others.acquire()?;
+    /// 持有跨行程的鎖執行 `f`；取得不到就不執行，並以 `refused` 通知原因。
+    fn exclusively<T>(
+        &self,
+        refused: impl FnOnce(&str),
+        f: impl FnOnce() -> Result<T, String>,
+    ) -> Result<T, String> {
+        let _held = self.others.acquire().inspect_err(|e| refused(e))?;
         self.with_own(f)
     }
 
@@ -251,6 +262,14 @@ mod tests {
         }
     }
 
+    /// 執行沒有理由被其他行程擋下的操作；操作自己的失敗不可當成被擋下。
+    fn run<X: Exclusion, T>(
+        gate: &Gate<X>,
+        f: impl FnOnce() -> Result<T, String>,
+    ) -> Result<T, String> {
+        gate.run(|e| panic!("不應該被擋下：{e}"), f)
+    }
+
     /// 其他行程正在變更設定時不可執行，也不可因此關閉閘門；執行期間持有、不論成敗都要釋放。
     #[test]
     fn operations_exclude_other_processes() {
@@ -261,16 +280,26 @@ mod tests {
 
         others.busy.store(true, SeqCst);
         let refused = Err::<(), _>("busy".to_string());
-        assert_eq!(gate.run(|| panic!("不應該執行")), refused);
+        let mut reason = None;
+        let result = gate.run(
+            |e| reason = Some((e.to_string(), gate.is_busy())),
+            || panic!("不應該執行"),
+        );
+        assert_eq!(result, refused);
+        assert_eq!(
+            reason,
+            Some(("busy".to_string(), true)),
+            "要在釋放閘門之前留下紀錄，否則等著結束程式的一方可能先離開"
+        );
         assert_eq!(gate.finish(|| panic!("不應該執行")), refused);
         let local = gate.run_local(|| Ok((held(), own())));
         assert_eq!(local, Ok((0, 1)), "偏好設定不受影響，但仍持有自己的鎖");
         assert_eq!(own(), 0);
 
         others.busy.store(false, SeqCst);
-        assert_eq!(gate.run(|| Ok((held(), own()))), Ok((1, 1)));
+        assert_eq!(run(&gate, || Ok((held(), own()))), Ok((1, 1)));
         assert_eq!(held(), 0);
-        assert_eq!(gate.run(|| Err::<(), _>("x".into())), Err("x".into()));
+        assert_eq!(run(&gate, || Err::<(), _>("x".into())), Err("x".into()));
         assert_eq!(held(), 0);
         assert_eq!(gate.finish(|| Ok(held())), Ok(1));
         assert_eq!(held(), 0);
@@ -289,7 +318,7 @@ mod tests {
         thread::scope(|s| {
             for _ in 0..8 {
                 s.spawn(|| {
-                    gate.run(|| {
+                    run(&gate, || {
                         let v = value.load(SeqCst);
                         thread::sleep(Duration::from_millis(5));
                         value.store(v + 1, SeqCst);
@@ -311,7 +340,7 @@ mod tests {
         let (started, wait_started) = channel();
         thread::scope(|s| {
             s.spawn(|| {
-                gate.run(|| {
+                run(gate, || {
                     started.send(()).unwrap();
                     thread::sleep(STEP * 3);
                     done.store(true, SeqCst);
@@ -326,7 +355,7 @@ mod tests {
     }
 
     fn refuses_new_operations(gate: &Gate<Alone>) -> bool {
-        gate.run(|| Ok(())) == Err(tr("err.closing"))
+        run(gate, || Ok(())) == Err(tr("err.closing"))
     }
 
     #[test]

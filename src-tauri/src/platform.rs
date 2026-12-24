@@ -249,7 +249,7 @@ pub fn operation_lock_error(path: &str, reason: &str) -> String {
     trf("err.operation_lock", &[("path", path), ("err", reason)])
 }
 
-/// 不能取得鎖時一定留下紀錄：操作在開始之前就被拒絕，不會有操作紀錄。
+/// 不能取得鎖時一定留下原因與位置；操作紀錄只記得到被拒絕，由呼叫端寫（見 `Gate::run`）。
 fn operation_lock_result<T>(
     lock: Result<T, filelock::LockError>,
     path: &std::path::Path,
