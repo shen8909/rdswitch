@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { test } from "node:test";
-import { PLATFORMS, checkUpdaterJson } from "./updater-json-lib.mjs";
+import { PLATFORMS, checkUpdaterJson, minisignPublicKey, signedVersion, updateFiles } from "./updater-json-lib.mjs";
 
 const tag = "v0.3.0-rc.1";
 const repository = "acme/tool";
@@ -78,4 +79,26 @@ test("簽章是舊的，或沒有 .sig：失敗", () => {
   const missing = valid();
   delete missing.signatures["tool.rpm.sig"];
   failsWith(missing, /linux-x86_64-rpm 的簽章/);
+});
+
+test("更新檔檔名：每個檔案只列一次", () => {
+  assert.deepEqual(updateFiles(valid().manifest).sort(), [
+    "tool-setup.exe",
+    "tool.AppImage",
+    "tool.app.tar.gz",
+    "tool.deb",
+    "tool.rpm",
+  ]);
+});
+
+test("公鑰：接受專案實際的設定，拒絕其他內容", () => {
+  const config = JSON.parse(readFileSync(new URL("../src-tauri/tauri.conf.json", import.meta.url), "utf8"));
+  assert.match(minisignPublicKey(config.plugins.updater.pubkey), /^RW/);
+  assert.throws(() => minisignPublicKey(""), /pubkey/);
+  assert.throws(() => minisignPublicKey(Buffer.from("comment\n-x").toString("base64")), /pubkey/);
+});
+
+test("簽章綁定的版本：只認 version 欄位", () => {
+  assert.equal(signedVersion("timestamp:1\tfile:a.exe\tversion:0.3.0-rc.1\n"), "0.3.0-rc.1");
+  assert.equal(signedVersion("timestamp:1\tfile:version:9"), null);
 });

@@ -20,7 +20,7 @@ export const PLATFORMS = {
  * @param manifest latest.json 解析後的內容
  * @param tag 標籤，例如 v0.3.0-rc.1
  * @param repository owner/name
- * @param assets release 上所有檔案的名稱
+ * @param assets 從 release 下載的檔案名稱
  * @param signatures 檔名（含 .sig）對應的內容
  * @returns 問題清單，空陣列代表通過
  */
@@ -55,4 +55,23 @@ export function checkUpdaterJson({ manifest, tag, repository, assets, signatures
     }
   }
   return problems;
+}
+
+/** latest.json 指向的更新檔檔名，不重複。只能用在 checkUpdaterJson 通過的內容。 */
+export function updateFiles(manifest) {
+  const names = Object.keys(PLATFORMS).map((name) => manifest.platforms[name].url.split("/").at(-1));
+  return [...new Set(names)];
+}
+
+/** 從 tauri.conf.json 的 pubkey（minisign 公鑰檔的 base64）取出 minisign -P 要的那一行。 */
+export function minisignPublicKey(pubkey) {
+  const key = Buffer.from(pubkey, "base64").toString("utf8").split(/\r?\n/)[1]?.trim();
+  if (!/^RW[0-9A-Za-z+/]{54}$/.test(key ?? "")) throw new Error("tauri.conf.json 的 pubkey 不是 minisign 公鑰");
+  return key;
+}
+
+/** 簽章註解（以 tab 分隔的 key:value）裡的版本；沒有時回傳 null。 */
+export function signedVersion(comment) {
+  const field = comment.trim().split("\t").find((f) => f.startsWith("version:"));
+  return field ? field.slice("version:".length) : null;
 }
