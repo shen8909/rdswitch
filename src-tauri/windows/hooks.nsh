@@ -267,6 +267,7 @@
 
 ; 更新時保留操作鎖的資料夾、開機排程與 WebView2 的資料。profile、設定、日誌與操作紀錄一律保留。
 !macro NSIS_HOOK_POSTUNINSTALL
+  !insertmacro RDSWITCH_REMOVE_REGISTRY
   !insertmacro RDSWITCH_RELEASE_LOCK
   ${If} $UpdateMode <> 1
     !insertmacro RDSWITCH_REMOVE_LOCK

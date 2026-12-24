@@ -151,7 +151,7 @@ test("hooks.nsh 解除安裝時不以會進入 junction 的方式刪除", () => 
   const post = "!macro NSIS_HOOK_POSTUNINSTALL\n";
   fails(hooks.replace(post, `${post}  RMDir /r "$PROGRAMFILES64\\x"\n`), /使用了 RMDir/);
   fails(hooks.replace("StrCpy $DeleteAppDataCheckboxState 0", ""), /略過/);
-  fails(hooks.replace('DeleteRegKey /ifempty HKCU "${MANUKEY}"', ""), /略過/);
+  fails(hooks.replace("StrCpy $RdswitchAppData 1", ""), /略過/);
   const step = "    !insertmacro RDSWITCH_REMOVE_DATA\n";
   const close = '    !insertmacro CheckIfAppIsRunning "$INSTDIR\\${MAINBINARYNAME}.exe" "${PRODUCTNAME}"\n';
   fails(hooks.replace(step, ""), /結束本程式之後移除/);
@@ -160,6 +160,24 @@ test("hooks.nsh 解除安裝時不以會進入 junction 的方式刪除", () => 
   const lock = "!macro NSIS_HOOK_PREUNINSTALL\n  !insertmacro RDSWITCH_HOLD_LOCK";
   fails(hooks.replace(lock, "!macro NSIS_HOOK_PREUNINSTALL\n  Nop\n  !insertmacro RDSWITCH_HOLD_LOCK"), /取得操作鎖/);
   fails(hooks.replace("${If} $R8 == $INSTDIR", '${If} $R8 != ""'), /登錄的安裝位置/);
+  const run = "nsExec::Exec /TIMEOUT=60000 ";
+  fails(hooks.replace(run, "ExecWait "), /等待時間/);
+  fails(hooks.replace(run, "nsExec::Exec "), /等待時間/);
+  fails(hooks.replace(run, "nsExec::Exec /TIMEOUT=0 "), /等待時間/);
+});
+
+test("hooks.nsh 到解除安裝的最後才清除登錄，之前中止時下一次仍認得安裝位置", () => {
+  const fails = (text) => {
+    assert.notEqual(text, hooks); // 確認真的有改到
+    assert.match(checkHooks(text).join("\n"), /的登錄/);
+  };
+  fails(hooks.replace('DeleteRegKey /ifempty HKCU "${MANUKEY}"', ""));
+  fails(hooks.replace("${If} $RdswitchAppData = 1", "${If} 1 = 1"));
+  const [clean, release] = ["  !insertmacro RDSWITCH_REMOVE_REGISTRY\n", "  !insertmacro RDSWITCH_RELEASE_LOCK\n"];
+  fails(hooks.replace(clean + release, release));
+  fails(hooks.replace(clean + release, release + clean));
+  const early = "StrCpy $RdswitchAppData 1\n";
+  fails(hooks.replace(early, () => `${early}    DeleteRegKey SHCTX "\${MANUPRODUCTKEY}"\n`));
 });
 
 test("WebView2 區段不是第一個，或排在完成頁之前：失敗", () => {

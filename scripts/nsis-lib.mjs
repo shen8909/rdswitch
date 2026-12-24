@@ -211,13 +211,30 @@ export function checkHooks(text) {
     problems.push("NSIS_HOOK_PREUNINSTALL 沒有在取得操作鎖並結束本程式之後移除資料，或更新時也移除");
   }
   const remove = block(lines, /^!macro\s+RDSWITCH_REMOVE_DATA$/, "!macroend") ?? [];
-  const skip = ["${If} $DeleteAppDataCheckboxState = 1", "StrCpy $DeleteAppDataCheckboxState 0", ...REGISTRY_CLEANUP];
+  const skip = [
+    "${If} $DeleteAppDataCheckboxState = 1",
+    "StrCpy $DeleteAppDataCheckboxState 0",
+    "StrCpy $RdswitchAppData 1",
+  ];
   if (!includesAll(remove, skip)) {
     problems.push("remove-data.nsh 沒有讓範本略過「刪除應用程式資料」：範本的 RMDir /r 會進入 junction");
   }
-  const run = remove.findIndex((line) => line.startsWith("ExecWait "));
-  if (remove[run - 2] !== "${If} $R8 == $INSTDIR") {
+  const runs = indexesOf(remove, /--remove-data\b/);
+  if (runs.length !== 1 || remove[runs[0] - 1] !== "${If} $R8 == $INSTDIR") {
     problems.push("remove-data.nsh 沒有確認 $INSTDIR 是登錄的安裝位置就執行其中的程式");
+  }
+  if (!/^nsExec::Exec \/TIMEOUT=[1-9]\d* /.test(remove[runs[0]] ?? "")) {
+    problems.push("remove-data.nsh 執行移除資料的程式時沒有限制等待時間");
+  }
+  // 移除資料之後範本仍可能中止；先清除登錄，下一次解除安裝就認不出安裝位置
+  const registry = block(lines, /^!macro\s+RDSWITCH_REMOVE_REGISTRY$/, "!macroend") ?? [];
+  const finish = block(lines, /^!macro\s+NSIS_HOOK_POSTUNINSTALL$/, "!macroend") ?? [];
+  if (
+    registry.join("\n") !== ["${If} $RdswitchAppData = 1", ...REGISTRY_CLEANUP, "${EndIf}"].join("\n") ||
+    !includesAll(finish.slice(0, 2), ["!insertmacro RDSWITCH_REMOVE_REGISTRY", RELEASE]) ||
+    indexesOf(lines, /^DeleteReg/).length !== REGISTRY_CLEANUP.length
+  ) {
+    problems.push("掛鉤沒有在解除安裝的最後、釋放操作鎖之前清除範本「刪除應用程式資料」的登錄");
   }
   return problems;
 }

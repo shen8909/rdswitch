@@ -284,9 +284,10 @@ mod tests {
             .map(str::trim)
             .filter(|line| !line.starts_with(';'))
             .collect();
-        let command =
-            format!(r#"ExecWait '"$INSTDIR\${{MAINBINARYNAME}}.exe" {REMOVE_DATA} $R9' $R8"#);
-        assert!(script.contains(&command.as_str()), "{command}");
+        let command = format!(r#"'"$INSTDIR\${{MAINBINARYNAME}}.exe" {REMOVE_DATA} $R9'"#);
+        let runs: Vec<&&str> = script.iter().filter(|l| l.contains(REMOVE_DATA)).collect();
+        assert_eq!(runs.len(), 1, "{runs:?}");
+        assert!(runs[0].ends_with(&command), "{runs:?}");
         assert!(script.contains(&format!(r#"StrCpy $R9 "{APP_DATA}""#).as_str()));
     }
 }
