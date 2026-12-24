@@ -19,6 +19,19 @@ const FIRST_CHECK_DELAY: Duration = Duration::from_secs(5);
 /// 之後的檢查間隔。
 const CHECK_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
 
+/// 正在下載的更新；程式在下載途中結束時，用來補記結果。
+static DOWNLOADING: audit::Downloading = audit::Downloading::new();
+
+/// 程式即將結束時呼叫：下載中的更新記為失敗。強制終止行程時不會執行到。
+pub fn record_interrupted_download() {
+    DOWNLOADING.interrupted(&crate::logging::Global);
+}
+
+/// 指令層記下更新失敗後呼叫：結束程式時不必再補記。
+pub fn failure_recorded(correlation_id: &str) {
+    DOWNLOADING.recorded(correlation_id);
+}
+
 /// 找到、尚未安裝的更新。
 #[derive(Default)]
 pub struct Pending(pub Mutex<Option<Update>>);
@@ -153,6 +166,7 @@ pub async fn install(app: &AppHandle) -> Result<(), String> {
         .map_err(|e| e.to_string())?
         .take()
         .ok_or_else(|| crate::i18n::tr("err.update_missing"))?;
+    crate::logging::in_scope(&id, || DOWNLOADING.begin(&update.version));
     let mut downloaded: u64 = 0;
     let (a, b) = (app.clone(), app.clone());
     let downloading = update
@@ -175,6 +189,11 @@ pub async fn install(app: &AppHandle) -> Result<(), String> {
             tauri::async_runtime::spawn_blocking(move || {
                 let res = crate::logging::in_scope(&id, || {
                     OPERATIONS.finish(|| {
+                        // 等待其他操作期間結束程式也要補記，所以到這裡才算下載結束。
+                        // 已經補記表示程式正在結束，不可再開始安裝。
+                        if !DOWNLOADING.end() {
+                            return Err(crate::i18n::tr("err.closing"));
+                        }
                         apply(&app, &update, &installer)?;
                         // 要在閘門釋放前寫好：等著結束程式的一方一拿到閘門就會離開。
                         // Windows 成功時 apply 不返回，不會在尚未安裝時記成功。
@@ -227,9 +246,9 @@ fn apply(app: &AppHandle, update: &Update, installer: &[u8]) -> Result<(), Strin
 /// Linux 的 deb/rpm 不使用外掛的安裝步驟，見 `platform::linuxupdate`；
 /// AppImage 不需要提升權限，仍由外掛安裝。
 #[cfg(all(unix, not(target_os = "macos")))]
-fn apply(_app: &AppHandle, update: &Update, installer: &[u8]) -> Result<(), String> {
+fn apply(app: &AppHandle, update: &Update, installer: &[u8]) -> Result<(), String> {
     update.verify(installer).map_err(|e| e.to_string())?;
-    crate::platform::install_update_package(installer)
+    crate::platform::install_update_package(installer, manual_page(app))
         .unwrap_or_else(|| update.install(installer).map_err(|e| e.to_string()))
 }
 

@@ -58,6 +58,11 @@ if found=$(/usr/bin/dpkg-query --show --showformat='${db:Status-Status} ${Versio
 fi
 case "$found" in
   "not-installed "* | "config-files "*) ;;
+  # 同一版本只解開到一半：configure 修不好，重裝才行
+  "half-installed $version") ;;
+  "unpacked $version" | "half-configured $version")
+    echo "rdswitch: $version is not fully configured" >&2
+    exit 69 ;;
   *) require_newer "$version" "${found#* }" ;;
 esac
 "#;
@@ -338,6 +343,10 @@ mod tests {
     fn a_deb_never_replaces_the_same_or_a_newer_version() {
         for state in ["installed", "unpacked", "half-configured"] {
             for version in ["0.3.0", "0.3.1", "0.4.0-rc.1", "1.0.0"] {
+                // 同一版本尚未完成設定是另一種情況，見下一個測試
+                if state != "installed" && version == "0.3.0" {
+                    continue;
+                }
                 let r = install_deb_over(&format!("printf '{state} {version}'"));
                 match r.result {
                     Err(RootStepError::Failed { stderr, .. }) => {
@@ -350,9 +359,24 @@ mod tests {
         }
     }
 
+    /// 上次安裝中斷、同一版本尚未完成設定：不重裝，改請使用者完成設定。
+    #[test]
+    fn a_half_configured_deb_of_the_same_version_asks_to_configure() {
+        for state in ["unpacked", "half-configured"] {
+            let r = install_deb_over(&format!("printf '{state} 0.3.0'"));
+            assert!(
+                matches!(r.result, Err(RootStepError::HalfConfigured)),
+                "{state}: {:?}",
+                r.result
+            );
+            assert_eq!(r.installed, None);
+        }
+    }
+
     #[test]
     fn a_deb_replaces_older_versions_and_removed_packages() {
         for query in [
+            "printf 'half-installed 0.3.0'", // 上次解開到一半就中斷，重裝修復
             "printf 'installed 0.2.0'",
             "printf 'installed 0.3.0-rc.1'", // dpkg 自己的順序會認為它比 0.3.0 新
             "printf 'config-files 0.9.0'",
@@ -367,11 +391,15 @@ mod tests {
     /// 查不到或看不懂已安裝的版本：不安裝。
     #[test]
     fn a_deb_is_not_installed_when_the_installed_version_is_unknown() {
-        for query in ["echo locked >&2; exit 2", "exit 0", "printf 'installed '"] {
+        let r = install_deb_over("echo locked >&2; exit 2");
+        assert!(matches!(r.result, Err(RootStepError::Failed { .. })));
+        assert_eq!(r.installed, None);
+        for query in ["exit 0", "printf 'installed '"] {
             let r = install_deb_over(query);
             assert!(
-                matches!(r.result, Err(RootStepError::Failed { .. })),
-                "{query}"
+                matches!(r.result, Err(RootStepError::Unverifiable)),
+                "{query}: {:?}",
+                r.result
             );
             assert_eq!(r.installed, None, "{query}");
         }

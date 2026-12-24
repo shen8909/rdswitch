@@ -12,8 +12,12 @@ use std::process::Output;
 
 /// 提權腳本以這個結束碼表示「內容與預期不符」。dpkg、rpm、tar 都不會用到它。
 pub const TAMPERED_EXIT: i32 = 65;
+/// 提權腳本以這個結束碼表示「無法確認更新內容或已安裝的版本」。
+pub const UNVERIFIABLE_EXIT: i32 = 66;
 /// 提權腳本以這個結束碼表示「已安裝的版本相同或較新」。
 pub const NOT_NEWER_EXIT: i32 = 68;
+/// 提權腳本以這個結束碼表示「同一版本的 deb 套件尚未完成設定」。
+pub const HALF_CONFIGURED_EXIT: i32 = 69;
 
 /// 提權腳本共用的 sh 函式 `require_newer 新版本 已安裝的版本`：不是較新就以 `NOT_NEWER_EXIT` 結束，
 /// 任一版本無法辨識時以 66 結束，都不會安裝。
@@ -88,6 +92,10 @@ pub enum RootStepError {
     TimedOut,
     /// root 收到的內容與已驗證簽章的內容不同。
     Tampered,
+    /// 無法確認更新內容或已安裝的版本；細節只寫入日誌。
+    Unverifiable,
+    /// 同一版本的套件尚未完成設定，重裝前要先完成設定。
+    HalfConfigured,
     /// 授權程式（pkexec、osascript）無法啟動。
     Start(io::Error),
     Failed {
@@ -120,8 +128,13 @@ pub fn check(out: &Output, code: Option<i32>, cancelled: bool) -> Result<(), Roo
         Err(RootStepError::Cancelled)
     } else if code == Some(TAMPERED_EXIT) {
         Err(RootStepError::Tampered)
+    } else if code == Some(HALF_CONFIGURED_EXIT) {
+        Err(RootStepError::HalfConfigured)
     } else {
         let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        if code == Some(UNVERIFIABLE_EXIT) {
+            return Err(unverifiable(&stderr));
+        }
         Err(RootStepError::Failed {
             status: out.status.to_string(),
             stderr: if code == Some(NOT_NEWER_EXIT) {
@@ -132,6 +145,12 @@ pub fn check(out: &Output, code: Option<i32>, cancelled: bool) -> Result<(), Roo
             },
         })
     }
+}
+
+/// 腳本的原文是英文的內部訊息：只寫入日誌，畫面另外顯示翻譯過的說明。
+pub fn unverifiable(stderr: &str) -> RootStepError {
+    crate::logging::warn("updater", &format!("無法確認更新，已中止安裝：{stderr}"));
+    RootStepError::Unverifiable
 }
 
 #[cfg(test)]
@@ -248,6 +267,14 @@ mod tests {
         assert!(matches!(
             check(&output(1, ""), Some(TAMPERED_EXIT), false),
             Err(RootStepError::Tampered)
+        ));
+        assert!(matches!(
+            check(&output(1, ""), Some(UNVERIFIABLE_EXIT), false),
+            Err(RootStepError::Unverifiable)
+        ));
+        assert!(matches!(
+            check(&output(1, ""), Some(HALF_CONFIGURED_EXIT), false),
+            Err(RootStepError::HalfConfigured)
         ));
         match check(&output(2, " dpkg: error\n"), Some(2), false) {
             Err(RootStepError::Failed { stderr, .. }) => assert_eq!(stderr, "dpkg: error"),
