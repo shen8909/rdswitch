@@ -117,7 +117,7 @@ The app can check for a newer version and install it in place — no need to dow
 
 - No telemetry, analytics or accounts.
 - Profiles (including public keys) are stored in plain text in the app data folder (permissions `0600` on macOS/Linux). They never leave your computer.
-- The only network traffic is: the TCP/UDP status probes to *the servers you configured*, and — if the updater is configured — the update check against the release feed.
+- The app's only network traffic is: the TCP/UDP status probes to *the servers you configured*, and — if the updater is configured — the update check and download from the release feed. On Windows, the installer also connects to Microsoft if WebView2 has to be installed or updated.
 
 ## Data locations
 
@@ -198,7 +198,7 @@ Before announcing it, test the whole chain once with a prerelease, as described 
 5. Run the installer from `src-tauri/target/release/bundle/nsis/` (it replaces the installed rdswitch; profiles are kept). A few seconds after start the banner should offer `0.3.0-rc.1`. Choose *Update now*, then confirm that the app restarts, reports the new version and still has your profiles.
 6. The installed prerelease uses the official feed again, so it updates to `0.3.0` once that is published. Remove the test folder with `git worktree remove ../rdswitch-old`.
 
-For Linux and macOS, follow sections 5 and 6 of [docs/release-checklist.md](docs/release-checklist.md) (in Chinese).
+For Linux and macOS, follow sections 16 and 17 of [docs/release-checklist.md](docs/release-checklist.md) (in Chinese).
 
 **Signature tests.** `src-tauri/tests/updater_e2e.rs` runs the real updater plugin against a local fake feed, without installing anything. It checks that a genuine update verifies and downloads byte-for-byte, that a tampered file, a wrong key, and a forged higher version number are all rejected, and what `requireSignedVersion` protects against. A plain `cargo test` (and CI) runs them with throwaway keys generated in memory. To run them against a real signed installer instead, set all three variables below:
 
@@ -220,7 +220,20 @@ src/                  Front end (plain HTML/CSS/JS, no bundler): top bar + statu
   i18n.js             Front-end dictionaries (UI text)
 src-tauri/src/
   platform.rs         Platform adapter: paths, privileges, RustDesk lookup & service detection,
-                      --option, start-at-login, system language (the only place that checks the OS)
+  platform/           --option, start-at-login, system language, file trust checks and update
+                      installation (per-OS implementations)
+  switch.rs           Switches a set of options: read old values, write, verify, roll back
+  elevate.rs          Builds and parses the elevated command on Linux
+  trust.rs            Whether a program may be run as root
+  account.rs          What to turn off when the signed-in and running accounts differ
+  autostart.rs        Safety checks for the Windows startup task
+  gate.rs             One settings-changing operation at a time
+  updater.rs          In-app updates (records in updater/)
+  logging.rs          Application and action logs (implementation in logging/)
+  backup.rs           RustDesk config backups and their clean-up
+  atomicfile.rs       Atomic file writes
+  validate.rs         Field format validation
+  cache.rs            Shares a query result for a short time
   tomledit.rs         Edits only [options] in RustDesk2.toml; everything else is kept as is
   parse.rs            Parser for the "paste config text" box (config string / JSON / labelled text)
   probe.rs            Server status: TCP connect + UDP protocol probe (DNS lookups are time-boxed)
