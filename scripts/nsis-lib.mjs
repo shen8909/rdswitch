@@ -19,6 +19,8 @@ function block(lines, start, end) {
 
 const indexesOf = (lines, pattern) => lines.flatMap((line, i) => (pattern.test(line) ? [i] : []));
 
+const includesAll = (lines, expected) => lines.join("\n").includes(expected.join("\n"));
+
 /** 回傳問題清單，空陣列代表通過。 */
 export function checkInstallerScript(text) {
   const lines = statements(text);
@@ -107,13 +109,22 @@ export function checkHooks(text) {
     problems.push("hooks.nsh 沒有檢查全機版 WebView2 的最低版本：版本太舊時程式會拒絕啟動");
   }
   const webview2 = block(lines, /^!macro\s+RDSWITCH_SECTION_WEBVIEW2$/, "!macroend") ?? [];
-  // 安裝或更新之後要再讀一次，以登錄的結果決定
-  const reads = indexesOf(webview2, /^!insertmacro RDSWITCH_READ_WEBVIEW2$/);
-  const runs = indexesOf(webview2, /^!insertmacro RDSWITCH_(INSTALL|UPDATE)_WEBVIEW2$/);
+  // 先更新，仍不足再安裝；每次之後都要再讀一次，以登錄的結果決定
+  const READ = "!insertmacro RDSWITCH_READ_WEBVIEW2";
+  const retry = [
+    "!insertmacro RDSWITCH_UPDATE_WEBVIEW2",
+    READ,
+    "${EndIf}",
+    "${EndIf}",
+    "${If} $R8 = 0",
+    "!insertmacro RDSWITCH_INSTALL_WEBVIEW2",
+    READ,
+    "${EndIf}",
+    "${If} $R8 = 1",
+  ];
   const abort = webview2.lastIndexOf('Abort "$(webview2AbortError)"');
-  const after = webview2.slice(reads[1] + 1);
-  if (reads.length !== 2 || runs.length !== 2 || reads[1] < runs[1] || abort < reads[1] || after[0] !== "${If} $R8 = 1") {
-    problems.push("hooks.nsh 沒有可用的全機版 WebView2 時沒有中止安裝");
+  if (!includesAll(webview2, retry) || abort < webview2.lastIndexOf(READ)) {
+    problems.push("hooks.nsh 沒有可用的全機版 WebView2 時沒有再試安裝或中止");
   }
   if (webview2.some((line) => line.includes("$UpdateMode"))) {
     problems.push("hooks.nsh 在更新時的處理不同：更新後的程式同樣需要全機版 WebView2");

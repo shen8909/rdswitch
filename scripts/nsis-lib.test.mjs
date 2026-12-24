@@ -81,8 +81,9 @@ test("hooks.nsh 不沿用個人版 WebView2，沒有夠新的全機版就中止"
     assert.match(checkHooks(text).join("\n"), pattern);
   };
   fails(hooks.replace("ReadRegStr $R9 HKLM", "ReadRegStr $R9 HKCU"), /使用者的登錄/);
-  fails(hooks.replace('Abort "$(webview2AbortError)"', "Nop"), /沒有中止/);
-  fails(hooks.replace("${If} $R8 = 1", "${If} $1 = 0"), /沒有中止/);
+  fails(hooks.replace('Abort "$(webview2AbortError)"', "Nop"), /再試安裝或中止/);
+  fails(hooks.replace("${If} $R8 = 1", "${If} $1 = 0"), /再試安裝或中止/);
+  fails(hooks.replace("\n        !insertmacro RDSWITCH_INSTALL_WEBVIEW2\n", "\n"), /再試安裝或中止/);
   fails(hooks.replace("!define RDSWITCH_MIN_WEBVIEW2 150", ""), /最低版本/);
   fails(hooks.replace("${VersionCompare}", "; ${VersionCompare}"), /最低版本/);
   const unusable = '${If} $R8 = 0\n      DetailPrint "$(installingWebview2)"';
