@@ -463,6 +463,19 @@ pub fn apply(p: &Profile) -> Result<(), String> {
     )
 }
 
+/// 切換之前先確認帳號（規則見 `apply_by_installation`）。查詢可能要等網域控制站，
+/// 要在取得操作鎖之前做，否則其他使用者也得跟著等；結果會記住，`apply` 再次確認時不必等待。
+pub fn ensure_account() -> Result<(), String> {
+    account_allows(platform::service_installed(), platform::account_issue)
+}
+
+fn account_allows(service: bool, issue: impl FnOnce() -> Option<Issue>) -> Result<(), String> {
+    if service {
+        return Ok(());
+    }
+    account::ensure_same(issue(), "err.account_switch")
+}
+
 /// 服務模式能不能切換。平台不支援（macOS）時先說明那個原因，不論服務有沒有執行都一樣。
 fn ensure_service_ready() -> Result<(), String> {
     platform::ensure_service_switch_supported()?;
@@ -486,7 +499,7 @@ fn apply_by_installation(
         service_ready()?;
         return via_cli();
     }
-    account::ensure_same(issue(), "err.account_switch")?;
+    account_allows(service, issue)?;
     via_file()
 }
 

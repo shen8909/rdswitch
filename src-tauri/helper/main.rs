@@ -32,6 +32,16 @@ mod logging {
     }
 }
 
+/// `logging::sink` 的型別需要的模組。稽核檔另有自己的鎖（見 `machelper::auditfile`），
+/// 小工具不會呼叫它們。
+#[cfg(unix)]
+#[allow(dead_code)]
+#[path = "../src/platform"]
+mod platform {
+    pub mod filelock;
+    pub mod securefs;
+}
+
 #[cfg_attr(not(unix), allow(dead_code))]
 #[path = "../src/machelper/mod.rs"]
 mod machelper;

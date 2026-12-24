@@ -205,6 +205,18 @@ fn autostart_audit_target(enabled: bool, foreign_task: bool) -> &'static str {
     }
 }
 
+/// 開機自動啟動的帳號檢查，在取得操作鎖之前呼叫。只有 Windows 會換成另一個帳號。
+#[allow(unused_variables)]
+fn check_autostart_account(enabled: bool) -> Result<(), String> {
+    #[cfg(windows)]
+    checked_first(
+        "autostart.set",
+        autostart_audit_target(enabled, false),
+        || platform::ensure_autostart_account(enabled),
+    )?;
+    Ok(())
+}
+
 fn set_autostart_inner(app: &AppHandle, enabled: bool) -> Result<(), String> {
     let target = autostart_audit_target(enabled, foreign_autostart_task().is_some());
     let result = logging::audited("autostart.set", target, || apply_autostart(app, enabled));
@@ -393,7 +405,21 @@ fn refresh_tray(app: &AppHandle) {
     let _ = app.emit("changed", ());
 }
 
+/// 取得操作鎖之前的檢查；不通過時留下失敗的操作紀錄，與在鎖內失敗時相同。
+fn checked_first(
+    action: &str,
+    target: &str,
+    check: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    check().inspect_err(|e| {
+        logging::in_scope(&logging::new_correlation_id(), || {
+            logging::failure(action, target, e)
+        })
+    })
+}
+
 fn do_switch(name: &str) -> Result<(), String> {
+    checked_first("profile.switch", name, profiles::ensure_account)?;
     OPERATIONS.run(|| {
         let result = logging::audited("profile.switch", name, || {
             // 切換途中行程可能被結束，先留下「已開始」
@@ -442,9 +468,11 @@ fn handle_menu(app: &AppHandle, id: &str) {
             let app = app.clone();
             let target = id == AUTOSTART_ON;
             std::thread::spawn(move || {
-                let changed = OPERATIONS.run(|| {
-                    change_to(target, autostart_enabled(&app), |on| {
-                        set_autostart_inner(&app, on)
+                let changed = check_autostart_account(target).and_then(|()| {
+                    OPERATIONS.run(|| {
+                        change_to(target, autostart_enabled(&app), |on| {
+                            set_autostart_inner(&app, on)
+                        })
                     })
                 });
                 if let Err(e) = changed {
@@ -637,8 +665,9 @@ fn set_favorite(app: AppHandle, name: String, favorite: bool) -> Result<(), Stri
     } else {
         "profile.unfavorite"
     };
-    OPERATIONS
-        .run(|| logging::audited(action, &name, || profiles::set_favorite(&name, favorite)))?;
+    OPERATIONS.run_local(|| {
+        logging::audited(action, &name, || profiles::set_favorite(&name, favorite))
+    })?;
     refresh_tray(&app);
     Ok(())
 }
@@ -675,7 +704,7 @@ fn set_language(app: AppHandle, lang: String) -> Result<(), String> {
     if lang != "auto" && i18n::Lang::from_code(&lang).is_none() {
         return Err(format!("unsupported language: {lang}"));
     }
-    OPERATIONS.run(|| {
+    OPERATIONS.run_local(|| {
         logging::audited("settings.language", &lang, || {
             settings::update(|s| s.language = lang.clone())
         })
@@ -716,6 +745,7 @@ async fn install_update(app: AppHandle) -> Result<(), String> {
 
 #[tauri::command(async)]
 fn set_autostart(app: AppHandle, enabled: bool) -> Result<(), String> {
+    check_autostart_account(enabled)?;
     OPERATIONS.run(|| set_autostart_inner(&app, enabled))?;
     refresh_tray(&app);
     Ok(())

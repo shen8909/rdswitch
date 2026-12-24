@@ -36,6 +36,11 @@ export function checkInstallerScript(text) {
     problems.push("Section Install 沒有插入 NSIS_HOOK_POSTINSTALL");
   }
 
+  const uninstall = block(lines, /^Section\s+Uninstall$/, "SectionEnd");
+  if (!uninstall?.includes("!insertmacro NSIS_HOOK_POSTUNINSTALL") || !lines.includes("Var UpdateMode")) {
+    problems.push("Section Uninstall 沒有插入 NSIS_HOOK_POSTUNINSTALL，或沒有宣告 UpdateMode 變數");
+  }
+
   if (!lines.includes("Var PassiveMode")) {
     problems.push("範本沒有宣告 PassiveMode 變數，掛鉤無法判斷被動更新");
   }

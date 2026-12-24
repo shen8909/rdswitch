@@ -19,7 +19,7 @@ const MAX_AUDIT_TOTAL_MB: u64 = 2000;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Policy {
     pub max_file_bytes: u64,
-    /// 含目前使用中的檔案。
+    /// 含目前使用中的檔案；共用同一個日誌資料夾的所有行程合計。
     pub max_total_bytes: u64,
     pub retention: Duration,
     pub compress: bool,

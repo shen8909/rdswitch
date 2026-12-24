@@ -67,7 +67,8 @@ impl AuditFiles {
         let policy = policy(trail, self.fs.read(paths::LOG_CONFIG, MAX_CONFIG));
         let dir = self.fs.absolute(paths::LOG_DIR);
         let now: fn() -> SystemTime = SystemTime::now;
-        RotatingSink::open(&dir, base, policy, now)?.write_line(line)
+        // 已經持有上面的鎖，不需要 sink 自己的跨行程鎖
+        RotatingSink::open(&dir, base, policy, None, now)?.write_line(line)
     }
 
     fn wait_for_lock(&self, path: &str) -> io::Result<Box<dyn Held>> {

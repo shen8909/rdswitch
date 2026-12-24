@@ -1,17 +1,47 @@
 //! 操作閘門：會動到設定的操作一次只進行一個，而且程式結束或安裝更新之前要等它做完。
 //!
 //! 切換途中結束行程，會留下新舊混合的設定，或是 RustDesk 被關閉後沒有重新開啟。
+//!
+//! 同一台電腦的其他使用者（或同一人的另一個工作階段）也可能正在執行 rdswitch：
+//! 每個操作另外持有跨行程的鎖（`Exclusion`），兩邊的切換才不會交錯寫入 RustDesk 的服務設定。
 
 use crate::i18n::tr;
+use crate::platform;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::SeqCst};
 use std::sync::{Mutex, MutexGuard, TryLockError};
 use std::thread;
 use std::time::{Duration, Instant};
 
 /// 本程式所有會動到設定的操作（切換、profile、最愛、語言、開機啟動，以及安裝更新）。
-pub static OPERATIONS: Gate = Gate::new();
+pub static OPERATIONS: Gate<OtherProcesses> = Gate::new(OtherProcesses);
 
-pub struct Gate {
+/// 與其他行程的互斥。
+pub trait Exclusion {
+    /// 丟棄時釋放。
+    type Held;
+    /// 在有限的時間內取得；取得不到時回傳給使用者看的原因。
+    fn acquire(&self) -> Result<Self::Held, String>;
+    /// 只與同一個帳號的行程互斥，保護自己的設定檔；取得不到也不影響操作。
+    fn acquire_own(&self) -> Option<Self::Held>;
+}
+
+/// 與其他 rdswitch 行程互斥（見 `platform::hold_operation_lock`）。
+pub struct OtherProcesses;
+
+impl Exclusion for OtherProcesses {
+    type Held = platform::OperationLock;
+
+    fn acquire(&self) -> Result<Self::Held, String> {
+        platform::hold_operation_lock()
+    }
+
+    fn acquire_own(&self) -> Option<Self::Held> {
+        Some(platform::hold_preferences_lock())
+    }
+}
+
+pub struct Gate<X> {
+    others: X,
     /// 操作進行期間持有；值為「是否已關閉」，關閉後不再開始新的操作。
     closed: Mutex<bool>,
     failures: AtomicU32,
@@ -32,9 +62,10 @@ pub enum Closing {
     Abandoned,
 }
 
-impl Gate {
-    pub const fn new() -> Self {
+impl<X: Exclusion> Gate<X> {
+    pub const fn new(others: X) -> Self {
         Self {
+            others,
             closed: Mutex::new(false),
             failures: AtomicU32::new(0),
             finishing: AtomicBool::new(false),
@@ -42,9 +73,19 @@ impl Gate {
         }
     }
 
-    /// 等前一個操作結束後執行 `f`；已關閉時不執行並回傳錯誤。操作可能持續數秒以上
+    /// 等前一個操作結束後執行 `f`；已關閉，或其他行程的操作一直沒做完時，不執行並回傳錯誤。操作可能持續數秒以上
     /// （例如等待使用者輸入密碼），不可在主執行緒呼叫。
     pub fn run<T>(&self, f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+        self.next(|| self.exclusively(f))
+    }
+
+    /// 同 `run`，但不與其他帳號的行程互斥：只用於自己的偏好設定（最愛、語言），
+    /// 不必因為別人正在切換而等待或被拒絕。
+    pub fn run_local<T>(&self, f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+        self.next(|| self.with_own(f))
+    }
+
+    fn next<T>(&self, f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
         let closed = self.lock();
         if *closed {
             return Err(tr("err.closing"));
@@ -66,7 +107,7 @@ impl Gate {
             return Err(tr("err.previous_failed"));
         }
         self.finishing.store(true, SeqCst);
-        let result = self.counted(f());
+        let result = self.counted(self.exclusively(f));
         self.finishing.store(false, SeqCst);
         *closed = result.is_ok();
         result
@@ -126,6 +167,18 @@ impl Gate {
         self.try_lock().is_none()
     }
 
+    /// 持有跨行程的鎖執行 `f`；取得不到就不執行。
+    fn exclusively<T>(&self, f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+        let _held = self.others.acquire()?;
+        self.with_own(f)
+    }
+
+    /// 持有自己的鎖執行 `f`。一律在全機的鎖之後才取得，不會與別的行程互相等待。
+    fn with_own<T>(&self, f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+        let _own = self.others.acquire_own();
+        f()
+    }
+
     /// 記下失敗；必須在釋放鎖之前呼叫，等待中的 `close` 與 `finish` 才看得到。
     fn counted<T>(&self, result: Result<T, String>) -> Result<T, String> {
         if result.is_err() {
@@ -154,15 +207,84 @@ mod tests {
 
     const STEP: Duration = Duration::from_millis(100);
 
+    /// 沒有其他行程。
+    struct Alone;
+
+    impl Exclusion for Alone {
+        type Held = ();
+        fn acquire(&self) -> Result<(), String> {
+            Ok(())
+        }
+        fn acquire_own(&self) -> Option<()> {
+            None
+        }
+    }
+
+    /// 模擬另一個行程：`busy` 時取得不到，並記下目前持有的數量。
+    #[derive(Default)]
+    struct Others {
+        busy: AtomicBool,
+        held: AtomicU32,
+        own: AtomicU32,
+    }
+
+    struct Token<'a>(&'a AtomicU32);
+
+    impl Drop for Token<'_> {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, SeqCst);
+        }
+    }
+
+    impl<'a> Exclusion for &'a Others {
+        type Held = Token<'a>;
+        fn acquire(&self) -> Result<Token<'a>, String> {
+            if self.busy.load(SeqCst) {
+                return Err("busy".into());
+            }
+            self.held.fetch_add(1, SeqCst);
+            Ok(Token(&self.held))
+        }
+        fn acquire_own(&self) -> Option<Token<'a>> {
+            self.own.fetch_add(1, SeqCst);
+            Some(Token(&self.own))
+        }
+    }
+
+    /// 其他行程正在變更設定時不可執行，也不可因此關閉閘門；執行期間持有、不論成敗都要釋放。
+    #[test]
+    fn operations_exclude_other_processes() {
+        let others = Others::default();
+        let gate = Gate::new(&others);
+        let held = || others.held.load(SeqCst);
+        let own = || others.own.load(SeqCst);
+
+        others.busy.store(true, SeqCst);
+        let refused = Err::<(), _>("busy".to_string());
+        assert_eq!(gate.run(|| panic!("不應該執行")), refused);
+        assert_eq!(gate.finish(|| panic!("不應該執行")), refused);
+        let local = gate.run_local(|| Ok((held(), own())));
+        assert_eq!(local, Ok((0, 1)), "偏好設定不受影響，但仍持有自己的鎖");
+        assert_eq!(own(), 0);
+
+        others.busy.store(false, SeqCst);
+        assert_eq!(gate.run(|| Ok((held(), own()))), Ok((1, 1)));
+        assert_eq!(held(), 0);
+        assert_eq!(gate.run(|| Err::<(), _>("x".into())), Err("x".into()));
+        assert_eq!(held(), 0);
+        assert_eq!(gate.finish(|| Ok(held())), Ok(1));
+        assert_eq!(held(), 0);
+    }
+
     /// 安裝的時限為零，仍要等其他操作做完。
-    fn close(gate: &Gate) -> Closing {
+    fn close(gate: &Gate<Alone>) -> Closing {
         gate.close(Duration::ZERO)
     }
 
     /// 同時進行的「讀出-修改-寫回」必須依序執行，否則後寫的會蓋掉先寫的變更。
     #[test]
     fn operations_are_serialized() {
-        let gate = Gate::new();
+        let gate = Gate::new(Alone);
         let value = AtomicU32::new(0);
         thread::scope(|s| {
             for _ in 0..8 {
@@ -181,9 +303,9 @@ mod tests {
 
     /// 在操作 `result` 進行途中呼叫 `closing`；回傳它的結果，以及它返回時操作是否已經完成。
     fn close_during<T: Send>(
-        gate: &Gate,
+        gate: &Gate<Alone>,
         result: Result<(), String>,
-        closing: impl FnOnce(&Gate) -> T + Send,
+        closing: impl FnOnce(&Gate<Alone>) -> T + Send,
     ) -> (T, bool) {
         let done = AtomicBool::new(false);
         let (started, wait_started) = channel();
@@ -203,13 +325,13 @@ mod tests {
         })
     }
 
-    fn refuses_new_operations(gate: &Gate) -> bool {
+    fn refuses_new_operations(gate: &Gate<Alone>) -> bool {
         gate.run(|| Ok(())) == Err(tr("err.closing"))
     }
 
     #[test]
     fn closing_waits_for_the_running_operation_and_refuses_new_ones() {
-        let gate = Gate::new();
+        let gate = Gate::new(Alone);
         assert_eq!(close_during(&gate, Ok(()), close), (Closing::Closed, true));
         assert!(refuses_new_operations(&gate));
         assert!(gate.finish(|| Ok(())).is_err(), "結束途中不可再安裝更新");
@@ -218,7 +340,7 @@ mod tests {
 
     #[test]
     fn a_failure_while_waiting_keeps_the_app_open() {
-        let gate = Gate::new();
+        let gate = Gate::new(Alone);
         let failed = close_during(&gate, Err("boom".into()), close);
         assert_eq!(failed, (Closing::Failed, true));
         assert!(!refuses_new_operations(&gate));
@@ -232,7 +354,7 @@ mod tests {
     /// 安裝更新卡住時，「結束」不可永遠等下去；離開前的最後一次等待也要略過。
     #[test]
     fn closing_does_not_wait_forever_for_an_installation() {
-        let gate = Gate::new();
+        let gate = Gate::new(Alone);
         let (started, wait_started) = channel();
         let (release, wait_release) = channel::<()>();
         thread::scope(|s| {
@@ -254,7 +376,7 @@ mod tests {
 
     #[test]
     fn bounded_closing_gives_up_at_the_limit() {
-        let gate = Gate::new();
+        let gate = Gate::new(Alone);
         let gave_up = close_during(&gate, Ok(()), |g| g.close_within(STEP));
         assert_eq!(gave_up, (false, false));
         assert!(!refuses_new_operations(&gate));
@@ -266,7 +388,7 @@ mod tests {
 
     #[test]
     fn the_final_operation_closes_only_on_success() {
-        let gate = Gate::new();
+        let gate = Gate::new(Alone);
         assert_eq!(gate.finish(|| Err::<(), _>("x".into())), Err("x".into()));
         assert!(!refuses_new_operations(&gate));
         assert_eq!(gate.finish(|| Ok(7)), Ok(7));
@@ -276,7 +398,7 @@ mod tests {
     /// 安裝更新要等切換做完才開始；切換失敗就不安裝，否則使用者會看不到錯誤。
     #[test]
     fn the_final_operation_waits_and_is_skipped_after_a_failure() {
-        let gate = Gate::new();
+        let gate = Gate::new(Alone);
         let failed = close_during(&gate, Err("boom".into()), |g| {
             g.finish(|| -> Result<(), String> { panic!("不應該執行") })
         });
