@@ -46,6 +46,8 @@ mod windll;
 #[cfg(windows)]
 mod winexetrust;
 #[cfg(windows)]
+mod winimpersonate;
+#[cfg(windows)]
 mod wininstall;
 #[cfg(windows)]
 mod winlaunch;
@@ -56,7 +58,13 @@ mod winreg;
 #[cfg(windows)]
 mod winservice;
 #[cfg(windows)]
+mod winuninstall;
+#[cfg(windows)]
 mod winupdate;
+#[cfg(windows)]
+mod winwebdata;
+#[cfg(windows)]
+mod winwebview;
 
 pub const CONFIG_NAME: &str = "RustDesk2.toml";
 
@@ -488,6 +496,34 @@ pub fn elevation() -> Elevation {
 pub fn refuse_unsafe_install(download_page: &str) {
     #[cfg(windows)]
     wininstall::enforce(download_page);
+}
+
+/// Windows：由解除安裝程式以 `--remove-data` 執行時，移除 WebView2 留下的資料夾並回傳結束碼
+/// （見 `winuninstall`）；其他情況回傳 `None`，照常啟動。`args` 是不含程式名稱的命令列。
+pub fn remove_data_if_asked(args: impl Iterator<Item = std::ffi::OsString>) -> Option<i32> {
+    #[cfg(windows)]
+    {
+        winuninstall::run(args)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = args;
+        None
+    }
+}
+
+/// Windows：以系統管理員權限執行時，指定只有系統管理員能更改的全機版 WebView2 與使用者資料夾；
+/// 沒有可以安全使用的版本或資料夾時，說明原因並結束程式（見 `winwebview`）。必須在建立視窗之前呼叫。
+/// 回傳建立視窗時要指定的使用者資料夾，`None` 代表使用預設的位置。
+pub fn secure_webview() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        winwebview::enforce()
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
 }
 
 /// RustDesk 在 Windows 的實際安裝路徑：優先讀服務登錄的 ImagePath（使用者可能裝在 D: 等非預設位置）。
@@ -1504,6 +1540,24 @@ const FOLDERID_SYSTEM: Guid = Guid(
     [0xb7, 0x44, 0x2e, 0xb1, 0xae, 0x51, 0x98, 0xb7],
 );
 
+/// {3EB685DB-65F9-4CF6-A03A-E3EF65729F3D}（%APPDATA%）。位置由使用者的登錄（HKCU）決定。
+#[cfg(windows)]
+const FOLDERID_ROAMING_APP_DATA: Guid = Guid(
+    0x3eb685db,
+    0x65f9,
+    0x4cf6,
+    [0xa0, 0x3a, 0xe3, 0xef, 0x65, 0x72, 0x9f, 0x3d],
+);
+
+/// {F1B32785-6FBA-4FCF-9D55-7B8E7F157091}（%LOCALAPPDATA%）。位置由使用者的登錄（HKCU）決定。
+#[cfg(windows)]
+const FOLDERID_LOCAL_APP_DATA: Guid = Guid(
+    0xf1b32785,
+    0x6fba,
+    0x4fcf,
+    [0x9d, 0x55, 0x7b, 0x8e, 0x7f, 0x15, 0x70, 0x91],
+);
+
 /// 本程式會呼叫的 Windows 系統工具（白名單；不接受任意字串，避免組出任意路徑）。
 #[cfg(windows)]
 #[derive(Clone, Copy, Debug)]
@@ -1545,10 +1599,32 @@ fn system_command(tool: SystemTool) -> Result<Command, String> {
     Ok(command(system_tool(tool)?))
 }
 
-/// 以 SHGetKnownFolderPath 取得系統資料夾（來源是 HKLM 與系統設定，不是可被使用者
-/// 改寫的環境變數）。取不到或為空字串回傳錯誤，不退回環境變數。
+/// 以 SHGetKnownFolderPath 取得資料夾。系統資料夾的來源是 HKLM 與系統設定，不是可被使用者
+/// 改寫的環境變數；使用者自己的資料夾則仍由使用者決定。取不到或為空字串回傳錯誤，不退回環境變數。
 #[cfg(windows)]
 fn known_folder(id: &Guid) -> Result<PathBuf, String> {
+    query_known_folder(id, 0, std::ptr::null_mut())
+}
+
+/// 權杖所屬使用者的資料夾。位置由該使用者決定，可能指向任何地方，因此只查詢、不確認是否存在，
+/// 避免以本程式的權限存取它。
+#[cfg(windows)]
+fn known_folder_of(
+    id: &Guid,
+    token: &std::os::windows::io::OwnedHandle,
+) -> Result<PathBuf, String> {
+    use std::os::windows::io::AsRawHandle;
+    const KF_FLAG_DONT_VERIFY: u32 = 0x4000;
+    query_known_folder(id, KF_FLAG_DONT_VERIFY, token.as_raw_handle())
+}
+
+/// `token` 是 null（執行本程式的使用者）或有效的權杖。
+#[cfg(windows)]
+fn query_known_folder(
+    id: &Guid,
+    flags: u32,
+    token: std::os::windows::io::RawHandle,
+) -> Result<PathBuf, String> {
     use std::ffi::c_void;
     use std::os::windows::ffi::OsStringExt;
     #[link(name = "shell32")]
@@ -1567,8 +1643,9 @@ fn known_folder(id: &Guid) -> Result<PathBuf, String> {
     const MAX_PATH_CHARS: usize = 32_768;
 
     let mut p: *mut u16 = std::ptr::null_mut();
-    // SAFETY: id 指向有效的 GUID；成功或失敗都必須以 CoTaskMemFree 釋放 p（文件要求）。
-    let hr = unsafe { SHGetKnownFolderPath(id, 0, std::ptr::null_mut(), &mut p) };
+    // SAFETY: id 指向有效的 GUID；token 由兩個呼叫端保證是 null 或呼叫期間有效的權杖；
+    // 成功或失敗都必須以 CoTaskMemFree 釋放 p（文件要求）。
+    let hr = unsafe { SHGetKnownFolderPath(id, flags, token, &mut p) };
     let path = if hr >= 0 && !p.is_null() {
         // SAFETY: 成功時 p 是以 NUL 結尾的 UTF-16 字串；以 MAX_PATH_CHARS 為上限避免越界。
         let len = (0..MAX_PATH_CHARS)

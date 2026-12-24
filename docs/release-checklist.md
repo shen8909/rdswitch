@@ -66,19 +66,23 @@
 - 執行 `icacls "C:\Program Files" /grant *S-1-5-32-545:M /L`，讓一般使用者又可以更改連結本身，並讓程式保持執行（在執行這個指令之前啟動）：切換與更新都被拒絕，並指出 `C:\Program Files`。重新啟動程式則和收緊之前相同；改裝到實際位置後正常啟動。
 - 重新收緊連結並重新開機，改為讓一般使用者可以更改實際位置的 `rdswitch` 資料夾：預期說明那個資料夾有問題，請系統管理員修正，不提重新安裝與下載網址。
 
-### 1e. 沒有 WebView2 的電腦
+### 1e. 沒有 WebView2 或版本太舊的電腦
 
-只在可還原、能連上網路且沒有 WebView2 的虛擬機做（例如舊版 Windows 10）。
+只在可還原、能連上網路且沒有 WebView2 的虛擬機做（例如舊版 Windows 10）。掛鉤的判斷已用模擬的登錄測試；微軟的安裝程式與更新程式的實際行為只能在這裡確認。
 
 1. 手動執行安裝檔，安裝期間觀察 `C:\Program Files\rdswitch-webview2` 與 `%TEMP%`。
 2. 還原虛擬機，中斷網路後再執行一次安裝檔。
-3. 還原虛擬機，以一般權限執行微軟的 WebView2 安裝程式裝好個人版，中斷網路後再執行安裝檔。
+3. 還原虛擬機，以一般權限執行微軟的 WebView2 安裝程式裝好個人版，中斷網路後再執行安裝檔；接上網路再執行一次。
+4. 還原虛擬機，安裝 0.2.0 並裝好個人版 WebView2（移除全機版），中斷網路後以 `rdswitch_<版本>_x64-setup.exe /P /UPDATE /R` 模擬程式內更新；接上網路再執行一次。
+5. 還原虛擬機，停用 WebView2 的自動更新並安裝 150 以前的全機版，安裝 0.2.0。以步驟 4 的指令執行，先中斷網路，再接上網路。
 
 預期：
 
 - 步驟 1：`MicrosoftEdgeWebview2Setup.exe` 只出現在 `rdswitch-webview2`，不在 `%TEMP%`；安裝後該資料夾消失，程式正常啟動。
-- 步驟 2：顯示 WebView2 安裝失敗並中止，沒有安裝 rdswitch，也沒有留下 `rdswitch-webview2`。
-- 步驟 3：全機版裝不起來，但安裝繼續完成，程式正常啟動。
+- 步驟 2：訊息框說明需要的 WebView2 版本、目前的版本（none）、結束碼、處理方式與網址；按確定後安裝中止，沒有安裝 rdswitch，也沒有留下 `rdswitch-webview2`。
+- 步驟 3：中斷網路時與步驟 2 相同，不沿用個人版；接上網路後裝好全機版，程式正常啟動。
+- 步驟 4：中斷網路時同樣說明並中止，0.2.0 仍可啟動；接上網路後裝好全機版，更新完成並重新啟動。
+- 步驟 5：中斷網路時訊息框列出目前的舊版本，按確定後中止，0.2.0 仍可啟動；接上網路後微軟的更新程式更新 WebView2（仍然不足時再執行內嵌的安裝程式），等它結束才繼續，更新完成並重新啟動。若 WebView2 稍後才更新完成，安裝卻先中止，代表微軟的程式沒有等待，掛鉤要改成等候登錄的版本改變。
 
 ## 2. RustDesk 關閉與重啟（Windows，免安裝／無服務）
 
@@ -212,6 +216,46 @@ README 註明尚未在實體 Mac 上測試。
 4. 已安裝服務的 RustDesk：切換。預期顯示暫不支援的說明，不要求管理員密碼。
 5. 開啟「開機自動啟動」後登出再登入。預期程式自動啟動。
 6. 照第 5 節步驟 7 驗證「立即更新」，打包目標改為 `--bundles app`，安裝方式改為把產出的 `rdswitch.app` 放進「應用程式」。
+
+## 7. WebView2（Windows）
+
+CI 以系統管理員權限驗證 WebView2 的位置、使用者資料夾的權限與畫面能載入；完整的程式由使用者登入的桌面啟動要在這裡做。步驟 4、5 只在可還原的虛擬機做。
+
+1. 在一般的電腦（已有全機版 WebView2）啟動程式。
+2. 結束程式，執行 `setx WEBVIEW2_BROWSER_EXECUTABLE_FOLDER C:\none` 與 `setx WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS --remote-debugging-port=9222`，登出再登入後啟動程式。測完以 `reg delete HKCU\Environment /v <名稱>` 刪除這兩個變數。
+3. 結束程式，在系統管理員的命令提示字元執行 `reg add HKCU\Software\Policies\Microsoft\Edge\WebView2\BrowserExecutableFolder /v * /d C:\none` 後啟動程式。測完刪除這個機碼。
+4. 移除全機版 WebView2，以一般權限執行微軟的安裝程式裝好個人版，啟動程式；再依畫面說明以系統管理員身分執行安裝程式，重新啟動程式。
+5. 停用 WebView2 的自動更新並安裝 150 以前的全機版，啟動程式；再依畫面說明更新，重新啟動程式。
+6. 程式執行中，以一般權限的檔案總管開啟 `C:\Program Files\rdswitch-webview-data`；再啟動一次程式。
+7. 結束程式，在系統管理員的命令提示字元執行 `icacls "C:\Program Files\rdswitch-webview-data" /grant *S-1-5-32-545:M` 後啟動程式；再刪除整個資料夾，重新啟動程式。
+8. 重新安裝新版（不更新）並啟動一次。以一般權限的命令提示字元準備連結，再於程式執行中解除安裝，勾選刪除應用程式資料：
+
+   ```bat
+   mkdir C:\Users\Public\rdswitch-keep "%LOCALAPPDATA%\dev.rdswitch.app"
+   echo keep> C:\Users\Public\rdswitch-keep\keep.txt
+   mklink /J "%LOCALAPPDATA%\dev.rdswitch.app\link" C:\Users\Public\rdswitch-keep
+   ```
+
+9. 只在可還原的虛擬機做。重新安裝新版，在系統管理員的命令提示字元建立一般權限不能更改的資料夾，再以一般權限的命令提示字元把 `%LOCALAPPDATA%` 指向它，然後解除安裝並勾選刪除應用程式資料：
+
+   ```bat
+   rem 系統管理員
+   mkdir "C:\Program Files\rdswitch-keep\dev.rdswitch.app"
+   echo keep> "C:\Program Files\rdswitch-keep\dev.rdswitch.app\keep.txt"
+   rem 一般權限
+   reg add "HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders" /v "Local AppData" /t REG_EXPAND_SZ /d "C:\Program Files\rdswitch-keep" /f
+   ```
+
+   測完還原虛擬機。停用 UAC 並重新開機後，不更改登錄再做一次。
+
+預期：
+
+- 步驟 1 至 3：畫面正常。`app_*.log` 有「使用 WebView2」、`Program Files (x86)` 下的位置，與 `rdswitch-webview-data` 下以帳號 SID 命名的資料夾；該資料夾有 `EBWebView`，`%LOCALAPPDATA%\dev.rdswitch.app` 沒有新增或變更的檔案。步驟 2 另有兩筆忽略環境變數的警告，而且 9222 埠沒有開啟（`netstat -ano | findstr 9222`）。
+- 步驟 4、5：先說明原因、處理方式與下載網址，語言與設定相同，按確定後程式結束，日誌有一筆 `startup` 錯誤；照說明處理後正常啟動。若微軟的安裝程式無法更新既有的舊版，要改寫畫面與 README 的說明。
+- 步驟 6：檔案總管沒有權限開啟（不要按「繼續」，否則會加入自己的權限）；再次啟動時叫出既有的視窗，沒有錯誤訊息。
+- 步驟 7：先說明 `rdswitch-webview-data` 可以由非系統管理員更改並結束；刪除後正常啟動，profile 與設定都還在。
+- 步驟 8：重新安裝後正常啟動；解除安裝時詢問是否結束程式，之後沒有錯誤訊息；`rdswitch-webview-data` 與 `%LOCALAPPDATA%\dev.rdswitch.app` 消失，`C:\Users\Public\rdswitch-keep\keep.txt` 還在（測完刪除），`%APPDATA%\rdswitch` 的 profile 也還在。
+- 步驟 9：解除安裝完成，並說明有些資料無法移除；`keep.txt` 還在，日誌有 `uninstall` 錯誤。停用 UAC 時同樣有說明，`%LOCALAPPDATA%\dev.rdswitch.app` 保留。
 
 ## 收尾
 

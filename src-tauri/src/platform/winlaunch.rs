@@ -27,7 +27,7 @@ pub enum LaunchError {
     /// 找不到桌面 shell，沒有可用的一般權限權杖。
     NoDesktop,
     /// UAC 有分離權限，桌面 shell 卻握有管理員權限（例如檔案總管被另外以管理員啟動），
-    /// 用它的權杖等於替使用者提權。
+    /// 用它的權杖等於替使用者提權。一定要較低的權限時（見 `winimpersonate`），沒有權限分離也算。
     DesktopElevated,
     Os(io::Error),
 }
@@ -71,6 +71,11 @@ fn rights_of(token: &OwnedHandle) -> Result<DesktopRights, LaunchError> {
         winproc::token_is_elevated(token)?,
         winproc::token_elevation_type(token)?,
     )
+}
+
+/// 權杖是不是一般權限。沒有權限分離時桌面使用者本身就是管理員，也不是一般權限。
+pub fn has_normal_rights(token: &OwnedHandle) -> Result<bool, LaunchError> {
+    Ok(rights_of(token)? == DesktopRights::Normal)
 }
 
 /// 以桌面使用者的權限啟動 `exe`（必須是絕對路徑）。
