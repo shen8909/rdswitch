@@ -15,7 +15,7 @@ mod sink;
 pub use hidden::{message as hide_message, secret};
 #[cfg(test)]
 pub use record::sanitize;
-pub use record::{Level, Outcome};
+pub use record::{Actor, Level, Outcome};
 
 use crate::platform::{self, securefs};
 use sink::{Clock, LineSink, RotatingSink};
@@ -33,8 +33,8 @@ pub trait AppLog {
 pub trait AuditLog {
     fn audit(&self, action: &str, target: &str, result: Outcome);
 
-    /// 以指定帳號記錄：事後補記時，執行本程式的未必是當初操作的人。
-    fn audit_as(&self, account: &str, action: &str, target: &str, result: Outcome);
+    /// 以指定的人記錄：事後補記時，執行本程式的未必是當初操作的人。
+    fn audit_as(&self, actor: &Actor, action: &str, target: &str, result: Outcome);
 
     /// 讓已寫出的紀錄落盤；行程即將結束或重啟時呼叫。
     fn sync(&self);
@@ -48,8 +48,8 @@ impl AuditLog for Global {
         audit(action, target, result);
     }
 
-    fn audit_as(&self, account: &str, action: &str, target: &str, result: Outcome) {
-        with_logger(|l| l.audit_as(account, action, target, result));
+    fn audit_as(&self, actor: &Actor, action: &str, target: &str, result: Outcome) {
+        with_logger(|l| l.audit_as(actor, action, target, result));
     }
 
     fn sync(&self) {
@@ -66,7 +66,7 @@ pub struct Logger {
     /// 沒有在任何操作範圍內時使用的 correlation ID（代表本次執行）。
     session: String,
     /// 寫進操作紀錄的作業系統帳號。
-    account: String,
+    actor: Actor,
     /// 持有期間日誌資料夾無法被改名或替換。
     _dir: Option<securefs::SecureDir>,
 }
@@ -111,14 +111,14 @@ impl AppLog for Logger {
 
 impl AuditLog for Logger {
     fn audit(&self, action: &str, target: &str, result: Outcome) {
-        self.audit_as(&self.account, action, target, result);
+        self.audit_as(&self.actor, action, target, result);
     }
 
-    fn audit_as(&self, account: &str, action: &str, target: &str, result: Outcome) {
+    fn audit_as(&self, actor: &Actor, action: &str, target: &str, result: Outcome) {
         let line = record::audit_line(
             (self.clock)(),
             &self.correlation_id(),
-            account,
+            actor,
             action,
             target,
             result,
@@ -158,7 +158,7 @@ impl Logger {
             level: Level::Error,
             clock: SystemTime::now,
             session: new_correlation_id(),
-            account: String::new(),
+            actor: Actor::default(),
             _dir: None,
         }
     }
@@ -180,7 +180,7 @@ impl Logger {
             level: cfg.level,
             clock,
             session: new_correlation_id(),
-            account: platform::account_label(),
+            actor: current_actor(),
             _dir: Some(guard),
         };
         if let Some(e) = config_error {
@@ -262,6 +262,14 @@ pub fn audit(action: &str, target: &str, result: Outcome) {
         STARTED.with(|s| *s.borrow_mut() = started);
     }
     with_logger(|l| l.audit(action, target, result));
+}
+
+/// 正在執行本程式的人。
+pub fn current_actor() -> Actor {
+    Actor {
+        account: platform::account_label(),
+        session_account: platform::session_account_label(),
+    }
 }
 
 /// 本執行緒目前範圍的 correlation ID。
@@ -401,7 +409,10 @@ mod tests {
             level: Level::Info,
             clock: || UNIX_EPOCH,
             session: "session".into(),
-            account: "PC\\tester".into(),
+            actor: Actor {
+                account: "PC\\tester".into(),
+                session_account: Some("PC\\signed-in".into()),
+            },
             _dir: None,
         }
     }
@@ -425,6 +436,10 @@ mod tests {
             "profile.create"
         );
         assert_eq!(field(&audit.0.lock().unwrap()[0], "account"), "PC\\tester");
+        assert_eq!(
+            field(&audit.0.lock().unwrap()[0], "session_account"),
+            "PC\\signed-in"
+        );
     }
 
     #[test]
@@ -463,12 +478,17 @@ mod tests {
     }
 
     #[test]
-    fn a_record_can_name_another_account() {
+    fn a_record_can_name_another_actor() {
         let audit = Memory::default();
         let l = logger(NullSink, audit.clone());
-        l.audit_as("PC\\other", "a", "t", Outcome::Unknown);
+        let other = Actor {
+            account: "PC\\other".into(),
+            session_account: Some("PC\\other-signed-in".into()),
+        };
+        l.audit_as(&other, "a", "t", Outcome::Unknown);
         let lines = audit.0.lock().unwrap();
         assert_eq!(field(&lines[0], "account"), "PC\\other");
+        assert_eq!(field(&lines[0], "session_account"), "PC\\other-signed-in");
         assert_eq!(field(&lines[0], "result"), "unknown");
     }
 

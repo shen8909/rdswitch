@@ -51,6 +51,7 @@ function fakeDom() {
       removeAttribute: (k) => delete node.attrs[k],
       getBoundingClientRect: () => ({ top: 0, bottom: 0, right: 0, left: 0 }),
       focus: () => (doc.activeElement = node),
+      scrollIntoView() {},
       closest: () => null,
       contains: (x) => (buttons ?? []).includes(x),
       children: new Map(),
@@ -259,6 +260,108 @@ test("切換失敗訊息或指令本身失敗都會解除停用", async () => {
   await broken.click(broken.button("b", "use"));
   assert.ok(!broken.$("groups").innerHTML.includes("aria-disabled"));
   assert.ok(broken.$("toast").textContent.includes("ipc"));
+});
+
+const REASON = "登入帳號與執行帳號不同<b>";
+const otherAccount = {
+  account_warning: REASON,
+  switch_blocked: true,
+  autostart_blocked: true,
+  current: "",
+  current_unknown: true,
+  profiles: [profile("Default", "", { builtin: true }), profile("b", "b.example:21116")],
+};
+
+test("帳號不同：說明原因、停用切換，按了也不會送出指令", async () => {
+  const app = await boot();
+  assert.equal(app.$("account-warn").hidden, true);
+  await app.setState(otherAccount);
+  assert.equal(app.$("account-warn").hidden, false);
+  assert.equal(app.$("account-warn").textContent, REASON);
+  assert.equal(app.$("account-warn").innerHTML, ""); // 不當成 HTML
+  assert.equal(app.$("groups").innerHTML.match(/data-act="use" aria-disabled="true"/g).length, 2);
+  assert.equal(app.$("apply-btn").disabled, true);
+  await app.click(app.button("b", "use"));
+  assert.equal(uses(app), 0);
+  assert.equal(app.$("toast").textContent, REASON);
+  assert.equal(app.$("toast").className, "toast err");
+  await app.setState();
+  assert.equal(app.$("account-warn").hidden, true);
+  assert.equal(app.$("apply-btn").disabled, false);
+  assert.ok(!app.$("groups").innerHTML.includes("aria-disabled"));
+});
+
+test("清單的 HTML 標籤，屬性之間都有空白", async () => {
+  const app = await boot();
+  const lists = [app.$("groups").innerHTML];
+  await app.setState(otherAccount);
+  lists.push(app.$("groups").innerHTML);
+  for (const html of lists) {
+    const tags = html.match(/<[a-z][^>]*>/g);
+    assert.ok(tags.some((tag) => tag.includes('data-act="use"')));
+    // 引號結束後只能接空白、「/」或「>」；瀏覽器會容忍缺少的空白，但那不是有效的 HTML
+    for (const tag of tags) assert.match(tag, /^<[a-z][\w-]*(\s+[\w-]+(="[^"]*")?)*\s*\/?>$/, tag);
+  }
+});
+
+test("無法得知目前的設定時，不顯示成官方預設或自訂伺服器", async () => {
+  const app = await boot();
+  await app.setState(otherAccount);
+  const shown = app.$("cur-info").innerHTML;
+  assert.ok(shown.includes("無法得知"), shown);
+  assert.ok(!shown.includes("官方預設") && !shown.includes("自訂伺服器"), shown);
+  assert.ok(!app.$("groups").innerHTML.includes("使用中"));
+});
+
+test("帳號不同但 RustDesk 是系統服務：只停用開機自動啟動，已開啟的仍可關閉", async () => {
+  const app = await boot();
+  const service = { account_warning: REASON, switch_blocked: false, autostart_blocked: true };
+  await app.setState(service);
+  assert.equal(app.$("account-warn").hidden, false);
+  assert.equal(app.$("autostart").disabled, true);
+  assert.equal(app.$("autostart-blocked").hidden, false);
+  await app.click(app.button("b", "use"));
+  assert.equal(uses(app), 1);
+  await app.setState({ ...service, autostart: true });
+  assert.equal(app.$("autostart").disabled, false);
+  await app.setState();
+  assert.equal(app.$("autostart").disabled, false);
+  assert.equal(app.$("autostart-blocked").hidden, true);
+});
+
+test("變更開機自動啟動時停用核取方塊，完成後回到實際的狀態", async () => {
+  let finish;
+  const app = await boot({ set_autostart: () => new Promise((resolve, reject) => (finish = { resolve, reject })) });
+  const box = app.$("autostart");
+  const change = (checked) => {
+    box.checked = checked;
+    box.listeners.change({ target: box });
+  };
+  const requests = () => app.calls.filter(([c]) => c === "set_autostart").map(([, a]) => a.enabled);
+
+  change(true);
+  await flush();
+  assert.equal(box.disabled, true);
+  // 等待期間的更新還是舊狀態：不可重新啟用，也不可把使用者剛勾選的改回去
+  await app.setState({ autostart: false });
+  assert.equal(box.disabled, true);
+  assert.equal(box.checked, true);
+  await app.setState({ autostart: true });
+  finish.resolve();
+  await flush();
+  assert.equal(box.disabled, false);
+  assert.equal(box.checked, true);
+  assert.deepEqual(requests(), [true]);
+
+  // 失敗：說明原因，並回到實際的狀態
+  change(false);
+  await flush();
+  finish.reject(new Error("denied"));
+  await flush();
+  assert.equal(box.disabled, false);
+  assert.equal(box.checked, true);
+  assert.ok(app.$("set-err").textContent.includes("denied"));
+  assert.equal(app.$("set-err").hidden, false);
 });
 
 /** 開啟指定列的「更多」選單並按下其中一項。 */

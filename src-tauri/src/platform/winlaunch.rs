@@ -78,7 +78,8 @@ pub fn launch_as_desktop_user(exe: &Path, args: &[&str]) -> Result<(), LaunchErr
     launch_with_token_of(&desktop_shell()?, exe, args)
 }
 
-fn desktop_shell() -> Result<Process, LaunchError> {
+/// 目前工作階段的桌面 shell（檔案總管）。
+pub fn desktop_shell() -> Result<Process, LaunchError> {
     let pid = shell_pid().ok_or(LaunchError::NoDesktop)?;
     let shell = Process::open(pid)?.ok_or(LaunchError::NoDesktop)?;
     let sessions = [pid, std::process::id()].map(winproc::session_of);
