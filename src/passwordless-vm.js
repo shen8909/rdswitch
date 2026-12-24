@@ -1,7 +1,7 @@
 // 伺服器切換服務（macOS）的 ViewModel：狀態、衍生資料與動作。
 // 不碰 DOM，也沒有顯示文字；畫面（passwordless.js）依這裡的代號查翻譯。
 //
-//   api：後端命令 { view, install, uninstall, change, enable }，都回傳 Promise
+//   api：後端命令 { view, install, uninstall, change, enable, offer }，都回傳 Promise
 //   onChange：狀態改變時呼叫，讓畫面重畫
 function createPasswordlessVm(api, onChange) {
   let view = null; // 後端回報的狀態；第一次讀取完成前是 null
@@ -9,6 +9,7 @@ function createPasswordlessVm(api, onChange) {
   let error = ""; // 後端的錯誤訊息（已翻譯）
   let done = null; // 剛完成的動作
   let asked = null; // 使用者想切換、但還沒有核准的伺服器名稱
+  let offered = false; // 這次是程式主動顯示的，不是使用者自己開啟
   const choice = new Map(); // 伺服器 ID -> 使用者改過、還沒套用的勾選
 
   const ready = () => view.status === "ready";
@@ -43,7 +44,7 @@ function createPasswordlessVm(api, onChange) {
 
   /** 畫面需要的全部資料。 */
   function snapshot() {
-    if (!view) return { loaded: false, busy, error, done, asked };
+    if (!view) return { loaded: false, busy, error, done, asked, offering: offered };
     const canInstall = view.service && view.packaged;
     let install = null;
     if (canInstall && view.status === "absent") install = "install";
@@ -62,6 +63,7 @@ function createPasswordlessVm(api, onChange) {
       noPackage: !view.packaged,
       install,
       installed: view.status !== "absent",
+      offering: offered && view.status === "absent", // 安裝之後就不再是「要不要安裝」
       canUninstall: view.status !== "absent" && view.packaged,
       rows: ready() || canInstall ? rows() : [],
       canApply: ready(),
@@ -116,6 +118,19 @@ function createPasswordlessVm(api, onChange) {
       error = "";
       done = null;
       asked = null;
+      offered = false;
+    },
+    /**
+     * 第一次開啟程式時，要不要主動顯示安裝畫面。條件與「只有一次」都由後端決定並記住。
+     * 失敗時不顯示：後端已經記錄原因，主畫面也一直有安裝的入口。
+     */
+    async offer() {
+      try {
+        offered = await api.offer();
+      } catch {
+        offered = false;
+      }
+      return offered;
     },
     /**
      * 切換之前確認。伺服器還沒有核准時標示它並回傳 true；其他問題由後端說明。

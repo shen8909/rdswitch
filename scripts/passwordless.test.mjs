@@ -38,7 +38,7 @@ const absent = (over) => ({
 const installed = (over) => absent({ enabled: true, status: "ready", keeps_list: true, servers: [approved(DEFAULT), approved(A), B], ...over });
 
 /** ViewModel 與假後端。`fail` 是下一個命令的錯誤，`after` 是命令執行後的狀態。 */
-async function model(view, { fail, after, reset = false } = {}) {
+async function model(view, { fail, after, reset = false, offer = false } = {}) {
   const calls = [];
   const command = (name, result) =>
     async (...args) => {
@@ -55,6 +55,7 @@ async function model(view, { fail, after, reset = false } = {}) {
       uninstall: command("uninstall"),
       change: command("change"),
       enable: command("enable"),
+      offer: command("offer", offer),
     },
     () => busy.push(m?.snapshot().busy),
   );
@@ -166,6 +167,30 @@ test("四個欄位全部交給畫面，並標出與已核准版本不同的", as
   assert.equal(changed.changed, true);
 });
 
+test("主動顯示時不多勾選也不自動安裝；安裝或關閉之後恢復一般的畫面", async () => {
+  const { m, calls, rows } = await model(absent(), { offer: true });
+  assert.equal(m.snapshot().offering, false);
+  assert.equal(await m.offer(), true);
+  assert.equal(m.snapshot().offering, true);
+  assert.deepEqual(rows(), [["d0", true, true], ["a0", false, false], ["b0", false, false]]);
+  assert.deepEqual(calls, [["offer"]]);
+  m.reset();
+  assert.equal(m.snapshot().offering, false);
+
+  const done = await model(absent(), { offer: true, after: installed() });
+  await done.m.offer();
+  await done.m.install();
+  assert.equal(done.m.snapshot().offering, false);
+  assert.equal(done.m.snapshot().done, "install");
+});
+
+test("後端說不必或無法判斷時不主動顯示", async () => {
+  assert.equal(await (await model(absent())).m.offer(), false);
+  const broken = await model(absent(), { offer: true, fail: "settings.json" });
+  assert.equal(await broken.m.offer(), false);
+  assert.equal(broken.m.snapshot().offering, false);
+});
+
 // ---------- 畫面 ----------
 
 function fakeEl() {
@@ -199,7 +224,7 @@ function fakeEl() {
   });
 }
 
-async function boot(view, over = {}, commands = {}) {
+async function boot(view, over = {}, commands = {}, visibilityState = "hidden") {
   const els = new Map();
   const $ = (id) => {
     if (!els.has(id)) els.set(id, fakeEl());
@@ -220,11 +245,14 @@ async function boot(view, over = {}, commands = {}) {
     }),
     check_servers: () => [],
     get_passwordless: () => view,
+    offer_passwordless: () => false,
     ...commands,
   };
+  const listeners = {};
+  const document = { documentElement: {}, body: {}, getElementById: $, querySelectorAll: () => [], addEventListener: (type, fn) => (listeners[type] = fn), visibilityState };
   const ctx = {
     navigator: { language: "zh-TW" },
-    document: { documentElement: {}, body: {}, getElementById: $, querySelectorAll: () => [], addEventListener() {}, visibilityState: "hidden" },
+    document,
     setInterval: () => 0,
     setTimeout: () => 0,
     clearTimeout() {},
@@ -252,7 +280,12 @@ async function boot(view, over = {}, commands = {}) {
     $(id).listeners.click({ target: $(id) });
     await settle();
   };
-  return { $, sent, use, click };
+  const show = async () => {
+    document.visibilityState = "visible";
+    listeners.visibilitychange();
+    await settle();
+  };
+  return { $, sent, use, click, show };
 }
 
 test("設定列只在 macOS 顯示，警告上的按鈕直接開啟對話框", async () => {
@@ -268,6 +301,49 @@ test("設定列只在 macOS 顯示，警告上的按鈕直接開啟對話框", a
   assert.equal(app.$("pwl-apply").hidden, true);
   assert.equal(app.$("pwl-uninstall").hidden, true);
   assert.equal(app.$("pwl-enable-row").hidden, true);
+});
+
+test("第一次開啟時主動顯示安裝畫面，可以按「稍後」；不會自己安裝", async () => {
+  const over = { service_unsupported: true, passwordless: false };
+  const app = await boot(absent(), over, { offer_passwordless: () => true }, "visible");
+  assert.equal(app.$("pwl").open, true);
+  assert.equal(app.$("pwl-about").open, true, "要先看到內容與風險");
+  assert.equal(app.$("pwl-close").textContent, "稍後");
+  assert.match(app.$("pwl-message").innerHTML, /「稍後」.*「設定 → 伺服器切換服務」/);
+  assert.deepEqual(app.sent(), [["offer_passwordless", undefined]], "只詢問，不安裝");
+
+  await app.click("pwl-close");
+  assert.equal(app.$("pwl").open, false);
+  assert.equal(app.$("service-warn").hidden, false, "主畫面仍有安裝的入口");
+  await app.show();
+  assert.equal(app.$("pwl").open, false, "同一次執行不再跳出");
+  app.$("service-setup").onclick();
+  await settle();
+  assert.equal(app.$("pwl").open, true);
+  assert.equal(app.$("pwl-close").textContent, "關閉");
+  assert.equal(app.$("pwl-message").innerHTML, "");
+  assert.equal(app.sent().length, 1);
+});
+
+test("視窗還沒顯示時先不問；後端說不必時不顯示", async () => {
+  const app = await boot(absent(), {}, { offer_passwordless: () => true });
+  assert.deepEqual(app.sent(), []);
+  assert.equal(app.$("pwl").open, false);
+  await app.show();
+  assert.equal(app.$("pwl").open, true);
+
+  const known = await boot(absent(), {}, {}, "visible");
+  assert.equal(known.sent().length, 1);
+  assert.equal(known.$("pwl").open, false);
+});
+
+test("其他平台不詢問，也不顯示安裝畫面", async () => {
+  for (const platform of ["windows", "linux"]) {
+    const app = await boot(absent(), { platform }, { offer_passwordless: () => true }, "visible");
+    await app.show();
+    assert.deepEqual(app.sent(), []);
+    assert.equal(app.$("pwl").open, false);
+  }
 });
 
 test("已核准的直接切換；還沒核准的先開啟對話框，不送出切換", async () => {

@@ -178,7 +178,22 @@ impl Passwordless<'_> {
             Some(&helper),
             "helper.prompt_uninstall",
         )?;
-        self.preference.set_enabled(false)
+        self.preference.set_enabled(false)?;
+        // 使用者自己移除的，下次開啟程式時不必再問要不要安裝
+        self.preference.set_offered()
+    }
+
+    /// 要不要主動顯示安裝畫面：RustDesk 裝成服務、可以安裝而還沒安裝，而且從來沒有顯示過。
+    /// 先記下來才回傳 true；記不下來時不顯示，否則每次開啟都會跳出來。
+    pub fn offer_install(&self) -> Result<bool, String> {
+        let wanted = !self.preference.offered()
+            && self.facts.service_installed()
+            && self.status() == Ok(Status::Absent)
+            && self.packaged().is_some();
+        if wanted {
+            self.preference.set_offered()?;
+        }
+        Ok(wanted)
     }
 
     /// 管理操作還沒開始就被擋下（另一個 rdswitch 正在變更設定）：每一項都記為失敗，
@@ -402,6 +417,7 @@ mod tests {
         packaged: Option<Vec<u8>>,
         trust: Option<AppTrust>,
         enabled: Cell<bool>,
+        offered: Cell<bool>,
         settings_broken: bool,
         switch: Result<Ran, SwitchError>,
         manage: Result<String, AdminError>,
@@ -423,6 +439,7 @@ mod tests {
             packaged: Some(b"v2".to_vec()),
             trust: Some(AppTrust::Official),
             enabled: Cell::new(false),
+            offered: Cell::new(false),
             settings_broken: false,
             switch: Ok(Ran {
                 stdout: format!("{OK}\n"),
@@ -507,6 +524,16 @@ mod tests {
                 return Err("settings.json".into());
             }
             self.enabled.set(on);
+            Ok(())
+        }
+        fn offered(&self) -> bool {
+            self.offered.get()
+        }
+        fn set_offered(&self) -> Result<(), String> {
+            if self.settings_broken {
+                return Err("settings.json".into());
+            }
+            self.offered.set(true);
             Ok(())
         }
     }
@@ -748,6 +775,58 @@ mod tests {
             ..mac()
         };
         assert_eq!(m.app().install(&[], &profiles()), Ok(true));
+    }
+
+    #[test]
+    fn installation_is_offered_once_and_changes_nothing() {
+        let m = mac();
+        assert_eq!(m.app().offer_install(), Ok(true));
+        assert_eq!(m.app().offer_install(), Ok(false), "只有第一次");
+        assert_eq!(m.operations(), []);
+        assert_eq!(m.audit(), Vec::<String>::new());
+        assert!(!m.enabled.get());
+    }
+
+    #[test]
+    fn installation_is_not_offered_when_it_is_pointless_or_cannot_be_remembered() {
+        for m in [
+            installed(&[]),
+            Mac {
+                service: false,
+                ..mac()
+            },
+            Mac {
+                packaged: None,
+                ..mac()
+            },
+            Mac {
+                user: None,
+                ..mac()
+            },
+            // 留有一部分或替別人安裝的：由主畫面的說明處理，不主動跳出
+            Mac {
+                rule: true,
+                ..mac()
+            },
+            Mac {
+                user: Uid::new(502),
+                ..installed(&[])
+            },
+        ] {
+            assert_eq!(m.app().offer_install(), Ok(false));
+            assert!(!m.offered.get(), "沒有顯示就不算顯示過");
+        }
+        let m = Mac {
+            settings_broken: true,
+            ..mac()
+        };
+        assert!(m.app().offer_install().is_err());
+        // 使用者自己解除安裝之後也不再問
+        let mut m = installed(&[]);
+        m.app().uninstall().unwrap();
+        (m.helper, m.rule, m.list) = (None, false, Err(Code::NotInstalled));
+        assert_eq!(m.app().status(), Ok(Status::Absent));
+        assert_eq!(m.app().offer_install(), Ok(false));
     }
 
     #[test]

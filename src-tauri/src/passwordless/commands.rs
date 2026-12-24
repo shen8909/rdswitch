@@ -75,3 +75,9 @@ pub fn set_passwordless(app: AppHandle, enabled: bool) -> Result<(), String> {
     let set = || traced(|p| p.set_enabled(enabled));
     refreshed(&app, OPERATIONS.run_local(set))
 }
+
+/// 開啟程式時，要不要主動顯示安裝畫面；只有第一次會回傳 true。只記下已經顯示過，不安裝任何東西。
+#[tauri::command(async)]
+pub fn offer_passwordless() -> Result<bool, String> {
+    OPERATIONS.run_local(|| traced(|p| p.offer_install()))
+}

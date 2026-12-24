@@ -122,7 +122,9 @@ Windows 上切換免安裝／無服務的 RustDesk 時，本程式會以**桌面
 
 ## macOS 伺服器切換服務
 
-只用於 macOS，而且 RustDesk 安裝為系統服務時才需要；預設關閉，在「設定 → 免密碼切換」開啟。設計與取捨見 [ADR 0001](docs/adr/0001-macos-passwordless-helper.md)。
+只用於 macOS，而且 RustDesk 安裝為系統服務時才需要。安裝之後，切換到你核准過的伺服器時不再詢問密碼。設計與取捨見 [ADR 0001](docs/adr/0001-macos-passwordless-helper.md)。
+
+第一次開啟程式時，如果需要這個服務，會自動顯示一次安裝畫面。可以按「稍後」略過，之後在主畫面上方的說明或「設定 → 伺服器切換服務」都能安裝。沒有按下安裝並輸入管理員密碼之前，不會變更系統。
 
 **安裝時會做的事**（輸入一次管理員密碼）：
 
@@ -157,7 +159,7 @@ sudo rm -r "/Library/Application Support/rdswitch"
 | macOS | `~/Library/Application Support/rdswitch` |
 | Linux | `~/.config/rdswitch` |
 
-檔案：`profiles.json`、`favorites.json`、`settings.json`（語言、免密碼切換）、`backups/`。
+檔案：`profiles.json`、`favorites.json`、`settings.json`（語言、是否使用伺服器切換服務、是否顯示過它的安裝畫面）、`backups/`。
 
 ### 日誌
 
@@ -277,8 +279,8 @@ src-tauri/windows-admin.manifest   Windows 以系統管理員執行
 
 ## 已知限制
 
-- 目前只在 Windows 驗證過。macOS／Linux 的設定路徑、`--option`、服務偵測，以及關閉與啟動 RustDesk 的方式都沒在實機測過；已安裝服務時切換需要 root；Linux 會在切換當下以 `pkexec` 跳出系統密碼視窗要求授權。這條路徑已實作，指令組裝有單元測試（含注入攻擊的案例），但密碼視窗本身尚未在實體 Linux 上試過。
-- [macOS 免密碼切換](#macos-免密碼切換)尚未在實體 Mac 試過；切換、還原與拒絕的流程有自動化測試（以模擬的服務執行）。實機步驟見 [docs/macos-helper-test.md](docs/macos-helper-test.md)。
+- 除了下一項提到的部分，目前只在 Windows 驗證過。macOS／Linux 的設定路徑、`--option`、服務偵測，以及關閉與啟動 RustDesk 的方式都沒在實機測過；已安裝服務時切換需要 root；Linux 會在切換當下以 `pkexec` 跳出系統密碼視窗要求授權。這條路徑已實作，指令組裝有單元測試（含注入攻擊的案例），但密碼視窗本身尚未在實體 Linux 上試過。
+- [macOS 伺服器切換服務](#macos-伺服器切換服務)在一台 Apple silicon Mac（macOS 27.3）確認過可以安裝與切換。第一次開啟時自動顯示的安裝畫面、切換失敗後的還原與解除安裝，還沒有在實體 Mac 試過，只有自動化測試（以模擬的服務執行）；重新開機後與多人同時登入時的行為、Intel Mac 也還沒有確認。實機步驟見 [docs/macos-helper-test.md](docs/macos-helper-test.md)。
 - macOS 更新時要求管理員授權的步驟尚未在實體 Mac 試過；其中由 root 執行的腳本有自動化測試（以一般權限執行）。
 - 「UAC 輸入另一個管理員帳號」的檢查以模擬的帳號做自動化測試，尚未以兩個真實帳號試過。Windows「系統管理員保護」的影響是依 Microsoft 文件判斷，也還沒有實際試過。
 - 安裝檔沒有程式碼簽章（Windows Authenticode／macOS 公證），作業系統會顯示安全警告。

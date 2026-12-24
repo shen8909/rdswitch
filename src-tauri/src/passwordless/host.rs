@@ -71,4 +71,7 @@ pub trait Preference {
     /// 是否使用伺服器切換服務。
     fn enabled(&self) -> bool;
     fn set_enabled(&self, on: bool) -> Result<(), String>;
+    /// 是否已經主動顯示過安裝畫面。
+    fn offered(&self) -> bool;
+    fn set_offered(&self) -> Result<(), String>;
 }

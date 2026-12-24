@@ -122,7 +122,9 @@ The app can check for a newer version and install it in place — no need to dow
 
 ## Server switching service on macOS
 
-Only for macOS, only when RustDesk is installed as a system service, and off by default. Turn it on in *Settings → Password-free switching*. The design and its trade-offs are in [ADR 0001](docs/adr/0001-macos-passwordless-helper.md) (in Chinese).
+Only for macOS, and only needed when RustDesk is installed as a system service. Once it is installed, switching to a server you approved no longer asks for a password. The design and its trade-offs are in [ADR 0001](docs/adr/0001-macos-passwordless-helper.md) (in Chinese).
+
+If the service is needed, the setup screen appears once by itself the first time you open the app. Choose *Later* to skip it; you can install the service at any time from the notice on the main screen or from *Settings → Server switching service*. Nothing on the system changes until you choose to install and enter an administrator password.
 
 **What installation does** (one administrator password):
 
@@ -157,7 +159,7 @@ Uninstalling from the app keeps the helper's own log in `/Library/Application Su
 | macOS | `~/Library/Application Support/rdswitch` |
 | Linux | `~/.config/rdswitch` |
 
-Files: `profiles.json`, `favorites.json`, `settings.json` (language, password-free switching), `backups/`.
+Files: `profiles.json`, `favorites.json`, `settings.json` (language, whether the server switching service is used and whether its setup screen has been shown), `backups/`.
 
 ### Logs
 
@@ -277,8 +279,8 @@ To add a language: add it to `Lang`/`ALL`/`TABLE` in `i18n.rs`, to `LANGS`/`DICT
 
 ## Known limitations
 
-- Only verified on Windows. The macOS/Linux config paths, `--option`, service detection and the way RustDesk is closed/started have not been tested on real machines. With an installed service, switching needs root; on Linux the app asks for it with a `pkexec` password dialog at switch time. That path is implemented and its command building is unit-tested (including injection attempts), but the dialog itself has not been tried on a real Linux machine.
-- [Password-free switching on macOS](#password-free-switching-on-macos) has not been tried on a real Mac yet. Its switching, restoring and refusal logic is covered by automated tests with simulated services; the steps for a real Mac are in [docs/macos-helper-test.md](docs/macos-helper-test.md) (in Chinese).
+- Apart from the next item, only verified on Windows. The macOS/Linux config paths, `--option`, service detection and the way RustDesk is closed/started have not been tested on real machines. With an installed service, switching needs root; on Linux the app asks for it with a `pkexec` password dialog at switch time. That path is implemented and its command building is unit-tested (including injection attempts), but the dialog itself has not been tried on a real Linux machine.
+- [The server switching service on macOS](#server-switching-service-on-macos) has been confirmed to install and to switch on one Apple silicon Mac (macOS 27.3). The setup screen that appears on first launch, restoring after a failed switch and uninstalling have not been tried on a real Mac yet, only in automated tests with simulated services. The behavior after a restart or with several users logged in at once, and Intel Macs, have not been checked either. The steps for a real Mac are in [docs/macos-helper-test.md](docs/macos-helper-test.md) (in Chinese).
 - The macOS update step that asks for an administrator has not been tried on a real Mac yet; its root script is covered by automated tests that run without administrator rights.
 - The check for a different administrator account in the UAC prompt is covered by automated tests with simulated accounts; it has not been tried with two real accounts yet. The effect of Windows Administrator protection is derived from Microsoft's documentation and has not been tried either.
 - Installers are not code-signed (Windows Authenticode / macOS notarization), so the OS will show a security warning.

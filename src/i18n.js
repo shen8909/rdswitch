@@ -133,6 +133,8 @@ const DICT = {
     "pwl.apply": "套用變更…",
     "pwl.uninstall": "解除安裝…",
     "pwl.close": "關閉",
+    "pwl.offer": "要現在安裝嗎？按「稍後」可以先略過，之後隨時能從主畫面的說明或「設定 → 伺服器切換服務」安裝。",
+    "pwl.later": "稍後",
   },
   en: {
     "app.add": "Add",
@@ -264,6 +266,8 @@ const DICT = {
     "pwl.apply": "Apply changes…",
     "pwl.uninstall": "Uninstall…",
     "pwl.close": "Close",
+    "pwl.offer": "Install it now? Choose “Later” to skip; you can install it at any time from the notice on the main screen or from “Settings → Server switching service”.",
+    "pwl.later": "Later",
   },
   "zh-CN": {
     "app.add": "新增",
@@ -395,6 +399,8 @@ const DICT = {
     "pwl.apply": "应用更改…",
     "pwl.uninstall": "卸载…",
     "pwl.close": "关闭",
+    "pwl.offer": "要现在安装吗？按“稍后”可以先跳过，之后随时能从主界面的说明或“设置 → 服务器切换服务”安装。",
+    "pwl.later": "稍后",
   },
   ja: {
     "app.add": "追加",
@@ -526,6 +532,8 @@ const DICT = {
     "pwl.apply": "変更を適用…",
     "pwl.uninstall": "アンインストール…",
     "pwl.close": "閉じる",
+    "pwl.offer": "今すぐインストールしますか？「あとで」を選ぶとスキップできます。後からメイン画面の案内、または「設定 → サーバー切り替えサービス」でいつでもインストールできます。",
+    "pwl.later": "あとで",
   },
 };
 

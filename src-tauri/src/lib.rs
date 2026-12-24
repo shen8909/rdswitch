@@ -838,7 +838,8 @@ pub fn run() {
             passwordless::commands::install_passwordless,
             passwordless::commands::uninstall_passwordless,
             passwordless::commands::change_approvals,
-            passwordless::commands::set_passwordless
+            passwordless::commands::set_passwordless,
+            passwordless::commands::offer_passwordless
         ])
         .on_window_event(|window, event| {
             // 關閉視窗 = 縮到系統匣；只有選單的「結束」才會真正離開

@@ -15,6 +15,8 @@ pub struct Settings {
     pub language: String,
     /// macOS：使用伺服器切換服務，以 root 小工具切換（見 `passwordless`）。預設關閉。
     pub passwordless: bool,
+    /// macOS：已經主動顯示過伺服器切換服務的安裝畫面，之後不再自動跳出。
+    pub passwordless_offered: bool,
 }
 
 impl Default for Settings {
@@ -22,6 +24,7 @@ impl Default for Settings {
         Settings {
             language: "auto".into(),
             passwordless: false,
+            passwordless_offered: false,
         }
     }
 }
@@ -113,7 +116,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// 免密碼切換預設關閉；舊版的設定檔沒有這一項，也視為關閉。
+    /// 伺服器切換服務預設關閉，也還沒顯示過安裝畫面；舊版的設定檔沒有這兩項，視為相同。
     #[test]
     fn passwordless_is_off_unless_turned_on_and_survives_other_changes() {
         let dir = tempfile::tempdir().unwrap();
@@ -122,14 +125,17 @@ mod tests {
             strict: false,
             nonce: &crate::backup::os_random_u64,
         };
-        assert!(!Settings::default().passwordless);
         fs::write(&path, r#"{"language": "ja"}"#).unwrap();
-        assert!(!load_from(&path).unwrap().passwordless);
+        for old in [Settings::default(), load_from(&path).unwrap()] {
+            assert!(!old.passwordless && !old.passwordless_offered);
+        }
         update_at(&path, |s| s.passwordless = true, &writer).unwrap();
+        update_at(&path, |s| s.passwordless_offered = true, &writer).unwrap();
         update_at(&path, |s| s.language = "en".into(), &writer).unwrap();
         let want = Settings {
             language: "en".into(),
             passwordless: true,
+            passwordless_offered: true,
         };
         assert_eq!(load_from(&path).unwrap(), want);
     }

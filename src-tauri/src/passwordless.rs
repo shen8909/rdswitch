@@ -27,7 +27,7 @@ use crate::settings;
 use host::Preference;
 use usecase::Passwordless;
 
-/// 「使用免密碼切換」的開關，存在 settings.json，預設關閉。
+/// 使用者的選擇，存在 settings.json：是否使用（預設關閉），以及是否已經主動顯示過安裝畫面。
 struct SavedPreference;
 
 impl Preference for SavedPreference {
@@ -38,6 +38,15 @@ impl Preference for SavedPreference {
 
     fn set_enabled(&self, on: bool) -> Result<(), String> {
         settings::update(|s| s.passwordless = on)
+    }
+
+    /// 設定檔損毀或讀不到時視為顯示過：那時也記不下來，會每次開啟都跳出來。
+    fn offered(&self) -> bool {
+        settings::load().map_or(true, |s| s.passwordless_offered)
+    }
+
+    fn set_offered(&self) -> Result<(), String> {
+        settings::update(|s| s.passwordless_offered = true)
     }
 }
 

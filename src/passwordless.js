@@ -47,6 +47,7 @@ function createPasswordlessView(api, notify) {
     if (s.busy === "enable") return "";
     if (s.busy) return esc(t("pwl.waiting"));
     if (s.done) return esc(doneText(s));
+    if (s.offering) return s.error ? "" : esc(t("pwl.offer"));
     const asked = (s.rows || []).find((r) => r.asked);
     if (!asked) return "";
     const text = asked.changed ? t("pwl.asked_changed") : t("pwl.asked");
@@ -114,6 +115,7 @@ function createPasswordlessView(api, notify) {
     $("pwl-apply").disabled = !!s.busy || !s.changed;
     $("pwl-uninstall").hidden = !s.canUninstall;
     $("pwl-uninstall").disabled = !!s.busy;
+    setText($("pwl-close"), s.offering ? t("pwl.later") : t("pwl.close"));
     if (!s.busy) finish(s);
   }
 
@@ -170,6 +172,10 @@ function createPasswordlessView(api, notify) {
 
   return {
     open,
+    /** 第一次開啟程式時主動顯示一次安裝畫面；安裝仍要由使用者按下按鈕並授權。 */
+    async offer() {
+      if (await vm.offer()) open();
+    },
     /** 切換到還沒有核准的伺服器時，開啟對話框請使用者先核准，並回傳 true。 */
     async askFirst(name) {
       if (!(await vm.needsApproval(name))) return false;

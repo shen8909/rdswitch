@@ -322,6 +322,7 @@ async function load() {
   applyStaticI18n();
   render();
   checkAll(false); // 只檢查還沒有結果的（新增的伺服器）；不阻塞畫面
+  offerSetup();
 }
 
 // ---------- 更多選單 ----------
@@ -545,11 +546,22 @@ const passwordless = createPasswordlessView(
     uninstall: () => invoke("uninstall_passwordless"),
     change: (approve, revoke) => invoke("change_approvals", { approve, revoke }),
     enable: (enabled) => invoke("set_passwordless", { enabled }),
+    offer: () => invoke("offer_passwordless"),
   },
   toast,
 );
 $("open-pwl").onclick = passwordless.open;
 $("service-setup").onclick = passwordless.open;
+
+// 每次執行只問後端一次要不要主動顯示安裝畫面。開機自動啟動時視窗是隱藏的，等到顯示才問，
+// 否則「只有一次」會用在沒有人看到的時候
+let offerPending = true;
+function offerSetup() {
+  if (!offerPending || state.platform !== "macos" || document.visibilityState !== "visible") return;
+  offerPending = false;
+  passwordless.offer();
+}
+document.addEventListener("visibilitychange", offerSetup);
 
 // ---------- 狀態重新檢查：手動、視窗取得焦點、視窗可見時每 30 秒 ----------
 $("recheck").onclick = () => checkAll(true);
