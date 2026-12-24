@@ -10,6 +10,7 @@ use crate::atomicfile::AtomicWriter;
 use crate::backup;
 use crate::i18n::{path_error, tr, trf};
 use crate::logging;
+use crate::passwordless;
 use crate::platform::{self, CONFIG_NAME};
 use crate::switch::{self, OptionStore, ReadError};
 use crate::tomledit::{self, Change};
@@ -348,11 +349,13 @@ pub fn current(account: Status) -> Option<Profile> {
             }
         }
     }
-    own_config(account, || {
-        fs::read_to_string(user_config())
-            .map(|t| config_in(&t))
-            .unwrap_or_default()
-    })
+    own_config(account, || user_config_now().unwrap_or_default())
+}
+
+/// 使用者設定檔目前的四個欄位；讀不到時為 `None`。
+fn user_config_now() -> Option<Profile> {
+    let text = fs::read_to_string(user_config()).ok()?;
+    Some(config_in(&text))
 }
 
 /// 目前的設定要從哪裡得知。
@@ -446,8 +449,13 @@ fn write_backup(tag: &str, data: &[u8]) -> Result<(), String> {
 
 pub fn apply(p: &Profile) -> Result<(), String> {
     validate_fields(p)?; // 不信任 profiles.json 的內容
+    let service = platform::service_installed();
+    if service && passwordless::enabled() {
+        let synced = || user_config_now().is_some_and(|now| now.same_config(p));
+        return passwordless::switch_to(p, &synced);
+    }
     apply_by_installation(
-        platform::service_installed(),
+        service,
         platform::account_issue,
         ensure_service_ready,
         || apply_via_cli(p),

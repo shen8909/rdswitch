@@ -69,7 +69,7 @@ pub fn output(command: &mut Command, limit: Duration) -> Result<Output, RunError
 }
 
 /// 與 `output` 相同，並把 `input` 寫到標準輸入。
-#[cfg(any(test, all(unix, not(target_os = "macos"))))]
+#[cfg(any(test, unix))]
 pub fn output_with_input(
     command: &mut Command,
     input: Vec<u8>,
