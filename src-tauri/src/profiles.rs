@@ -5,9 +5,11 @@
 //!   （實測：檔案已改，服務仍連舊伺服器）。必須用 `rustdesk --option`（需系統管理員/root）通知它。
 //! - 免安裝/無服務：關閉 GUI -> 備份 -> 原子寫入設定檔 -> 重啟 GUI。
 
+use crate::account::{self, Issue, Status};
 use crate::atomicfile::AtomicWriter;
 use crate::backup;
 use crate::i18n::{path_error, tr, trf};
+use crate::logging;
 use crate::platform::{self, CONFIG_NAME};
 use crate::switch::{self, OptionStore, ReadError};
 use crate::tomledit::{self, Change};
@@ -44,15 +46,16 @@ impl Profile {
         std::array::from_fn(|i| (OPTION_KEYS[i], values[i].as_str()))
     }
 
-    /// 由選項值組成（沒有名稱）；任何一個讀不到就回傳 None，不拿部分結果充數。
-    fn from_options(get: impl Fn(&str) -> Option<String>) -> Option<Self> {
-        let [server, relay, api, key] = OPTION_KEYS.map(get);
-        Some(Self {
+    /// 由選項值組成（沒有名稱）；任何一個讀不到就回傳它的錯誤，不拿部分結果充數。
+    /// 第一個讀不到就停止：每一項都可能要等到逾時。
+    fn from_options<E>(get: impl Fn(&str) -> Result<String, E>) -> Result<Self, E> {
+        let [server, relay, api, key] = OPTION_KEYS;
+        Ok(Self {
             name: String::new(),
-            server: server?,
-            relay: relay?,
-            api: api?,
-            key: key?,
+            server: get(server)?,
+            relay: get(relay)?,
+            api: get(api)?,
+            key: get(key)?,
         })
     }
 
@@ -315,29 +318,91 @@ fn user_config() -> PathBuf {
     platform::user_config_dir().join(CONFIG_NAME)
 }
 
-/// 目前生效的四個欄位（沒有名稱）：已安裝服務且有權限時，向執行中的 RustDesk 詢問
+/// 目前生效的四個欄位（沒有名稱）：服務正在執行且有權限時，向執行中的 RustDesk 詢問
 /// （設定檔可能與記憶體不一致）；任何一欄問不到就整組改用設定檔，不混用兩種來源。
+/// 已安裝服務卻沒有執行（或無法確認）時回傳 `None`：服務的設定問不到，RustDesk 會改讀執行本程式的
+/// 帳號自己的設定，卻看不出來源不同；設定檔也不是服務使用的那一份。
 /// 只供顯示，不是切換與還原時的原值：RustDesk 被拒絕執行時這裡改用設定檔（原因已寫入日誌），
 /// 切換則由 `apply_via_cli` 直接回報錯誤。
-pub fn current() -> Profile {
-    if platform::service_installed() && platform::elevation().allows_admin_operations() {
+/// 只能看設定檔、而它屬於另一個帳號（或還沒查完）時回傳 `None`：不可把別人的設定顯示成登入者的。
+/// `account` 由呼叫端查詢一次後傳入。
+pub fn current(account: Status) -> Option<Profile> {
+    let source = config_source(
+        platform::service_installed() && platform::service_switch_supported(),
+        platform::service_running,
+        || platform::elevation().allows_admin_operations(),
+    );
+    if source == ConfigSource::Unavailable {
+        return None;
+    }
+    if source == ConfigSource::Service {
         // 四個欄位共用同一次檢查，並持有到全部問完
-        let asked = platform::rustdesk_exe()
-            .ok()
-            .and_then(|exe| Profile::from_options(|k| platform::rustdesk_get_option(&exe, k).ok()));
-        if let Some(p) = asked {
-            return p;
+        if let Ok(exe) = platform::rustdesk_exe() {
+            static UNREADABLE: logging::OnChange = logging::OnChange::new();
+            let asked = ask_running(|k| platform::rustdesk_get_option(&exe, k));
+            UNREADABLE.observe(asked.as_ref().err().cloned(), |reason| {
+                logging::warn("profiles", reason)
+            });
+            if let Ok(p) = asked {
+                return Some(p);
+            }
         }
     }
-    fs::read_to_string(user_config())
-        .map(|t| config_in(&t))
-        .unwrap_or_default()
+    own_config(account, || {
+        fs::read_to_string(user_config())
+            .map(|t| config_in(&t))
+            .unwrap_or_default()
+    })
+}
+
+/// 目前的設定要從哪裡得知。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ConfigSource {
+    /// 向執行中的服務詢問。
+    Service,
+    /// 使用者設定檔。
+    File,
+    Unavailable,
+}
+
+/// `service`：已安裝服務，而且平台支援查詢它（macOS 不支援，只能看設定檔）。
+fn config_source(
+    service: bool,
+    running: impl FnOnce() -> bool,
+    elevated: impl FnOnce() -> bool,
+) -> ConfigSource {
+    if !service {
+        ConfigSource::File
+    } else if !running() {
+        ConfigSource::Unavailable
+    } else if elevated() {
+        ConfigSource::Service
+    } else {
+        ConfigSource::File // 沒有權限詢問；切換時才會要求提升權限
+    }
+}
+
+/// 使用者設定檔屬於登入者本人時才讀取。
+fn own_config(account: Status, read: impl FnOnce() -> Profile) -> Option<Profile> {
+    account.is_own_account().then(read)
+}
+
+/// 向執行中的 RustDesk 詢問四個欄位。錯誤是寫入日誌用的說明，只含選項名稱與原因，不含任何值。
+fn ask_running(get: impl Fn(&str) -> Result<String, ReadError>) -> Result<Profile, String> {
+    Profile::from_options(|key| {
+        get(key).map_err(|e| {
+            format!("無法向 RustDesk 查詢目前的 {key}（{e:?}），畫面改為顯示設定檔的內容")
+        })
+    })
 }
 
 /// 設定檔內容中的四個欄位；沒有的選項視為官方預設（空字串）。
 fn config_in(text: &str) -> Profile {
     let opts = tomledit::get_options(text);
-    Profile::from_options(|k| Some(opts.get(k).cloned().unwrap_or_default())).unwrap_or_default()
+    let Ok(p) = Profile::from_options(|k| {
+        Ok::<_, std::convert::Infallible>(opts.get(k).cloned().unwrap_or_default())
+    });
+    p
 }
 
 /// 備份寫入器：備份資料夾位於使用者可寫的位置，以系統管理員/root 執行（或無法確定）時採嚴格檢查。
@@ -381,11 +446,40 @@ fn write_backup(tag: &str, data: &[u8]) -> Result<(), String> {
 
 pub fn apply(p: &Profile) -> Result<(), String> {
     validate_fields(p)?; // 不信任 profiles.json 的內容
-    if platform::service_installed() {
-        apply_via_cli(p)
-    } else {
-        apply_via_file(p)
+    apply_by_installation(
+        platform::service_installed(),
+        platform::account_issue,
+        ensure_service_ready,
+        || apply_via_cli(p),
+        || apply_via_file(p),
+    )
+}
+
+/// 服務模式能不能切換。平台不支援（macOS）時先說明那個原因，不論服務有沒有執行都一樣。
+fn ensure_service_ready() -> Result<(), String> {
+    platform::ensure_service_switch_supported()?;
+    platform::ensure_service_running()
+}
+
+/// 依安裝型態選擇切換方式。
+///
+/// 設定檔在執行本程式的帳號底下：不是登入者本人時，要在關閉 RustDesk 視窗與寫檔之前就拒絕。
+/// 服務模式不受影響：`--option` 透過管道交給以 SYSTEM 執行的 RustDesk，改的是整台電腦共用的
+/// 服務設定，與呼叫者是哪個帳號無關（執行檔與權限的檢查照舊）。這只在服務正在執行時成立，
+/// 所以備份與寫入之前要先通過 `service_ready`；不會改用設定檔，那對服務沒有作用。
+fn apply_by_installation(
+    service: bool,
+    issue: impl FnOnce() -> Option<Issue>,
+    service_ready: impl FnOnce() -> Result<(), String>,
+    via_cli: impl FnOnce() -> Result<(), String>,
+    via_file: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    if service {
+        service_ready()?;
+        return via_cli();
     }
+    account::ensure_same(issue(), "err.account_switch")?;
+    via_file()
 }
 
 /// 以 `rustdesk --option` 讀寫執行中服務的選項（需已提權）。
@@ -400,15 +494,15 @@ impl OptionStore for ServiceOptions<'_> {
         platform::rustdesk_get_option(self.exe, key)
     }
 
+    /// 每次寫入前都再確認：服務可能在切換途中停止，之後的寫入會進到錯的地方卻回報成功。
     fn set(&self, key: &str, value: &str) -> Result<(), String> {
+        platform::ensure_service_running()?;
         platform::rustdesk_set_option(self.exe, key, value)
     }
 }
 
 /// 已安裝服務：以 `rustdesk --option` 通知執行中的服務，讀回驗證，失敗時還原。
 fn apply_via_cli(p: &Profile) -> Result<(), String> {
-    // 平台不支援（macOS）時直接說明原因，不論目前是否已是管理員，都不以管理員權限執行 RustDesk
-    platform::ensure_service_switch_supported()?;
     let elevated = platform::elevation().allows_admin_operations();
     // 不是管理員時：Linux 可在切換當下跳出系統密碼視窗；Windows 則要求以管理員啟動
     if !elevated && !platform::can_elevate_on_demand() {
@@ -595,6 +689,89 @@ mod tests {
             server: server.into(),
             ..Default::default()
         }
+    }
+
+    /// 執行本程式的帳號不是登入者（或無法確認）：不可關閉視窗或寫檔，也不可回報成功。
+    #[test]
+    fn file_switch_is_refused_for_another_account() {
+        for issue in [Issue::Other, Issue::Unknown] {
+            let e = apply_by_installation(
+                false,
+                || Some(issue),
+                || panic!("沒有安裝服務，不必確認它是否執行"),
+                || panic!("沒有安裝服務，不可呼叫 --option"),
+                || panic!("不可動到另一個帳號的設定"),
+            )
+            .unwrap_err();
+            let expected = account::ensure_same(Some(issue), "err.account_switch").unwrap_err();
+            assert_eq!(e, expected);
+        }
+        // 同一個帳號照常切換，結果原樣傳回
+        let done = |result: Result<(), String>| {
+            apply_by_installation(
+                false,
+                || None,
+                || panic!("沒有安裝服務"),
+                || panic!("沒有安裝服務"),
+                || result,
+            )
+        };
+        assert_eq!(done(Ok(())), Ok(()));
+        assert_eq!(done(Err("disk full".into())), Err("disk full".into()));
+    }
+
+    /// 服務設定是整台電腦共用的，不受帳號影響。
+    #[test]
+    fn service_switch_does_not_depend_on_the_account() {
+        let r = apply_by_installation(
+            true,
+            || panic!("服務模式不需要查詢帳號"),
+            || Ok(()),
+            || Ok(()),
+            || panic!("已安裝服務，不可改設定檔"),
+        );
+        assert_eq!(r, Ok(()));
+    }
+
+    /// 服務沒有執行時 `--option` 會改到呼叫者自己的設定，讀回還相符：完全不可開始，
+    /// 也不可改用設定檔。
+    #[test]
+    fn service_switch_is_refused_unless_the_service_is_ready() {
+        let e = apply_by_installation(
+            true,
+            || panic!("服務模式不需要查詢帳號"),
+            || Err("not running".into()),
+            || panic!("服務沒有執行，不可呼叫 --option"),
+            || panic!("已安裝服務，不可改設定檔"),
+        );
+        assert_eq!(e, Err("not running".into()));
+    }
+
+    #[test]
+    fn stopped_service_has_no_current_config() {
+        use ConfigSource::{File, Service, Unavailable};
+        for elevated in [true, false] {
+            assert_eq!(config_source(true, || false, || elevated), Unavailable);
+            let unused = || panic!("沒有安裝服務，不必查詢");
+            assert_eq!(config_source(false, unused, || elevated), File);
+        }
+        assert_eq!(config_source(true, || true, || true), Service);
+        assert_eq!(config_source(true, || true, || false), File);
+    }
+
+    /// 另一個帳號的設定檔不可顯示成登入者目前的設定。
+    #[test]
+    fn config_of_another_account_is_not_shown_as_current() {
+        for account in [
+            Status::Pending,
+            Status::Known(Some(Issue::Other)),
+            Status::Known(Some(Issue::Unknown)),
+        ] {
+            assert_eq!(own_config(account, || panic!("不可讀取")), None);
+        }
+        let own = p("", "h:1");
+        let shown = own_config(Status::Known(None), || own.clone());
+        assert_eq!(shown, Some(own.clone()));
     }
 
     #[test]
@@ -937,9 +1114,33 @@ api-server = 'https://a.example.com'\nkey = 'K'\n";
         assert!(config_in("").same_config(&default_profile()));
         // 任何一欄讀不到就不採用部分結果
         for missing in OPTION_KEYS {
-            let get = |k: &str| (k != missing).then(String::new);
-            assert_eq!(Profile::from_options(get), None, "{missing}");
+            let get = |k: &str| (k != missing).then(String::new).ok_or(());
+            assert_eq!(Profile::from_options(get), Err(()), "{missing}");
         }
+    }
+
+    /// 查詢失敗的紀錄要說明是哪一項、什麼原因，但不可帶出已讀到的值。
+    #[test]
+    fn a_failed_query_names_the_option_and_never_a_value() {
+        for (failing, reason) in [
+            ("api-server", ReadError::TimedOut),
+            ("key", ReadError::Unreadable),
+        ] {
+            let e = ask_running(|k| {
+                if k == failing {
+                    Err(reason)
+                } else {
+                    Ok(format!("SECRET-{k}"))
+                }
+            })
+            .unwrap_err();
+            assert!(
+                e.contains(failing) && e.contains(&format!("{reason:?}")),
+                "{e}"
+            );
+            assert!(!e.contains("SECRET"), "{e}");
+        }
+        assert!(ask_running(|_| Ok("v".into())).is_ok());
     }
 
     #[test]
@@ -962,6 +1163,9 @@ mod e2e {
     fn switch_real_profile_and_restore() {
         let name = std::env::var("RDS_E2E_PROFILE").expect("set RDS_E2E_PROFILE");
         let target = find(&name).expect("profile");
+        let current = || {
+            super::current(platform::account_status()).expect("請以登入 Windows 的同一個帳號執行")
+        };
         let orig = Profile {
             name: "orig".into(),
             ..current()

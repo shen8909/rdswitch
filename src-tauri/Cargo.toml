@@ -54,6 +54,8 @@ toml = { version = "1.1.8", default-features = false, features = ["std", "parse"
 flexi_logger = { version = "=0.32.1", default-features = false, features = ["compress"] }
 # 日誌的 UTC 時間格式；flexi_logger 本身就依賴它
 jiff = "1"
+# 比較更新的版本新舊；更新外掛本來就依賴它。授權 MIT OR Apache-2.0。
+semver = "=1.0.28"
 
 [dev-dependencies]
 # 更新流程的整合測試需要 mock 應用程式
@@ -91,8 +93,10 @@ windows-sys = { version = "0.61.2", features = [
     "Win32_Security",
     "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_Environment",
+    "Win32_System_LibraryLoader",
     "Win32_System_Registry",
     "Win32_System_RemoteDesktop",
+    "Win32_System_Services",
     "Win32_System_Threading",
     "Win32_UI_WindowsAndMessaging",
 ] }

@@ -1,6 +1,10 @@
 //! 平台設定適配層：所有「作業系統不同」的知識都集中在這個檔案，
 //! 其餘模組不得自行判斷作業系統。
 
+use self::bounded::RunError;
+#[cfg(windows)]
+use crate::account::{self, Lookup, Relation};
+use crate::account::{Issue, Status};
 #[cfg(windows)]
 use crate::autostart::TaskStatus;
 use crate::elevate;
@@ -14,6 +18,9 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
+use service::ServiceState;
+
+mod bounded;
 // 除了讀取 /proc 的部分，所有平台都編譯以便測試；實際只在 Linux 使用
 #[cfg_attr(any(windows, target_os = "macos"), allow(dead_code))]
 mod linuxgui;
@@ -26,10 +33,17 @@ mod macupdate;
 #[cfg(unix)]
 mod rootstep;
 pub mod securefs;
+mod service;
+#[cfg(windows)]
+mod winaccount;
 #[cfg(windows)]
 mod winacl;
 #[cfg(windows)]
+mod windll;
+#[cfg(windows)]
 mod winexetrust;
+#[cfg(windows)]
+mod wininstall;
 #[cfg(windows)]
 mod winlaunch;
 #[cfg(windows)]
@@ -37,9 +51,18 @@ mod winproc;
 #[cfg(windows)]
 mod winreg;
 #[cfg(windows)]
+mod winservice;
+#[cfg(windows)]
 mod winupdate;
 
 pub const CONFIG_NAME: &str = "RustDesk2.toml";
+
+/// 作業系統內建工具（查詢行程、排程工作等）的時限。
+const TOOL_LIMIT: Duration = Duration::from_secs(10);
+/// 單次 `rustdesk --option` 的時限。正常不到一秒；留時間給剛開機、防毒軟體掃描等較慢的情況。
+const RUSTDESK_LIMIT: Duration = Duration::from_secs(15);
+/// 等待使用者在系統的密碼或授權視窗回應的時限。
+const AUTHORIZATION_LIMIT: Duration = Duration::from_secs(5 * 60);
 
 /// 建立子行程指令；Windows 下不彈出主控台視窗。路徑原樣傳遞，不經過有損的文字轉換，
 /// 確保執行的就是先前檢查過的那個檔案。
@@ -156,6 +179,74 @@ pub fn account_label() -> String {
     }
 }
 
+/// 操作紀錄用的「登入這個工作階段的帳號」（`DOMAIN\user`），可能與執行本程式的帳號不同。
+/// 查不到時為 `unknown`。其他平台不會以 UAC 換成另一個帳號，沒有這個欄位。
+pub fn session_account_label() -> Option<String> {
+    #[cfg(windows)]
+    {
+        Some(winaccount::session_account_name().unwrap_or_else(|_| "unknown".into()))
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+/// 執行本程式的帳號不是（或無法確認是）登入者時的原因。此時「每個帳號各自一份」的設定
+/// （`user_config_dir`、開機排程）屬於別人，不可代表登入者變更。
+///
+/// 執行操作前使用：會等待查詢完成，不可在主執行緒呼叫。畫面請用 `account_status`。
+/// 等到時限仍沒有結果就當成無法確認，讓使用者看到原因，也不會一直占住操作閘門。
+pub fn account_issue() -> Option<Issue> {
+    #[cfg(windows)]
+    {
+        ACCOUNT
+            .get(TOOL_LIMIT)
+            .unwrap_or_else(|| Relation::Unknown("the account lookup timed out".into()))
+            .issue(elevation().requires_strict_checks())
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+/// 同 `account_issue`，供畫面顯示：只稍微等待，還沒有結果時是 `Pending`，完成後由
+/// `watch_account` 通知。不可在主執行緒呼叫。
+pub fn account_status() -> Status {
+    #[cfg(windows)]
+    {
+        /// 平常不到一秒；網域控制站沒有回應時，視窗不可跟著等。
+        const LIMIT: Duration = Duration::from_secs(1);
+        ACCOUNT.get(LIMIT).map_or(Status::Pending, |r| {
+            Status::Known(r.issue(elevation().requires_strict_checks()))
+        })
+    }
+    #[cfg(not(windows))]
+    {
+        Status::Known(None)
+    }
+}
+
+/// 設定帳號的查詢結果晚到時的通知；在背景執行緒呼叫 `on_change`。
+#[allow(unused_variables)]
+pub fn watch_account(on_change: impl Fn() + Send + Sync + 'static) {
+    #[cfg(windows)]
+    ACCOUNT.on_change(on_change);
+}
+
+#[cfg(windows)]
+static ACCOUNT: std::sync::LazyLock<std::sync::Arc<Lookup>> = std::sync::LazyLock::new(|| {
+    Lookup::new(|| {
+        static PROBLEMS: crate::logging::OnChange = crate::logging::OnChange::new();
+        let relation: Relation = account::relation(&winaccount::CurrentSession);
+        PROBLEMS.observe(relation.log_message(), |m| {
+            crate::logging::warn("platform", m);
+        });
+        relation
+    })
+});
+
 /// 系統的顯示語言（語系字串，如 `zh-TW`、`ja-JP`、`en_US.UTF-8`）；偵測不到回傳空字串。
 pub fn system_locale() -> String {
     #[cfg(windows)]
@@ -183,10 +274,10 @@ pub fn system_locale() -> String {
     #[cfg(not(windows))]
     {
         #[cfg(target_os = "macos")]
-        if let Ok(o) = command("defaults")
-            .args(["read", "-g", "AppleLanguages"])
-            .output()
-        {
+        if let Ok(o) = bounded::output(
+            command("defaults").args(["read", "-g", "AppleLanguages"]),
+            TOOL_LIMIT,
+        ) {
             // 輸出形如 ( "zh-Hant-TW", "en-TW" )，取第一個引號內的字串
             let text = String::from_utf8_lossy(&o.stdout).to_string();
             if let Some(first) = text.split('"').nth(1) {
@@ -220,7 +311,10 @@ impl Elevation {
             Ok(true) => Self::Elevated,
             Ok(false) => Self::Standard,
             Err(e) => {
-                eprintln!("無法查詢本程式的權限狀態，改採較嚴格的處理：{e}");
+                crate::logging::warn(
+                    "platform",
+                    &format!("無法查詢本程式的權限狀態，改採較嚴格的處理：{e}"),
+                );
                 Self::Unknown
             }
         }
@@ -250,14 +344,34 @@ pub fn elevation() -> Elevation {
     }
 }
 
+/// Windows：本程式的安裝位置可能被非系統管理員更改時，說明原因並結束程式（見 `wininstall`）。
+/// 其他平台平常不以 root 執行，不檢查。`download_page`：說明中附上的下載網址，沒有時是空字串。
+#[cfg_attr(not(windows), allow(unused_variables))]
+pub fn refuse_unsafe_install(download_page: &str) {
+    #[cfg(windows)]
+    wininstall::enforce(download_page);
+}
+
 /// RustDesk 在 Windows 的實際安裝路徑：優先讀服務登錄的 ImagePath（使用者可能裝在 D: 等非預設位置）。
 /// 只負責尋找；安裝位置可能讓一般使用者寫入，執行前必須經過 `winexetrust::verify`。
 #[cfg(windows)]
 fn windows_rustdesk_exe() -> Option<PathBuf> {
-    let value =
-        winreg::hklm_string(r"SYSTEM\CurrentControlSet\Services\RustDesk", "ImagePath").ok()?;
+    let value = windows_service_image_path().ok()?;
     let p = PathBuf::from(exe_from_service_image_path(&value)?);
     p.exists().then_some(p)
+}
+
+/// RustDesk 服務登錄中的 ImagePath。
+#[cfg(windows)]
+fn windows_service_image_path() -> std::io::Result<String> {
+    winreg::hklm_string(r"SYSTEM\CurrentControlSet\Services\RustDesk", "ImagePath")
+}
+
+/// 由讀取 ImagePath 的結果判斷服務是否存在。只有「不存在」才算沒有安裝；讀不到時視為已安裝，
+/// 否則會改用只改設定檔的方式切換，對執行中的服務沒有作用。
+#[cfg(windows)]
+fn service_exists(image_path: std::io::Result<String>) -> bool {
+    !matches!(image_path, Err(e) if e.kind() == std::io::ErrorKind::NotFound)
 }
 
 /// 由服務的 ImagePath（如 `"C:\Program Files\RustDesk\RustDesk.exe" --service`）取出執行檔路徑。
@@ -469,7 +583,7 @@ fn ps_columns(columns: &[&str]) -> Result<String, String> {
     for column in columns {
         c.args(["-o", &format!("{column}=")]);
     }
-    let out = c.output().map_err(|e| e.to_string())?;
+    let out = bounded::output(&mut c, TOOL_LIMIT).map_err(|e| e.to_string())?;
     if !out.status.success() {
         return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
     }
@@ -492,10 +606,9 @@ fn gui_processes() -> Result<Vec<GuiProcess>, String> {
 /// 執行中、屬於目前使用者的 GUI 行程，含可用來重新啟動的執行檔。
 #[cfg(all(not(windows), not(target_os = "macos")))]
 fn gui_processes() -> Result<Vec<GuiProcess>, String> {
-    let out = command("pgrep")
-        .args(pgrep_args(UserIds::current()))
-        .output()
-        .map_err(|e| e.to_string())?;
+    let mut pgrep = command("pgrep");
+    pgrep.args(pgrep_args(UserIds::current()));
+    let out = bounded::output(&mut pgrep, TOOL_LIMIT).map_err(|e| e.to_string())?;
     // pgrep 找不到行程時結束碼為 1（stdout 為空），屬於正常；其他結束碼才是查詢失敗
     if !out.status.success() && out.status.code() != Some(1) {
         return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
@@ -570,10 +683,13 @@ fn request_gui_stop() -> Result<Vec<GuiProcess>, (Vec<GuiProcess>, String)> {
     if running.is_empty() {
         return Ok(vec![]);
     }
-    let status = command(OSASCRIPT)
-        .args(["-e", "tell application \"RustDesk\" to quit"])
-        .status()
-        .map_err(|e| (vec![], e.to_string()))?;
+    let mut quit = command(OSASCRIPT);
+    quit.args(["-e", "tell application \"RustDesk\" to quit"]);
+    // 逾時的時候關閉要求可能已經送達：視為已關閉，讓呼叫端重新開啟（已開啟時 `open` 不會重複開啟）
+    // 第一次會跳出「允許控制 RustDesk」的授權視窗，要留時間給使用者閱讀
+    let status = bounded::output(&mut quit, AUTHORIZATION_LIMIT)
+        .map_err(|e| (running.clone(), e.to_string()))?
+        .status;
     if !status.success() {
         return Err((vec![], format!("osascript {status}")));
     }
@@ -587,16 +703,13 @@ fn request_gui_stop() -> Result<Vec<GuiProcess>, (Vec<GuiProcess>, String)> {
     let mut stopped = vec![];
     for gui in running {
         let pid = &gui.pid;
-        let status = command("kill")
-            .arg(pid)
-            .status()
-            .map_err(|e| (stopped.clone(), e.to_string()))?;
+        let status = bounded::output(command("kill").arg(pid), TOOL_LIMIT)
+            .map_err(|e| (stopped.clone(), e.to_string()))?
+            .status;
         // kill 失敗時，若該行程其實已經不在了（查詢與關閉之間自行結束），視為成功
         let still_alive = || {
-            command("kill")
-                .args(["-0", pid])
-                .status()
-                .is_ok_and(|s| s.success())
+            bounded::output(command("kill").args(["-0", pid]), TOOL_LIMIT)
+                .is_ok_and(|o| o.status.success())
         };
         if !status.success() && still_alive() {
             return Err((stopped, format!("kill {pid}: {status}")));
@@ -664,10 +777,9 @@ pub fn start_gui(stopped: &[GuiProcess]) -> Result<(), String> {
 #[cfg(not(windows))]
 fn start_unix_gui(stopped: &[GuiProcess]) -> Result<(), String> {
     if cfg!(target_os = "macos") {
-        let status = command("open")
-            .args(["-a", "RustDesk"])
-            .status()
-            .map_err(|e| e.to_string())?;
+        let status = bounded::output(command("open").args(["-a", "RustDesk"]), TOOL_LIMIT)
+            .map_err(|e| e.to_string())?
+            .status;
         status
             .success()
             .then_some(())
@@ -724,12 +836,12 @@ fn locate_windows_rustdesk() -> Result<PathBuf, String> {
         .ok_or_else(|| tr("err.no_exe"))
 }
 
-/// 拒絕執行的說明：哪一層資料夾或檔案有問題、原因，以及使用者可以怎麼處理。
+/// 某個位置不可信的原因，用於畫面上的說明。
 #[cfg(windows)]
-fn unprotected_exe_message(u: &winexetrust::Untrusted) -> String {
+fn trust_reason(reason: &winexetrust::Reason) -> String {
     use winacl::Violation;
     use winexetrust::Reason;
-    let reason = match &u.reason {
+    match reason {
         Reason::NotLocalPath => tr("trust.not_local"),
         Reason::Redirected => tr("trust.redirected"),
         Reason::WrongType => tr("trust.wrong_type"),
@@ -739,38 +851,21 @@ fn unprotected_exe_message(u: &winexetrust::Untrusted) -> String {
         Reason::Acl(Violation::NoAcl) => tr("trust.no_acl"),
         Reason::Acl(Violation::UnknownEntry) => tr("trust.unknown_entry"),
         Reason::Unreadable(e) => trf("trust.unreadable", &[("err", &e.to_string())]),
-    };
+    }
+}
+
+/// 拒絕執行的說明：哪一層資料夾或檔案有問題、原因，以及使用者可以怎麼處理。
+#[cfg(windows)]
+fn unprotected_exe_message(u: &winexetrust::Untrusted) -> String {
+    let reason = trust_reason(&u.reason);
     trf(
         "err.unprotected_exe",
         &[("path", &u.path.display().to_string()), ("reason", &reason)],
     )
 }
 
-/// 把拒絕執行的原因寫入日誌。畫面每次更新都會重新檢查，同樣的原因只記一次，
-/// 才不會洗掉其他紀錄；通過檢查之後再次被拒絕會重新記錄。
 #[cfg(not(target_os = "macos"))]
-struct RefusalLog(std::sync::Mutex<Option<String>>);
-
-#[cfg(not(target_os = "macos"))]
-impl RefusalLog {
-    const fn new() -> Self {
-        Self(std::sync::Mutex::new(None))
-    }
-
-    /// `refusal`：這次檢查的結果，`None` 代表通過。
-    fn observe(&self, refusal: Option<String>, log: impl FnOnce(&str)) {
-        let mut last = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        if *last != refusal {
-            if let Some(reason) = &refusal {
-                log(reason);
-            }
-            *last = refusal;
-        }
-    }
-}
-
-#[cfg(not(target_os = "macos"))]
-static REFUSALS: RefusalLog = RefusalLog::new();
+static REFUSALS: crate::logging::OnChange = crate::logging::OnChange::new();
 
 #[cfg(not(target_os = "macos"))]
 fn log_refusal(reason: &str) {
@@ -861,14 +956,7 @@ fn unix_lstat(p: &std::path::Path) -> std::io::Result<trust::NodeFacts> {
 pub fn service_installed() -> bool {
     #[cfg(windows)]
     {
-        system_command(SystemTool::Reg)
-            .and_then(|mut c| {
-                c.args(["query", r"HKLM\SYSTEM\CurrentControlSet\Services\RustDesk"])
-                    .output()
-                    .map_err(|e| e.to_string())
-            })
-            .map(|o| o.status.success())
-            .unwrap_or(false)
+        service_exists(windows_service_image_path())
     }
     #[cfg(not(windows))]
     {
@@ -885,6 +973,58 @@ pub fn service_installed() -> bool {
             .any(|p| std::path::Path::new(p).exists())
         }
     }
+}
+
+/// Linux 查詢 RustDesk 服務狀態的指令，正在執行時輸出 `active`。使用固定的絕對路徑，不經過 PATH。
+fn linux_service_query() -> Option<[&'static str; 3]> {
+    ["/usr/bin/systemctl", "/bin/systemctl"]
+        .into_iter()
+        .find(|p| std::path::Path::new(p).is_file())
+        .map(|systemctl| [systemctl, "is-active", "rustdesk.service"])
+}
+
+/// 已安裝的 RustDesk 服務目前的狀態（為什麼需要確認見 `service` 模組）。
+fn service_state() -> ServiceState {
+    #[cfg(windows)]
+    {
+        bounded::call(TOOL_LIMIT, || winservice::state("RustDesk"))
+            .unwrap_or_else(|e| ServiceState::Unknown(e.to_string()))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        // 不支援切換服務型態的 RustDesk（見 `SERVICE_SWITCH_SUPPORTED`），沒有實作查詢
+        ServiceState::Unknown("not supported on macOS".into())
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let Some([systemctl, args @ ..]) = linux_service_query() else {
+            return ServiceState::Unknown("systemctl not found".into());
+        };
+        match bounded::output(command(systemctl).args(args), TOOL_LIMIT) {
+            Ok(o) => service::parse_is_active(
+                &String::from_utf8_lossy(&o.stdout),
+                &String::from_utf8_lossy(&o.stderr),
+            ),
+            Err(e) => ServiceState::Unknown(e.to_string()),
+        }
+    }
+}
+
+/// `--option` 讀寫的是不是執行中的服務；不確定時回傳 false。
+pub fn service_running() -> bool {
+    service_state() == ServiceState::Running
+}
+
+/// 服務沒有執行，或無法確認時，回傳可翻譯的錯誤。
+pub fn ensure_service_running() -> Result<(), String> {
+    service_state().ensure_running()
+}
+
+/// 必須在程式一開始、建立視窗之前呼叫：Windows 上此後只從系統資料夾尋找 DLL（見 windll.rs）。
+pub fn restrict_library_search() -> std::io::Result<()> {
+    #[cfg(windows)]
+    windll::restrict_search()?;
+    Ok(())
 }
 
 const NEED_ADMIN_MSG: &str = "privileges required";
@@ -920,11 +1060,9 @@ fn system_search_path() -> Result<std::ffi::OsString, String> {
 /// 透過 `rustdesk --option <key> <value>` 設定執行中的 RustDesk（空字串 = 清除）。
 pub fn rustdesk_set_option(exe: &RustdeskExe, key: &str, value: &str) -> Result<(), String> {
     let run_failed = |e: String| trf("err.run_rustdesk", &[("err", &e)]);
-    let out = rustdesk_command(exe)
-        .map_err(run_failed)?
-        .args(["--option", key, value])
-        .output()
-        .map_err(|e| run_failed(e.to_string()))?;
+    let mut set = rustdesk_command(exe).map_err(run_failed)?;
+    set.args(["--option", key, value]);
+    let out = bounded::output(&mut set, RUSTDESK_LIMIT).map_err(|e| run_failed(e.to_string()))?;
     let text = format!(
         "{}{}",
         String::from_utf8_lossy(&out.stdout),
@@ -995,16 +1133,24 @@ pub fn rustdesk_set_options_elevated(
     if !can_elevate_on_demand() {
         return Err(tr("err.need_admin"));
     }
+    let service_query = linux_service_query()
+        .ok_or_else(|| trf("err.service_unknown", &[("err", "systemctl not found")]))?;
     let script = elevate::build_script(&elevate::Plan {
         exe: &exe.path().to_string_lossy(),
+        service_query: &service_query,
         changes,
         dumps,
         root_home: LINUX_ROOT_HOME,
+        option_limit: RUSTDESK_LIMIT,
     })?;
-    let out = command(PKEXEC)
-        .args([SH, "-c", &script])
-        .output()
-        .map_err(|e| trf("err.run_rustdesk", &[("err", &e.to_string())]))?;
+    // 通過驗證之前 pkexec 仍屬於使用者，逾時可以結束它，此時腳本還沒開始；通過之後它屬於 root，
+    // 結束不了，會等腳本做完（腳本內的每一步都另有時限），不會在變更途中放手
+    let mut elevated = command(PKEXEC);
+    elevated.args([SH, "-c", &script]);
+    let out = match bounded::output(&mut elevated, AUTHORIZATION_LIMIT) {
+        Ok(out) => out,
+        Err(e) => return elevated_run_error(e),
+    };
 
     let stdout = String::from_utf8_lossy(&out.stdout);
     if !out.status.success() {
@@ -1021,13 +1167,26 @@ pub fn rustdesk_set_options_elevated(
     Ok(elevate::parse_dumps(&stdout, dumps.len()))
 }
 
+/// 提權切換沒有取得完整結果時的錯誤。只有確定腳本沒有開始（逾時、無法執行）才能說「未做任何變更」；
+/// 外層的意義同 `rustdesk_set_options_elevated`。
+fn elevated_run_error(e: RunError) -> Result<Result<elevate::Dumps, String>, String> {
+    match e {
+        RunError::TimedOut => Err(tr("err.elevate_timeout")),
+        RunError::Io(e) => Err(trf("err.run_rustdesk", &[("err", &e.to_string())])),
+        // 腳本成功結束代表已寫入並讀回驗證，缺的只是要備份的內容
+        RunError::OutputHeld(status) if status.success() => Ok(Err(tr("err.command_output_held"))),
+        RunError::OutputHeld(_) => Err(tr("err.elevate_unknown")),
+    }
+}
+
 /// 向執行中的 RustDesk 詢問某個 option 目前的值；讀不到（權限、輸出異常、設定已停用）回傳原因。
 pub fn rustdesk_get_option(exe: &RustdeskExe, key: &str) -> Result<String, ReadError> {
-    let out = rustdesk_command(exe)
-        .map_err(|_| ReadError::Unreadable)?
-        .args(["--option", key])
-        .output()
-        .map_err(|_| ReadError::Unreadable)?;
+    let mut get = rustdesk_command(exe).map_err(|_| ReadError::Unreadable)?;
+    get.args(["--option", key]);
+    let out = bounded::output(&mut get, RUSTDESK_LIMIT).map_err(|e| match e {
+        RunError::TimedOut => ReadError::TimedOut,
+        RunError::OutputHeld(_) | RunError::Io(_) => ReadError::Unreadable,
+    })?;
     if !out.status.success() {
         return Err(ReadError::Unreadable);
     }
@@ -1045,42 +1204,43 @@ pub fn rustdesk_get_option(exe: &RustdeskExe, key: &str) -> Result<String, ReadE
 #[cfg(windows)]
 const TASK_NAME: &str = "rdswitch";
 
-/// 同名的排程工作在登入時會執行什麼。工作存在但讀不到內容時視為「執行別的程式」：
-/// 無法確認就要提醒使用者，不可當成沒有工作。
+/// 同名的排程工作在登入時會執行什麼；工作存在但讀不到內容時為錯誤。
 #[cfg(windows)]
-fn autostart_status() -> TaskStatus {
+fn autostart_status() -> Result<TaskStatus, String> {
     // 取不到自己的路徑時為空字串，不會與任何工作相符
     let current = env::current_exe()
         .and_then(std::fs::canonicalize)
         .ok()
         .and_then(|p| crate::autostart::task_command_path(&p))
         .unwrap_or_default();
-    match registered_task_xml() {
-        Ok(Some(xml)) => crate::autostart::task_status(&xml, &current),
-        Ok(None) => TaskStatus::Inactive,
-        Err(e) => {
-            crate::logging::warn("autostart", &format!("無法讀取開機排程的內容：{e}"));
-            TaskStatus::OtherExe(None)
-        }
-    }
+    Ok(match registered_task_xml()? {
+        Some(xml) => crate::autostart::task_status(&xml, &current),
+        None => TaskStatus::Inactive,
+    })
 }
 
 /// 開機排程是否會啟動「目前這個執行檔」。同名工作指向別處（例如舊版安裝在使用者可寫入的位置）、
-/// 已停用或無法確認時都視為未啟用；使用者重新啟用時會覆蓋掉舊的工作。
+/// 或已停用時都視為未啟用；使用者重新啟用時會覆蓋掉舊的工作。讀不到內容時回傳錯誤，
+/// 不可當成「未啟用」。
 #[cfg(windows)]
-pub fn autostart_enabled() -> bool {
-    autostart_status() == TaskStatus::ThisExe
+pub fn autostart_enabled() -> Result<bool, String> {
+    autostart_status().map(|s| s == TaskStatus::ThisExe)
 }
 
 /// 開機排程會以最高權限執行「別的程式」時，回傳要顯示給使用者看的路徑。
 /// 可用 `set_autostart(false)` 移除，不受本程式安裝位置的限制。
 #[cfg(windows)]
 pub fn foreign_autostart_task() -> Option<String> {
-    match autostart_status() {
-        TaskStatus::OtherExe(command) => {
-            Some(command.unwrap_or_else(|| tr("autostart.unknown_command")))
-        }
-        TaskStatus::Inactive | TaskStatus::ThisExe => None,
+    foreign_command(autostart_status())
+}
+
+/// 讀不到內容時視為「執行別的程式」：無法確認就要提醒使用者，不可當成沒有工作。
+#[cfg(windows)]
+fn foreign_command(status: Result<TaskStatus, String>) -> Option<String> {
+    match status {
+        Ok(TaskStatus::Inactive | TaskStatus::ThisExe) => None,
+        Ok(TaskStatus::OtherExe(Some(command))) => Some(command),
+        Ok(TaskStatus::OtherExe(None)) | Err(_) => Some(tr("autostart.unknown_command")),
     }
 }
 
@@ -1112,11 +1272,21 @@ fn registered_task_xml() -> Result<Option<String>, String> {
 /// 同名的排程工作是否存在（不論它指向哪個執行檔）。
 #[cfg(windows)]
 pub fn autostart_task_exists() -> Result<bool, String> {
-    system_command(SystemTool::Schtasks)?
-        .args(["/Query", "/TN", TASK_NAME])
-        .output()
-        .map(|o| o.status.success())
-        .map_err(|e| e.to_string())
+    let mut query = system_command(SystemTool::Schtasks)?;
+    query.args(["/Query", "/TN", TASK_NAME]);
+    task_exists(bounded::output(&mut query, TOOL_LIMIT))
+}
+
+/// 由 `schtasks /Query` 的結果判斷。結束碼 1 是「沒有這個排程」；schtasks 的其他錯誤也可能是 1，
+/// 但只能靠隨系統語言改變的文字分辨，因此仍視為沒有。
+#[cfg(windows)]
+fn task_exists(query: Result<std::process::Output, RunError>) -> Result<bool, String> {
+    let out = query.map_err(|e| e.to_string())?;
+    match out.status.code() {
+        Some(0) => Ok(true),
+        Some(1) => Ok(false),
+        _ => Err(out.status.to_string()),
+    }
 }
 
 /// 目前登入者的 `DOMAIN\user`（GetUserNameExW / NameSamCompatible），並以白名單驗證。
@@ -1196,7 +1366,6 @@ const FOLDERID_SYSTEM: Guid = Guid(
 #[cfg(windows)]
 #[derive(Clone, Copy, Debug)]
 enum SystemTool {
-    Reg,
     Schtasks,
 }
 
@@ -1204,7 +1373,6 @@ enum SystemTool {
 #[cfg(windows)]
 fn system_tool_relative(tool: SystemTool) -> &'static str {
     match tool {
-        SystemTool::Reg => "reg.exe",
         SystemTool::Schtasks => "schtasks.exe",
     }
 }
@@ -1331,9 +1499,21 @@ impl Drop for TaskXmlFile {
     }
 }
 
+/// 建立或移除開機排程。排程會綁定執行本程式的帳號，因此不是登入者本人時拒絕建立；
+/// 移除不受限制，才能清掉先前綁錯帳號的排程。
+/// 建立前可能要等待帳號的查詢，不可在主執行緒呼叫。
 #[cfg(windows)]
 pub fn set_autostart(on: bool) -> Result<(), String> {
-    let out = if on {
+    set_autostart_checked(on, account_issue)
+}
+
+/// `issue` 由呼叫端注入，才能不更換帳號就測試拒絕的情況。
+#[cfg(windows)]
+fn set_autostart_checked(on: bool, issue: impl FnOnce() -> Option<Issue>) -> Result<(), String> {
+    let mut task = system_command(SystemTool::Schtasks)?;
+    // 暫存檔要保留到 schtasks 結束
+    let _xml = if on {
+        account::ensure_same(issue(), "err.account_autostart")?;
         let exe = autostart_command_path()?;
         let user = current_account()?;
         let task_failed = |e: &str| trf("err.task_failed", &[("err", e)]);
@@ -1344,17 +1524,15 @@ pub fn set_autostart(on: bool) -> Result<(), String> {
             .ok_or_else(|| task_failed("no parent directory"))?;
         let xml = TaskXmlFile::create(dir, &crate::autostart::task_xml(&exe, &user))
             .map_err(|e| task_failed(&e))?;
-        system_command(SystemTool::Schtasks)?
-            .args(["/Create", "/TN", TASK_NAME, "/XML"])
+        task.args(["/Create", "/TN", TASK_NAME, "/XML"])
             .arg(&xml.0)
-            .arg("/F")
-            .output()
+            .arg("/F");
+        Some(xml)
     } else {
-        system_command(SystemTool::Schtasks)?
-            .args(["/Delete", "/TN", TASK_NAME, "/F"])
-            .output()
-    }
-    .map_err(|e| e.to_string())?;
+        task.args(["/Delete", "/TN", TASK_NAME, "/F"]);
+        None
+    };
+    let out = bounded::output(&mut task, TOOL_LIMIT).map_err(|e| e.to_string())?;
     // 刪除失敗時，只有確定工作原本就不存在才算成功；不可用 autostart_enabled 判斷，
     // 它對指向別處的工作也回傳 false，會把「刪不掉」誤報成成功。
     if out.status.success() || (!on && autostart_task_exists() == Ok(false)) {
@@ -1373,6 +1551,7 @@ fn root_step_error(e: rootstep::RootStepError) -> String {
     use rootstep::RootStepError as E;
     match e {
         E::Cancelled => tr("err.elevate_cancelled"),
+        E::TimedOut => tr("err.update_auth_timeout"),
         E::Tampered => tr("err.update_tampered"),
         E::Start(e) => trf("err.update_launch", &[("err", &e.to_string())]),
         E::Failed { status, stderr } => trf(
@@ -1397,7 +1576,10 @@ pub fn ensure_update_supported(download_page: &str) -> Result<(), String> {
 #[cfg(all(unix, not(target_os = "macos")))]
 pub fn install_update_package(data: &[u8]) -> Option<Result<(), String>> {
     let package = linuxupdate::Package::current()?;
-    Some(linuxupdate::install(package, data, PKEXEC, SH).map_err(root_step_error))
+    Some(
+        linuxupdate::install(package, data, PKEXEC, SH, AUTHORIZATION_LIMIT)
+            .map_err(root_step_error),
+    )
 }
 
 /// 以已驗證簽章的 .app.tar.gz 替換執行中的 App；需要授權時由 root 核對並安裝。
@@ -1435,13 +1617,6 @@ pub fn install_app_update(archive: &[u8], download_page: &str) -> Result<(), Str
     })
 }
 
-/// 更新安裝檔的暫存資料夾。放在 Program Files 底下，一般使用者無法事先建立或寫入；
-/// 不放在本程式的安裝資料夾內，避免解除安裝時因資料夾不是空的而留下。
-#[cfg(windows)]
-fn update_staging_dir() -> Result<PathBuf, String> {
-    Ok(known_folder(&FOLDERID_PROGRAM_FILES)?.join("rdswitch-update"))
-}
-
 /// 安裝與清除不可同時進行（清除會刪掉剛寫好、還沒啟動的安裝檔）。
 #[cfg(windows)]
 static UPDATE_STAGING: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -1449,14 +1624,21 @@ static UPDATE_STAGING: std::sync::Mutex<()> = std::sync::Mutex::new(());
 /// 啟動已驗證簽章的更新安裝檔。成功後呼叫端必須立刻結束本程式，安裝程式才能替換檔案。
 #[cfg(windows)]
 pub fn launch_update_installer(installer: &[u8], start_minimized: bool) -> Result<(), String> {
-    use winupdate::{installer_command, OriginalTemp, Stage, StageError};
+    use winupdate::{installer_command, temp_inside, Location, OriginalTemp, Stage, StageError};
     let _guard = UPDATE_STAGING.lock().unwrap_or_else(|e| e.into_inner());
     let original_temp = OriginalTemp::read(&|name| env::var_os(name))
         .map_err(|name| trf("err.update_invalid_temp", &[("name", name)]))?;
     let unsafe_staging =
         |path: &str, e: &str| trf("err.update_unsafe_staging", &[("path", path), ("err", e)]);
-    let dir = update_staging_dir().map_err(|e| unsafe_staging("Program Files", &e))?;
-    Stage::new(&dir)
+    let program_files =
+        known_folder(&FOLDERID_PROGRAM_FILES).map_err(|e| unsafe_staging("Program Files", &e))?;
+    let location = Location::in_folder(&program_files)
+        .map_err(|u| unsafe_staging(&u.path.display().to_string(), &trust_reason(&u.reason)))?;
+    let dir = location.dir();
+    if let Some(name) = temp_inside(dir, &|name| env::var_os(name)) {
+        return Err(trf("err.update_invalid_temp", &[("name", name)]));
+    }
+    Stage::new(&location)
         .run(installer, &mut |staged| {
             installer_command(staged, &original_temp, start_minimized)
                 .spawn()
@@ -1468,11 +1650,21 @@ pub fn launch_update_installer(installer: &[u8], start_minimized: bool) -> Resul
         })
 }
 
-/// 移除上次更新留下的安裝檔。安裝程式重新啟動本程式時可能還沒結束，刪不掉就留待下次。
+/// 移除上次更新留下的安裝檔。安裝程式重新啟動本程式時可能還沒結束，刪不掉就留待下次；
+/// 本程式的 TEMP、TMP 若仍在裡面（安裝掛鉤沒有還原），也留待下次。
 #[cfg(windows)]
 pub fn clean_update_staging() -> Result<(), String> {
     let _guard = UPDATE_STAGING.lock().unwrap_or_else(|e| e.into_inner());
-    winupdate::Stage::new(&update_staging_dir()?)
+    let program_files = known_folder(&FOLDERID_PROGRAM_FILES)?;
+    // 沒有東西可清就不檢查位置：否則位置不符合要求時每次都失敗，會被當成安裝程式還在執行
+    if !winupdate::has_leftovers(&program_files).map_err(|e| e.to_string())? {
+        return Ok(());
+    }
+    let location = winupdate::Location::in_folder(&program_files).map_err(|u| u.to_string())?;
+    if let Some(name) = winupdate::temp_inside(location.dir(), &|name| env::var_os(name)) {
+        return Err(format!("{name} points into {}", location.dir().display()));
+    }
+    winupdate::Stage::new(&location)
         .clean()
         .map_err(|e| e.to_string())
 }
@@ -1512,15 +1704,11 @@ mod autostart_tests {
     fn system_tool_in_joins_under_given_dir_and_rejects_relative() {
         let dir = std::path::Path::new(r"C:\Test\System32");
         assert_eq!(
-            system_tool_in(dir, SystemTool::Reg).unwrap(),
-            dir.join("reg.exe")
-        );
-        assert_eq!(
             system_tool_in(dir, SystemTool::Schtasks).unwrap(),
             dir.join("schtasks.exe")
         );
-        assert!(system_tool_in(std::path::Path::new("System32"), SystemTool::Reg).is_err());
-        assert!(system_tool_in(std::path::Path::new(""), SystemTool::Reg).is_err());
+        assert!(system_tool_in(std::path::Path::new("System32"), SystemTool::Schtasks).is_err());
+        assert!(system_tool_in(std::path::Path::new(""), SystemTool::Schtasks).is_err());
     }
 
     /// 實際解析出的工具存在，且位於 Known Folder 的 System32 之下。
@@ -1528,11 +1716,19 @@ mod autostart_tests {
     fn system_tools_resolve_to_existing_files_under_system32() {
         let sys = known_folder(&FOLDERID_SYSTEM).unwrap();
         assert!(sys.starts_with(known_folder(&FOLDERID_WINDOWS).unwrap()));
-        for t in [SystemTool::Reg, SystemTool::Schtasks] {
-            let p = system_tool(t).unwrap();
-            assert!(p.is_absolute() && p.is_file(), "{t:?}: {}", p.display());
-            assert!(p.starts_with(&sys), "{t:?}: {}", p.display());
-        }
+        let p = system_tool(SystemTool::Schtasks).unwrap();
+        assert!(p.is_absolute() && p.is_file(), "{}", p.display());
+        assert!(p.starts_with(&sys), "{}", p.display());
+    }
+
+    /// 登錄讀取失敗不可當成「沒有安裝服務」。
+    #[test]
+    fn only_a_missing_service_counts_as_not_installed() {
+        use std::io::ErrorKind;
+        assert!(service_exists(Ok(r"C:\RustDesk.exe".into())));
+        assert!(!service_exists(Err(ErrorKind::NotFound.into())));
+        assert!(service_exists(Err(ErrorKind::PermissionDenied.into())));
+        assert!(service_exists(Err(ErrorKind::InvalidData.into())));
     }
 
     /// 備援的安裝位置只來自受保護的 Program Files，不受環境變數 ProgramFiles 影響。
@@ -1610,10 +1806,10 @@ mod autostart_tests {
     }
 
     /// 測試執行檔從來不是排程的目標：不論這台機器有沒有同名工作（例如已安裝的正式版），
-    /// 都必須回報未啟用。
+    /// 都不可回報已啟用（以一般權限執行測試時，可能讀不到該工作而回傳錯誤）。
     #[test]
     fn task_for_another_exe_is_not_reported_as_enabled() {
-        assert!(!autostart_enabled());
+        assert_ne!(autostart_enabled(), Ok(true));
     }
 
     /// 測試執行檔在 target 資料夾（一般使用者可寫入），必須拒絕建立排程。
@@ -1621,6 +1817,16 @@ mod autostart_tests {
     fn user_writable_location_is_refused() {
         let e = autostart_command_path().unwrap_err();
         assert!(e.contains("Program Files"), "{e}");
+    }
+
+    /// 不是登入者本人（或無法確認）時，在檢查位置與呼叫排程工具之前就拒絕。
+    #[test]
+    fn startup_task_is_not_created_for_another_account() {
+        for issue in [Issue::Other, Issue::Unknown] {
+            let e = set_autostart_checked(true, || Some(issue)).unwrap_err();
+            let expected = account::ensure_same(Some(issue), "err.account_autostart").unwrap_err();
+            assert_eq!(e, expected);
+        }
     }
 }
 
@@ -1720,30 +1926,6 @@ mod exe_trust_tests {
     }
 }
 
-#[cfg(all(test, not(target_os = "macos")))]
-mod refusal_log_tests {
-    use super::*;
-
-    /// 畫面反覆更新時不重複記錄；原因改變，或通過之後再次被拒絕，都要再記一次。
-    #[test]
-    fn the_same_refusal_is_logged_once_until_something_changes() {
-        let refusals = RefusalLog::new();
-        let mut logged = vec![];
-        for refusal in [
-            Some("a"),
-            Some("a"),
-            Some("b"),
-            None,
-            None,
-            Some("b"),
-            Some("b"),
-        ] {
-            refusals.observe(refusal.map(str::to_string), |r| logged.push(r.to_string()));
-        }
-        assert_eq!(logged, ["a", "b", "b"]);
-    }
-}
-
 #[cfg(test)]
 mod elevate_tests {
     use super::*;
@@ -1765,14 +1947,75 @@ mod elevate_tests {
         assert!(!standard.requires_strict_checks());
     }
 
+    /// 腳本已經執行過就不可宣稱「未做任何變更」：成功時設定已生效，失敗時結果不明。
+    #[test]
+    fn a_finished_script_is_never_reported_as_unchanged() {
+        assert_eq!(
+            elevated_run_error(RunError::TimedOut),
+            Err(tr("err.elevate_timeout"))
+        );
+        let ok = std::process::ExitStatus::default();
+        assert_eq!(
+            elevated_run_error(RunError::OutputHeld(ok)),
+            Ok(Err(tr("err.command_output_held")))
+        );
+        #[cfg(unix)]
+        let failed = std::os::unix::process::ExitStatusExt::from_raw(1 << 8);
+        #[cfg(windows)]
+        let failed = std::os::windows::process::ExitStatusExt::from_raw(1);
+        assert_eq!(
+            elevated_run_error(RunError::OutputHeld(failed)),
+            Err(tr("err.elevate_unknown"))
+        );
+    }
+
+    /// 讀不到排程內容時要提醒使用者，不可當成沒有排程。
+    #[cfg(windows)]
+    #[test]
+    fn an_unreadable_task_is_shown_as_foreign() {
+        assert_eq!(
+            foreign_command(Err("denied".into())),
+            Some(tr("autostart.unknown_command"))
+        );
+        assert_eq!(foreign_command(Ok(TaskStatus::ThisExe)), None);
+        assert_eq!(foreign_command(Ok(TaskStatus::Inactive)), None);
+    }
+
+    /// 查詢逾時或異常結束不代表沒有排程，否則會把「刪不掉」誤報成已刪除。
+    #[cfg(windows)]
+    #[test]
+    fn a_failed_task_query_is_not_reported_as_missing() {
+        use std::os::windows::process::ExitStatusExt;
+        let exited = |code| {
+            Ok(std::process::Output {
+                status: std::process::ExitStatus::from_raw(code),
+                stdout: vec![],
+                stderr: vec![],
+            })
+        };
+        assert_eq!(task_exists(exited(0)), Ok(true));
+        assert_eq!(task_exists(exited(1)), Ok(false));
+        let ok = std::process::ExitStatus::default();
+        for failed in [
+            exited(0xC000_0142),
+            Err(RunError::TimedOut),
+            Err(RunError::OutputHeld(ok)),
+            Err(RunError::Io(std::io::Error::other("x"))),
+        ] {
+            assert!(task_exists(failed).is_err());
+        }
+    }
+
     /// 提權腳本固定的 HOME 必須通過 elevate 的驗證，且就是服務設定所在的家目錄。
     #[test]
     fn root_home_is_accepted_and_matches_the_service_config_dir() {
         let script = elevate::build_script(&elevate::Plan {
             exe: "/usr/bin/rustdesk",
+            service_query: &["/usr/bin/systemctl", "is-active", "rustdesk.service"],
             changes: &[("key", "")],
             dumps: &[],
             root_home: LINUX_ROOT_HOME,
+            option_limit: RUSTDESK_LIMIT,
         })
         .unwrap();
         assert!(script.contains("HOME='/root'; export HOME;"), "{script}");

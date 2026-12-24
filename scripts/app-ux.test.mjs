@@ -51,6 +51,7 @@ function fakeDom() {
       removeAttribute: (k) => delete node.attrs[k],
       getBoundingClientRect: () => ({ top: 0, bottom: 0, right: 0, left: 0 }),
       focus: () => (doc.activeElement = node),
+      scrollIntoView() {},
       closest: () => null,
       contains: (x) => (buttons ?? []).includes(x),
       children: new Map(),
@@ -203,33 +204,164 @@ test("檢查進行中新增的伺服器，結束後會補查", async () => {
   assert.ok(!app.$("groups").innerHTML.includes("st-wait"));
 });
 
-const uses = (app) => app.calls.filter(([c]) => c === "use_profile").length;
+test("較舊的狀態查詢較晚回來時，不會蓋掉較新的結果", async () => {
+  const pending = [];
+  let queue = false;
+  const app = await boot({ get_state: () => (queue ? new Promise((resolve, reject) => pending.push({ resolve, reject })) : baseState()) });
+  queue = true;
+  for (let i = 0; i < 3; i++) app.events.changed();
+  await flush();
+  pending[2].resolve(baseState({ profiles: [profile("new", "n.example:21116")] }));
+  await flush();
+  pending[0].resolve(baseState({ profiles: [profile("old", "o.example:21116")] }));
+  pending[1].reject(new Error("stale"));
+  await flush();
+  assert.ok(app.$("groups").innerHTML.includes('data-n="new"'));
+  assert.ok(!app.$("groups").innerHTML.includes('data-n="old"'));
+  assert.ok(!app.$("toast").textContent.includes("stale"));
+});
 
-test("切換完成前停用切換按鈕，無關的成功訊息不會提早解除", async () => {
+const uses = (app) => app.calls.filter(([c]) => c === "use_profile").length;
+/** 最近一次切換的操作編號。 */
+const lastOp = (app) => app.calls.findLast(([c]) => c === "use_profile")[1].op;
+
+test("切換完成前停用切換按鈕，其他操作的結果不會提早解除", async () => {
   const app = await boot();
   await app.click(app.button("b", "use"));
   const locked = () => app.$("groups").innerHTML.includes('data-act="use" aria-disabled="true"');
   assert.ok(locked());
   assert.equal(app.$("apply-btn").disabled, true);
-  app.events.toast({ payload: { ok: true, msg: "已切換到「zzz」" } });
-  assert.ok(locked());
+  const op = lastOp(app);
+  // 訊息內容含有同一個名稱也不算；失敗訊息同樣要看編號
+  for (const other of [null, undefined, op + 1]) {
+    app.events.toast({ payload: { ok: true, msg: "已切換到「b」", op: other } });
+    app.events.toast({ payload: { ok: false, msg: "失敗", op: other } });
+    assert.ok(locked(), String(other));
+  }
   await app.click(app.button("b", "use"));
   assert.equal(uses(app), 1);
-  app.events.toast({ payload: { ok: true, msg: "已切換到「b」" } });
+  app.events.toast({ payload: { ok: true, msg: "完成", op } });
   assert.ok(!locked());
   assert.equal(app.$("apply-btn").disabled, false);
+  // 上一次切換的結果不可解除下一次切換
+  await app.click(app.button("b", "use"));
+  assert.notEqual(lastOp(app), op);
+  app.events.toast({ payload: { ok: true, msg: "完成", op } });
+  assert.ok(locked());
 });
 
 test("切換失敗訊息或指令本身失敗都會解除停用", async () => {
   const app = await boot();
   await app.click(app.button("b", "use"));
-  app.events.toast({ payload: { ok: false, msg: "失敗" } });
+  app.events.toast({ payload: { ok: false, msg: "失敗", op: lastOp(app) } });
   assert.ok(!app.$("groups").innerHTML.includes("aria-disabled"));
 
   const broken = await boot({ use_profile: () => Promise.reject(new Error("ipc")) });
   await broken.click(broken.button("b", "use"));
   assert.ok(!broken.$("groups").innerHTML.includes("aria-disabled"));
   assert.ok(broken.$("toast").textContent.includes("ipc"));
+});
+
+const REASON = "登入帳號與執行帳號不同<b>";
+const otherAccount = {
+  account_warning: REASON,
+  switch_blocked: true,
+  autostart_blocked: true,
+  current: "",
+  current_unknown: true,
+  profiles: [profile("Default", "", { builtin: true }), profile("b", "b.example:21116")],
+};
+
+test("帳號不同：說明原因、停用切換，按了也不會送出指令", async () => {
+  const app = await boot();
+  assert.equal(app.$("account-warn").hidden, true);
+  await app.setState(otherAccount);
+  assert.equal(app.$("account-warn").hidden, false);
+  assert.equal(app.$("account-warn").textContent, REASON);
+  assert.equal(app.$("account-warn").innerHTML, ""); // 不當成 HTML
+  assert.equal(app.$("groups").innerHTML.match(/data-act="use" aria-disabled="true"/g).length, 2);
+  assert.equal(app.$("apply-btn").disabled, true);
+  await app.click(app.button("b", "use"));
+  assert.equal(uses(app), 0);
+  assert.equal(app.$("toast").textContent, REASON);
+  assert.equal(app.$("toast").className, "toast err");
+  await app.setState();
+  assert.equal(app.$("account-warn").hidden, true);
+  assert.equal(app.$("apply-btn").disabled, false);
+  assert.ok(!app.$("groups").innerHTML.includes("aria-disabled"));
+});
+
+test("清單的 HTML 標籤，屬性之間都有空白", async () => {
+  const app = await boot();
+  const lists = [app.$("groups").innerHTML];
+  await app.setState(otherAccount);
+  lists.push(app.$("groups").innerHTML);
+  for (const html of lists) {
+    const tags = html.match(/<[a-z][^>]*>/g);
+    assert.ok(tags.some((tag) => tag.includes('data-act="use"')));
+    // 引號結束後只能接空白、「/」或「>」；瀏覽器會容忍缺少的空白，但那不是有效的 HTML
+    for (const tag of tags) assert.match(tag, /^<[a-z][\w-]*(\s+[\w-]+(="[^"]*")?)*\s*\/?>$/, tag);
+  }
+});
+
+test("無法得知目前的設定時，不顯示成官方預設或自訂伺服器", async () => {
+  const app = await boot();
+  await app.setState(otherAccount);
+  const shown = app.$("cur-info").innerHTML;
+  assert.ok(shown.includes("無法得知"), shown);
+  assert.ok(!shown.includes("官方預設") && !shown.includes("自訂伺服器"), shown);
+  assert.ok(!app.$("groups").innerHTML.includes("使用中"));
+});
+
+test("帳號不同但 RustDesk 是系統服務：只停用開機自動啟動，已開啟的仍可關閉", async () => {
+  const app = await boot();
+  const service = { account_warning: REASON, switch_blocked: false, autostart_blocked: true };
+  await app.setState(service);
+  assert.equal(app.$("account-warn").hidden, false);
+  assert.equal(app.$("autostart").disabled, true);
+  assert.equal(app.$("autostart-blocked").hidden, false);
+  await app.click(app.button("b", "use"));
+  assert.equal(uses(app), 1);
+  await app.setState({ ...service, autostart: true });
+  assert.equal(app.$("autostart").disabled, false);
+  await app.setState();
+  assert.equal(app.$("autostart").disabled, false);
+  assert.equal(app.$("autostart-blocked").hidden, true);
+});
+
+test("變更開機自動啟動時停用核取方塊，完成後回到實際的狀態", async () => {
+  let finish;
+  const app = await boot({ set_autostart: () => new Promise((resolve, reject) => (finish = { resolve, reject })) });
+  const box = app.$("autostart");
+  const change = (checked) => {
+    box.checked = checked;
+    box.listeners.change({ target: box });
+  };
+  const requests = () => app.calls.filter(([c]) => c === "set_autostart").map(([, a]) => a.enabled);
+
+  change(true);
+  await flush();
+  assert.equal(box.disabled, true);
+  // 等待期間的更新還是舊狀態：不可重新啟用，也不可把使用者剛勾選的改回去
+  await app.setState({ autostart: false });
+  assert.equal(box.disabled, true);
+  assert.equal(box.checked, true);
+  await app.setState({ autostart: true });
+  finish.resolve();
+  await flush();
+  assert.equal(box.disabled, false);
+  assert.equal(box.checked, true);
+  assert.deepEqual(requests(), [true]);
+
+  // 失敗：說明原因，並回到實際的狀態
+  change(false);
+  await flush();
+  finish.reject(new Error("denied"));
+  await flush();
+  assert.equal(box.disabled, false);
+  assert.equal(box.checked, true);
+  assert.ok(app.$("set-err").textContent.includes("denied"));
+  assert.equal(app.$("set-err").hidden, false);
 });
 
 /** 開啟指定列的「更多」選單並按下其中一項。 */
@@ -340,8 +472,25 @@ test("文字與輸入框邊框的對比（淺色與深色）", () => {
     const inUseRow = mix(of("ok-bg"), of("card"), 0.38);
     assert.ok(ratio(of("mute"), inUseRow) >= 4.5, "使用中列的次要文字");
     assert.ok(ratio(of("danger"), of("hover")) >= 4.5, "選單「刪除」的滑過底色");
+    assert.ok(ratio(of("mute"), of("bg")) >= 4.5, "停用的按鈕");
     for (const ground of ["card", "bg"]) assert.ok(ratio(of("field-line"), of(ground)) >= 3, `輸入框邊框對 --${ground}`);
   }
+});
+
+test("停用的按鈕不用半透明，文字維持 --mute 對 --bg 的對比", () => {
+  const block = cssBlock(read("src/style.css"), '.btn:is(:disabled, [aria-disabled="true"]):hover');
+  assert.match(block, /background: var\(--bg\);.* color: var\(--mute\);/);
+  assert.doesNotMatch(block, /opacity/);
+});
+
+test("清單中被截斷的名稱與位址有完整內容的提示，並經過跳脫", async () => {
+  const name = `${"很長的名稱".repeat(20)}"<b>`;
+  const server = `${"a".repeat(60)}.example.com:21116`;
+  const { $ } = await boot({ get_state: () => baseState({ profiles: [profile(name, server)] }) });
+  const html = $("groups").innerHTML;
+  const escaped = name.replace('"', "&quot;").replace("<", "&lt;").replace(">", "&gt;");
+  assert.ok(html.includes(`<div class="name" title="${escaped}">${escaped}</div>`));
+  assert.ok(html.includes(`<div class="srv" title="${server}">${server}</div>`));
 });
 
 test("開關關閉狀態的非文字對比至少 3:1（淺色與深色）", () => {

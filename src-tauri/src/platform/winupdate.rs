@@ -8,16 +8,23 @@
 //!
 //! 安裝程式自己也會把外掛 DLL 等檔案解壓到 %TEMP% 再載入，所以啟動時只在它的環境裡把
 //! TEMP、TMP 指向同樣受保護的子資料夾；原值另外傳入，由安裝掛鉤（windows/hooks.nsh）
-//! 在重新啟動本程式之前還原。
+//! 在重新啟動本程式之前還原。重新啟動也由掛鉤直接建立行程，理由與上面的 ShellExecuteW 相同。
 //!
 //! 任何一步失敗都中止更新，沒有退回使用者 %TEMP% 的路徑。
 
+use super::winexetrust::{self, TrustedFolder, Untrusted};
 use super::{securefs, winacl};
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::{Component, Path, PathBuf, Prefix};
 use std::process::{Command, Stdio};
+use std::thread;
+use std::time::Duration;
+
+/// 暫存資料夾的名稱。放在 Program Files 底下，一般使用者無法事先建立或寫入；
+/// 不放在本程式的安裝資料夾內，避免解除安裝時因資料夾不是空的而留下。
+const FOLDER_NAME: &str = "rdswitch-update";
 
 /// 固定檔名：資料夾只有系統管理員可寫入，不需要靠亂數避免被猜到；
 /// 上一個安裝程式還在執行時會刪不掉而中止，也避免同時執行兩個。
@@ -81,6 +88,75 @@ fn temp_path(value: &OsStr) -> Option<&str> {
     (absolute && clean && s.encode_utf16().count() <= MAX_TEMP_LEN).then_some(s)
 }
 
+/// 本程式的 TEMP 或 TMP 是否位於 `dir` 之內；是的話回傳變數名稱。
+///
+/// 正常情況下安裝掛鉤已經還原。還原失敗時，`dir` 裡的暫存資料夾就是本程式正在使用的，
+/// 不可清除，也不可當成原值再交給下一個安裝程式。
+pub fn temp_inside(dir: &Path, var: &dyn Fn(&str) -> Option<OsString>) -> Option<&'static str> {
+    TEMP_VARS
+        .iter()
+        .map(|(name, _)| *name)
+        .find(|name| var(name).is_some_and(|v| !v.is_empty() && is_inside(Path::new(&v), dir)))
+}
+
+/// 先比對字面（路徑可能還不存在），再比對真正的位置（8.3 短檔名、連結、`..`）。
+/// Windows 的路徑不分大小寫。
+fn is_inside(path: &Path, dir: &Path) -> bool {
+    let lower = |p: &Path| PathBuf::from(p.to_string_lossy().to_lowercase());
+    if lower(path).starts_with(lower(dir)) {
+        return true;
+    }
+    let Ok(dir) = fs::canonicalize(dir) else {
+        return false; // 資料夾不存在，裡面沒有使用中的東西
+    };
+    // 路徑本身可能已被刪除，改看最接近的上層
+    path.ancestors()
+        .find_map(|p| fs::canonicalize(p).ok())
+        .is_some_and(|p| p.starts_with(&dir))
+}
+
+/// 暫存資料夾的位置（可能還沒建立）。上層資料夾與經過的連結都已檢查並持有，`Stage` 借用它，
+/// 所以從準備到啟動安裝程式為止，它們都無法被改名或刪除。
+///
+/// 本程式結束後就不再持有，安裝程式仍從這裡載入檔案；因此上層的權限也必須正確，
+/// 不能只靠持有：非管理員若能把上層改名，就能在那之後整個換掉。
+pub struct Location {
+    dir: PathBuf,
+    _parent: TrustedFolder,
+}
+
+impl Location {
+    /// `parent` 可以是連結或經過連結（例如 Program Files 被移到其他磁碟），規則見 `winexetrust`；
+    /// 之後一律使用檢查過的實際位置。資料夾正由其他程式使用時的重試與啟動時的檢查相同。
+    pub fn in_folder(parent: &Path) -> Result<Self, Untrusted> {
+        Self::checked(&|| winexetrust::verify_folder(parent), &thread::sleep)
+    }
+
+    /// 檢查與等待由呼叫端注入（測試用）。
+    fn checked(
+        verify: &dyn Fn() -> Result<TrustedFolder, Untrusted>,
+        wait: &dyn Fn(Duration),
+    ) -> Result<Self, Untrusted> {
+        winexetrust::retry_while_in_use(verify, wait).map(Self::new)
+    }
+
+    fn new(parent: TrustedFolder) -> Self {
+        Self {
+            dir: parent.path().join(FOLDER_NAME),
+            _parent: parent,
+        }
+    }
+
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+}
+
+/// `parent` 底下是否有暫存資料夾。只用來略過不需要的清除，不是安全檢查。
+pub fn has_leftovers(parent: &Path) -> io::Result<bool> {
+    exists(&parent.join(FOLDER_NAME))
+}
+
 /// 安裝檔的暫存位置。安全檢查由外部注入，方便在一般權限下測試。
 pub struct Stage<'a> {
     dir: &'a Path,
@@ -88,9 +164,9 @@ pub struct Stage<'a> {
 }
 
 impl<'a> Stage<'a> {
-    pub fn new(dir: &'a Path) -> Self {
+    pub fn new(location: &'a Location) -> Self {
         Self {
-            dir,
+            dir: location.dir(),
             verify: &winacl::verify_admin_only,
         }
     }
@@ -223,6 +299,7 @@ pub fn installer_command(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::{Cell, RefCell};
     use std::os::windows::fs::OpenOptionsExt;
 
     const DATA: &[u8] = b"verified installer";
@@ -313,9 +390,11 @@ mod tests {
     fn a_user_writable_location_is_refused() {
         let t = TestDir::new("writable");
         let dir = t.stage();
-        let e = Stage::new(&dir)
-            .run(DATA, &mut must_not_launch)
-            .unwrap_err();
+        let stage = Stage {
+            dir: &dir,
+            verify: &winacl::verify_admin_only,
+        };
+        let e = stage.run(DATA, &mut must_not_launch).unwrap_err();
         assert!(
             matches!(&e, StageError::Prepare(e) if e.kind() == io::ErrorKind::PermissionDenied),
             "{e:?}"
@@ -492,6 +571,78 @@ mod tests {
         assert!(!dir.exists());
     }
 
+    /// 真的有行程從安裝檔執行中：清除必須失敗，且不可動到它的暫存檔。
+    #[test]
+    fn a_running_installer_keeps_its_temp_directory() {
+        let t = TestDir::new("running");
+        let dir = t.stage();
+        let ping = PathBuf::from(std::env::var_os("SystemRoot").unwrap())
+            .join("System32")
+            .join("ping.exe");
+        let stage = accepting(&dir);
+        let mut child = None;
+        stage
+            .run(&fs::read(ping).unwrap(), &mut |staged| {
+                child = Some(
+                    Command::new(&staged.installer)
+                        .args(["-n", "60", "127.0.0.1"])
+                        .stdout(Stdio::null())
+                        .spawn()?,
+                );
+                Ok(())
+            })
+            .unwrap();
+        let mut child = child.unwrap();
+        let in_use = dir.join(TEMP_NAME).join("System.dll");
+        fs::write(&in_use, b"x").unwrap();
+
+        let cleaned = stage.clean();
+        let rerun = stage.run(DATA, &mut |_| Ok(()));
+        let running = child.try_wait().unwrap().is_none();
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(running, "檢查期間行程必須還在執行");
+        assert!(cleaned.is_err());
+        assert!(matches!(rerun, Err(StageError::Prepare(_))), "{rerun:?}");
+        assert!(in_use.exists());
+
+        stage.clean().unwrap();
+        assert!(!dir.exists());
+    }
+
+    #[test]
+    fn own_temp_inside_the_staging_directory_is_detected() {
+        let t = TestDir::new("own-temp");
+        let dir = t.stage();
+        let temp = dir.join(TEMP_NAME);
+        let check = |temp: Option<&Path>, tmp: Option<&Path>| {
+            temp_inside(&dir, &|name| match name {
+                "TEMP" => temp.map(Into::into),
+                "TMP" => tmp.map(Into::into),
+                other => panic!("不應該讀取 {other}"),
+            })
+        };
+        let outside = t.0.join("stage-other");
+        let upper = PathBuf::from(temp.to_str().unwrap().to_uppercase());
+        // 資料夾不存在時只比對字面
+        assert_eq!(check(Some(&outside), None), None);
+        assert_eq!(check(Some(&upper), None), Some("TEMP"));
+
+        fs::create_dir_all(&temp).unwrap();
+        fs::create_dir(&outside).unwrap();
+        let link = t.0.join("link");
+        junction(&link, &temp);
+        assert_eq!(check(None, None), None);
+        assert_eq!(check(Some(Path::new("")), Some(&outside)), None);
+        assert_eq!(check(Some(&t.0), Some(&outside)), None);
+        assert_eq!(check(Some(&outside), Some(&temp)), Some("TMP"));
+        assert_eq!(check(Some(&dir), None), Some("TEMP"));
+        assert_eq!(check(Some(&link), None), Some("TEMP"));
+        assert_eq!(check(Some(&link.join("deleted")), None), Some("TEMP"));
+        let dotted = outside.join("..").join("stage").join(TEMP_NAME);
+        assert_eq!(check(Some(&dotted), None), Some("TEMP"));
+    }
+
     /// 真的從暫存位置建立行程（用系統內建、只印出主機名稱的 hostname.exe 代替安裝檔）。
     #[test]
     fn the_staged_file_can_be_started_while_the_directory_is_held() {
@@ -513,29 +664,153 @@ mod tests {
         assert!(!dir.exists());
     }
 
-    /// 正式的位置與正式的檢查，但不啟動任何東西。以管理員執行（CI）時必須準備成功；
-    /// 以一般權限執行時必須在啟動前就失敗。兩種情況都不留下檔案。
+    /// 上層資料夾是連結（例如 Program Files 被移到其他磁碟）：在實際位置準備並啟動，
+    /// 到啟動為止連結與實際位置都不能被換掉。
+    #[test]
+    fn a_linked_parent_is_resolved_and_held_until_the_launch() {
+        let t = TestDir::new("linked");
+        let base = securefs::long_path(&t.0).unwrap();
+        let (real, link) = (base.join("real"), base.join("link"));
+        fs::create_dir(&real).unwrap();
+        junction(&link, &real);
+        assert!(!has_leftovers(&link).unwrap());
+
+        let parent = winexetrust::verify_folder_with(&link, &|_, _| Ok(())).unwrap();
+        let location = Location::new(parent);
+        let dir = real.join(FOLDER_NAME);
+        assert_eq!(location.dir(), dir);
+        let stage = Stage {
+            verify: &accept,
+            ..Stage::new(&location)
+        };
+        let mut launched = false;
+        stage
+            .run(DATA, &mut |staged| {
+                assert_eq!(staged.installer, dir.join(INSTALLER_NAME));
+                assert_eq!(staged.temp, dir.join(TEMP_NAME));
+                assert_eq!(fs::read(&staged.installer)?, DATA);
+                assert!(fs::remove_dir(&link).is_err());
+                assert!(fs::rename(&link, base.join("moved")).is_err());
+                assert!(fs::rename(&real, base.join("moved")).is_err());
+                launched = true;
+                Ok(())
+            })
+            .unwrap();
+        assert!(launched);
+        assert!(has_leftovers(&link).unwrap());
+        stage.clean().unwrap();
+        assert!(!has_leftovers(&link).unwrap());
+        drop(location);
+        fs::remove_dir(&link).unwrap(); // 只移除 junction 本身
+        assert!(real.is_dir());
+    }
+
+    /// 以允許刪除的存取權開啟資料夾；持有期間，檢查位置時會遇到共用衝突。
+    fn occupy(dir: &Path) -> File {
+        const DELETE: u32 = 0x0001_0000;
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        fs::OpenOptions::new()
+            .access_mode(DELETE)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(dir)
+            .unwrap()
+    }
+
+    #[test]
+    fn a_parent_in_use_is_checked_again_until_it_is_free() {
+        let t = TestDir::new("busy");
+        let parent = securefs::long_path(&t.0).unwrap();
+        let other = RefCell::new(Some(occupy(&parent)));
+        let waits = Cell::new(0);
+        let location = Location::checked(
+            &|| winexetrust::verify_folder_with(&parent, &|_, _| Ok(())),
+            &|_| {
+                waits.set(waits.get() + 1);
+                drop(other.borrow_mut().take()); // 另一個程式用完了
+            },
+        )
+        .unwrap();
+        assert_eq!(location.dir(), parent.join(FOLDER_NAME));
+        assert_eq!(waits.get(), 1);
+    }
+
+    #[test]
+    fn a_parent_that_stays_in_use_is_refused() {
+        let t = TestDir::new("stays-busy");
+        let parent = securefs::long_path(&t.0).unwrap();
+        let _other = occupy(&parent);
+        let waits = Cell::new(0);
+        let refused = Location::checked(
+            &|| winexetrust::verify_folder_with(&parent, &|_, _| Ok(())),
+            &|_| waits.set(waits.get() + 1),
+        )
+        .err()
+        .unwrap();
+        assert!(refused.in_use(), "{refused:?}");
+        assert_eq!(refused.path, parent);
+        assert!(waits.get() > 0);
+    }
+
+    /// 正式的檢查：一般使用者能更改上層資料夾時，不論有沒有經過連結都拒絕，也不建立任何東西。
+    #[test]
+    fn a_parent_that_users_may_change_is_refused() {
+        let t = TestDir::new("parent");
+        let (real, link) = (t.0.join("real"), t.0.join("link"));
+        fs::create_dir(&real).unwrap();
+        junction(&link, &real);
+        for parent in [&real, &link] {
+            assert!(Location::in_folder(parent).is_err());
+            assert!(!has_leftovers(parent).unwrap());
+        }
+        fs::remove_dir(&link).unwrap();
+    }
+
+    /// 正式的位置與正式的檢查，但不啟動任何東西。以管理員執行（CI）時必須準備成功，
+    /// 上層是連結時也一樣；連結開放給一般使用者更改後就拒絕。
+    /// 以一般權限執行時必須在啟動前就失敗。各種情況都不留下檔案。
     #[test]
     fn program_files_is_accepted_when_elevated_and_never_falls_back() {
         let program_files = PathBuf::from(std::env::var_os("ProgramFiles").unwrap());
-        let dir = program_files.join(format!("rdswitch-update-test-{}", std::process::id()));
-        let elevated = match fs::create_dir(&dir) {
+        let base = program_files.join(format!("rdswitch-update-test-{}", std::process::id()));
+        let elevated = match fs::create_dir(&base) {
             Ok(()) => true,
             Err(e) if e.kind() == io::ErrorKind::PermissionDenied => false,
             Err(e) => panic!("{e}"),
         };
-        let mut launched = false;
-        let e = Stage::new(&dir)
-            .run(DATA, &mut |staged| {
-                assert!(staged.installer.starts_with(&program_files));
-                assert!(staged.temp.starts_with(&program_files));
-                launched = true;
-                Err(io::ErrorKind::Other.into())
-            })
-            .unwrap_err();
-        assert_eq!(launched, elevated, "{e:?}");
-        assert_eq!(matches!(e, StageError::Launch(_)), elevated, "{e:?}");
-        assert!(!dir.exists());
+        let prepare = |parent: &Path| {
+            let location = Location::in_folder(parent).unwrap();
+            let mut launched = false;
+            let e = Stage::new(&location)
+                .run(DATA, &mut |staged| {
+                    assert!(staged.installer.starts_with(&program_files));
+                    assert!(staged.temp.starts_with(&program_files));
+                    launched = true;
+                    Err(io::ErrorKind::Other.into())
+                })
+                .unwrap_err();
+            assert_eq!(launched, elevated, "{e:?}");
+            assert_eq!(matches!(e, StageError::Launch(_)), elevated, "{e:?}");
+            assert!(!has_leftovers(parent).unwrap());
+        };
+        if !elevated {
+            return prepare(&program_files);
+        }
+        let real = base.join("real");
+        let link = base.join("link");
+        fs::create_dir(&real).unwrap();
+        junction(&link, &real);
+        prepare(&real);
+        prepare(&link);
+        let granted = Command::new("icacls")
+            .arg(&link)
+            .args(["/grant", "*S-1-5-32-545:M", "/L"])
+            .output()
+            .unwrap();
+        assert!(granted.status.success(), "{granted:?}");
+        let refused = Location::in_folder(&link).err().map(|e| e.path);
+        assert_eq!(refused, Some(link.clone()));
+        fs::remove_dir(&link).unwrap();
+        fs::remove_dir_all(&base).unwrap();
     }
 
     fn staged() -> Staged {
@@ -672,5 +947,30 @@ mod tests {
         for line in code.iter().filter(|l| l.starts_with("System::Call")) {
             assert!(!line.replace("${NAME}", "").contains('$'), "{line}");
         }
+    }
+
+    /// 安裝程式已提升權限，啟動本程式不可經過 shell（會查詢使用者可改寫的 HKCU 檔案關聯）。
+    #[test]
+    fn the_installer_hook_starts_the_app_without_the_shell() {
+        let code: Vec<&str> = include_str!("../../windows/hooks.nsh")
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty() && !l.starts_with(';'))
+            .collect();
+        let position = |line: &str| {
+            code.iter()
+                .position(|l| *l == line)
+                .unwrap_or_else(|| panic!("缺少 {line}"))
+        };
+        for forbidden in ["ExecShell", "ShellExecute", "RunAsUser"] {
+            assert!(!code.iter().any(|l| l.contains(forbidden)), "{forbidden}");
+        }
+        position(r#"Exec '"$INSTDIR\${MAINBINARYNAME}.exe" ${ARGS}'"#);
+        position("!define /redef MUI_FINISHPAGE_RUN_FUNCTION RdswitchRunFromFinishPage");
+        // 先還原環境，再停用範本的重新啟動，最後才啟動
+        let restored = position("!insertmacro RDSWITCH_RESTORE_ENV TMP");
+        let disabled = position(r#"StrCpy $CMDLINE """#);
+        let started = position(r#"!insertmacro RDSWITCH_RUN_APP "$R9""#);
+        assert!(restored < disabled && disabled < started);
     }
 }

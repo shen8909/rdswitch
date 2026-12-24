@@ -116,6 +116,8 @@ const TABLE: &[(&str, [&str; 4])] = &[
     ("tray.default_item", ["{name}（官方預設）", "{name} (RustDesk default)", "{name}（官方默认）", "{name}（公式デフォルト）"]),
     ("tray.official", ["官方預設", "RustDesk default", "官方默认", "公式デフォルト"]),
     ("tray.custom", ["自訂設定", "Custom settings", "自定义设置", "カスタム設定"]),
+    ("tray.unknown", ["無法得知", "Unknown", "无法得知", "不明"]),
+    ("tray.switch_blocked", ["切換已停用，原因請見主視窗", "Switching is turned off (see the main window)", "切换已停用，原因请见主窗口", "切り替えは無効です（理由はウィンドウに表示）"]),
     ("tray.more", ["其他", "More", "其他", "その他"]),
     ("tray.autostart", ["開機自動啟動", "Start at login", "开机自动启动", "ログイン時に起動"]),
     ("autostart.unknown_command", ["（無法讀取排程的內容）", "(the task could not be read)", "（无法读取计划任务的内容）", "（タスクの内容を読み取れません）"]),
@@ -124,6 +126,9 @@ const TABLE: &[(&str, [&str; 4])] = &[
     ("tray.update", ["有新版本 {version}（點此開啟）", "Update available: {version} (click to open)", "有新版本 {version}（点此打开）", "新しいバージョン {version} があります（クリックで開く）"]),
     ("tray.tooltip", ["RustDesk：{name}", "RustDesk: {name}", "RustDesk：{name}", "RustDesk：{name}"]),
     ("toast.switched", ["已切換到「{name}」", "Switched to “{name}”", "已切换到“{name}”", "「{name}」に切り替えました"]),
+    ("toast.quit_waiting", ["正在等進行中的操作完成，之後會自動結束", "Waiting for the current operation to finish; the app will then quit", "正在等待进行中的操作完成，之后会自动退出", "実行中の処理が終わるのを待っています。完了後に自動的に終了します"]),
+    ("err.closing", ["程式正在結束，沒有執行這個操作", "The app is closing, so this was not done", "程序正在退出，未执行此操作", "アプリを終了しているため、この操作は行われませんでした"]),
+    ("err.previous_failed", ["前一個操作失敗，因此沒有繼續。請先確認錯誤，再試一次", "The previous operation failed, so this was not done. Check that error first, then try again.", "前一个操作失败，因此没有继续。请先确认错误，再试一次", "前の処理が失敗したため、続行しませんでした。先にエラーを確認してから、もう一度お試しください"]),
     ("err.name_required", ["請輸入名稱", "Please enter a name", "请输入名称", "名前を入力してください"]),
     (
         "err.default_reserved",
@@ -287,6 +292,24 @@ const TABLE: &[(&str, [&str; 4])] = &[
         ],
     ),
     (
+        "err.service_stopped",
+        [
+            "RustDesk 已安裝為系統服務，但服務目前沒有執行，這時切換不會生效。請先啟動 RustDesk 服務再試一次（Windows：在「服務」中啟動 RustDesk Service；Linux：執行 sudo systemctl start rustdesk）",
+            "RustDesk is installed as a system service, but the service is not running, so switching would have no effect. Start the RustDesk service and try again (Windows: start “RustDesk Service” in the Services app; Linux: run sudo systemctl start rustdesk).",
+            "RustDesk 已安装为系统服务，但服务当前没有运行，此时切换不会生效。请先启动 RustDesk 服务再试一次（Windows：在“服务”中启动 RustDesk Service；Linux：运行 sudo systemctl start rustdesk）",
+            "RustDesk はシステムサービスとしてインストールされていますが、サービスが実行されていないため、切り替えても反映されません。RustDesk サービスを開始してから再度お試しください（Windows：「サービス」で RustDesk Service を開始、Linux：sudo systemctl start rustdesk を実行）",
+        ],
+    ),
+    (
+        "err.service_unknown",
+        [
+            "無法確認 RustDesk 的系統服務是否正在執行，因此無法切換：{err}。請確認 RustDesk 服務已啟動再試一次（Windows：「服務」中的 RustDesk Service；Linux：systemctl status rustdesk）",
+            "Could not confirm that the RustDesk system service is running, so the server cannot be switched: {err}. Make sure the RustDesk service is started and try again (Windows: “RustDesk Service” in the Services app; Linux: systemctl status rustdesk).",
+            "无法确认 RustDesk 的系统服务是否正在运行，因此无法切换：{err}。请确认 RustDesk 服务已启动再试一次（Windows：“服务”中的 RustDesk Service；Linux：systemctl status rustdesk）",
+            "RustDesk のシステムサービスが実行中かどうかを確認できないため、切り替えできません：{err}。RustDesk サービスが開始されていることを確認してから再度お試しください（Windows：「サービス」の RustDesk Service、Linux：systemctl status rustdesk）",
+        ],
+    ),
+    (
         "err.service_unsupported_macos",
         [
             "macOS 上以系統服務型態安裝的 RustDesk 暫不支援切換伺服器：本程式無法確認 RustDesk 不會被一般使用者替換，因此不會以管理員權限執行它。請改用未安裝系統服務的 RustDesk（不安裝服務／免安裝），或直接在 RustDesk 的設定中修改伺服器",
@@ -298,6 +321,18 @@ const TABLE: &[(&str, [&str; 4])] = &[
     (
         "err.elevate_cancelled",
         ["已取消授權，未做任何變更", "Authorization was cancelled; nothing was changed", "已取消授权，未做任何更改", "認証がキャンセルされました。変更は行われていません"],
+    ),
+    (
+        "err.elevate_timeout",
+        ["等待授權逾時，已取消切換，未做任何變更", "Timed out waiting for authorization; the switch was cancelled and nothing was changed", "等待授权超时，已取消切换，未做任何更改", "認証の待機がタイムアウトしたため、切り替えを中止しました。変更は行われていません"],
+    ),
+    (
+        "err.update_auth_timeout",
+        ["等待授權逾時，已取消更新，未做任何變更", "Timed out waiting for authorization; the update was cancelled and nothing was changed", "等待授权超时，已取消更新，未做任何更改", "認証の待機がタイムアウトしたため、更新を中止しました。変更は行われていません"],
+    ),
+    (
+        "err.elevate_unknown",
+        ["切換失敗，而且無法確認設定是否已還原，請查看目前使用的伺服器，必要時再切換一次", "The switch failed, and it could not be confirmed whether the settings were restored. Check the current server and switch again if needed.", "切换失败，而且无法确认设置是否已还原，请查看当前使用的服务器，必要时再切换一次", "切り替えに失敗し、設定が元に戻ったか確認できませんでした。現在のサーバーを確認し、必要であればもう一度切り替えてください"],
     ),
     (
         "err.elevate_failed",
@@ -335,10 +370,10 @@ const TABLE: &[(&str, [&str; 4])] = &[
     (
         "trust.redirected",
         [
-            "路徑經過連結、掛載點或對應的磁碟代號，實際位置不同",
-            "the path goes through a link, mount point, or mapped drive letter and leads to a different location",
-            "路径经过链接、挂载点或映射的盘符，实际位置不同",
-            "パスがリンク、マウントポイント、または割り当てられたドライブ文字を経由しており、実際の場所が異なります",
+            "路徑經過無法確認安全的連結（例如通往網路位置）、掛載點或對應的磁碟代號",
+            "the path goes through a link that cannot be confirmed as safe (for example, one that leads to a network location), a mount point, or a mapped drive letter",
+            "路径经过无法确认安全的链接（例如通往网络位置）、挂载点或映射的盘符",
+            "パスが、安全性を確認できないリンク（ネットワーク上の場所を指すものなど）、マウントポイント、または割り当てられたドライブ文字を経由しています",
         ],
     ),
     ("trust.wrong_type", ["不是一般的檔案或資料夾", "not a regular file or folder", "不是普通的文件或文件夹", "通常のファイルまたはフォルダーではありません"]),
@@ -348,6 +383,51 @@ const TABLE: &[(&str, [&str; 4])] = &[
     ("trust.no_acl", ["沒有設定權限，任何人都能更改", "no permissions are set, so anyone can change it", "没有设置权限，任何人都能更改", "アクセス許可が設定されておらず、誰でも変更できます"]),
     ("trust.unknown_entry", ["含有無法判讀的權限設定", "it has a permission entry that cannot be interpreted", "含有无法解读的权限设置", "解釈できないアクセス許可の設定が含まれています"]),
     ("trust.unreadable", ["無法確認權限：{err}", "its permissions could not be checked: {err}", "无法确认权限：{err}", "アクセス許可を確認できません：{err}"]),
+    (
+        "err.unsafe_install",
+        [
+            "無法確認 rdswitch 的安裝位置只有系統管理員能更改，因此沒有啟動。\n\n程式：{exe}\n有問題的位置：{path}\n原因：{reason}\n\nrdswitch 以系統管理員權限執行，其他程式若能更改這裡的檔案，就能藉此取得系統管理員權限。\n\n處理方式：重新執行 rdswitch 的安裝程式，在選擇資料夾時改成\n{folder}\n安裝程式會先帶出原本的位置，請記得更改。安裝完成後，請刪除原本位置的 rdswitch.exe 與 uninstall.exe。伺服器清單與設定會保留。",
+            "rdswitch did not start because it could not confirm that only administrators can change the location it is installed in.\n\nProgram: {exe}\nUnsafe location: {path}\nReason: {reason}\n\nrdswitch runs with administrator privileges, so any program that can change the files here could gain them too.\n\nWhat to do: run the rdswitch installer again and change the destination folder to\n{folder}\nThe installer fills in the previous location, so make sure to change it. After installing, delete rdswitch.exe and uninstall.exe from the previous location. Your servers and settings are kept.",
+            "无法确认 rdswitch 的安装位置只有系统管理员能更改，因此没有启动。\n\n程序：{exe}\n有问题的位置：{path}\n原因：{reason}\n\nrdswitch 以管理员权限运行，其他程序如果能更改这里的文件，就能借此获得管理员权限。\n\n处理方法：重新运行 rdswitch 的安装程序，在选择文件夹时改为\n{folder}\n安装程序会先填入原来的位置，请记得更改。安装完成后，请删除原来位置的 rdswitch.exe 和 uninstall.exe。服务器列表和设置会保留。",
+            "rdswitch のインストール先を変更できるのが管理者だけであることを確認できないため、起動しませんでした。\n\nプログラム：{exe}\n問題のある場所：{path}\n理由：{reason}\n\nrdswitch は管理者権限で実行されるため、ここにあるファイルを変更できるプログラムは管理者権限を取得できてしまいます。\n\n対処方法：rdswitch のインストーラーをもう一度実行し、インストール先フォルダーを次の場所に変更してください\n{folder}\nインストーラーには以前の場所が入力されているので、必ず変更してください。インストール後、以前の場所にある rdswitch.exe と uninstall.exe を削除してください。サーバーの一覧と設定は保持されます。",
+        ],
+    ),
+    (
+        "err.install_fix_location",
+        [
+            "無法確認 rdswitch 的安裝位置只有系統管理員能更改，因此沒有啟動。\n\n程式：{exe}\n有問題的位置：{path}\n原因：{reason}\n\nrdswitch 以系統管理員權限執行，其他程式若能更改這裡的檔案，就能藉此取得系統管理員權限。\n\n處理方式：rdswitch 已經安裝在建議的資料夾，不需要重新安裝或刪除檔案。請系統管理員依上述原因修正有問題的位置（例如移除其他帳號的修改權限），再啟動 rdswitch。",
+            "rdswitch did not start because it could not confirm that only administrators can change the location it is installed in.\n\nProgram: {exe}\nUnsafe location: {path}\nReason: {reason}\n\nrdswitch runs with administrator privileges, so any program that can change the files here could gain them too.\n\nWhat to do: rdswitch is already installed in the recommended folder, so do not reinstall it or delete any files. Ask an administrator to correct the unsafe location according to the reason above (for example, by removing other accounts' permission to modify it), then start rdswitch again.",
+            "无法确认 rdswitch 的安装位置只有系统管理员能更改，因此没有启动。\n\n程序：{exe}\n有问题的位置：{path}\n原因：{reason}\n\nrdswitch 以管理员权限运行，其他程序如果能更改这里的文件，就能借此获得管理员权限。\n\n处理方法：rdswitch 已经安装在建议的文件夹，不需要重新安装或删除文件。请系统管理员根据上述原因修正有问题的位置（例如移除其他账户的修改权限），再启动 rdswitch。",
+            "rdswitch のインストール先を変更できるのが管理者だけであることを確認できないため、起動しませんでした。\n\nプログラム：{exe}\n問題のある場所：{path}\n理由：{reason}\n\nrdswitch は管理者権限で実行されるため、ここにあるファイルを変更できるプログラムは管理者権限を取得できてしまいます。\n\n対処方法：rdswitch はすでに推奨フォルダーにインストールされているため、再インストールもファイルの削除も不要です。上記の理由に従って問題のある場所を管理者が修正し（ほかのアカウントの変更権限を削除するなど）、rdswitch をもう一度起動してください。",
+        ],
+    ),
+    (
+        "err.install_linked",
+        [
+            "rdswitch 的安裝路徑經過連結，而無法確認只有系統管理員能更改這條路徑，因此沒有啟動。\n\n程式：{exe}\n有問題的位置：{path}\n原因：{reason}\n\n連結（例如把 Program Files 移到其他磁碟時留下的連結）若能由其他人更改，就可能被改指到別的地方。rdswitch 只接受通往本機磁碟、而且只有系統管理員能更改的連結。\n\n處理方式：重新執行 rdswitch 的安裝程式，在選擇資料夾時改成實際位置\n{folder}\n安裝程式會先帶出原本的位置，請記得更改。這兩個位置是同一個資料夾，安裝後請不要刪除裡面的檔案。伺服器清單與設定會保留。",
+            "rdswitch did not start because its install path goes through a link, and it could not confirm that only administrators can change this path.\n\nProgram: {exe}\nUnsafe location: {path}\nReason: {reason}\n\nIf others can change a link (for example the one left behind when Program Files is moved to another drive), they could point it somewhere else. rdswitch only accepts links that lead to a local disk and that only administrators can change.\n\nWhat to do: run the rdswitch installer again and change the destination folder to the actual location\n{folder}\nThe installer fills in the previous location, so make sure to change it. Both locations are the same folder, so do not delete the files in it after installing. Your servers and settings are kept.",
+            "rdswitch 的安装路径经过链接，而无法确认只有系统管理员能更改这条路径，因此没有启动。\n\n程序：{exe}\n有问题的位置：{path}\n原因：{reason}\n\n链接（例如把 Program Files 移到其他磁盘时留下的链接）如果能由其他人更改，就可能被改为指向别的地方。rdswitch 只接受通往本机磁盘、而且只有系统管理员能更改的链接。\n\n处理方法：重新运行 rdswitch 的安装程序，在选择文件夹时改为实际位置\n{folder}\n安装程序会先填入原来的位置，请记得更改。这两个位置是同一个文件夹，安装后请不要删除里面的文件。服务器列表和设置会保留。",
+            "rdswitch のインストール先のパスがリンクを経由しており、このパスを変更できるのが管理者だけであることを確認できないため、起動しませんでした。\n\nプログラム：{exe}\n問題のある場所：{path}\n理由：{reason}\n\nリンク（Program Files を別のドライブに移動したときに残したリンクなど）をほかの人が変更できると、別の場所を指すように変えられるおそれがあります。rdswitch が受け付けるのは、ローカルディスクを指し、管理者だけが変更できるリンクのみです。\n\n対処方法：rdswitch のインストーラーをもう一度実行し、インストール先フォルダーを実際の場所に変更してください\n{folder}\nインストーラーには以前の場所が入力されているので、必ず変更してください。どちらの場所も同じフォルダーなので、インストール後に中のファイルを削除しないでください。サーバーの一覧と設定は保持されます。",
+        ],
+    ),
+    (
+        "err.install_in_use",
+        [
+            "rdswitch 的檔案正由其他程式使用，無法完成啟動前的安全檢查，因此沒有啟動。\n\n程式：{exe}\n使用中的檔案：{path}\n\n可能是防毒軟體或備份程式正在處理這個檔案。請稍候再啟動 rdswitch。如果一直發生，請關閉正在使用這個檔案的程式，或重新啟動電腦。",
+            "rdswitch did not start because one of its files is in use by another program, so the safety check before starting could not be completed.\n\nProgram: {exe}\nFile in use: {path}\n\nAntivirus or backup software may be working on this file. Wait a moment and start rdswitch again. If this keeps happening, close the program that is using the file, or restart the computer.",
+            "rdswitch 的文件正被其他程序使用，无法完成启动前的安全检查，因此没有启动。\n\n程序：{exe}\n使用中的文件：{path}\n\n可能是杀毒软件或备份程序正在处理这个文件。请稍候再启动 rdswitch。如果一直发生，请关闭正在使用这个文件的程序，或重新启动电脑。",
+            "rdswitch のファイルが別のプログラムで使用されており、起動前の安全確認を完了できないため、起動しませんでした。\n\nプログラム：{exe}\n使用中のファイル：{path}\n\nウイルス対策ソフトやバックアップソフトがこのファイルを処理している可能性があります。しばらくしてから rdswitch をもう一度起動してください。繰り返し発生する場合は、このファイルを使用しているプログラムを終了するか、コンピューターを再起動してください。",
+        ],
+    ),
+    (
+        "err.install_download",
+        [
+            "安裝程式的下載網址（按 Ctrl+C 可複製這則訊息）：\n{url}",
+            "Download the installer here (press Ctrl+C to copy this message):\n{url}",
+            "安装程序的下载网址（按 Ctrl+C 可复制这条消息）：\n{url}",
+            "インストーラーのダウンロード先（Ctrl+C でこのメッセージをコピーできます）：\n{url}",
+        ],
+    ),
     (
         "err.mismatch",
         [
@@ -402,6 +482,8 @@ const TABLE: &[(&str, [&str; 4])] = &[
             "切り替えに失敗し、以前の設定に完全には戻せませんでした。新旧の設定が混在している可能性があるため、もう一度切り替えてください：{err}（復元の失敗：{detail}）",
         ],
     ),
+    ("err.command_timeout", ["沒有在時限內完成", "it did not finish in time", "未在限定时间内完成", "時間内に完了しませんでした"]),
+    ("err.command_output_held", ["已執行完畢，但無法取得完整的輸出", "it finished, but its complete output could not be read", "已执行完毕，但无法获取完整的输出", "実行は終了しましたが、出力をすべて取得できませんでした"]),
     ("err.run_rustdesk", ["無法執行 RustDesk：{err}", "Cannot run RustDesk: {err}", "无法运行 RustDesk：{err}", "RustDesk を実行できません：{err}"]),
     (
         "err.rustdesk_needs_admin",
@@ -415,6 +497,61 @@ const TABLE: &[(&str, [&str; 4])] = &[
     (
         "err.option_failed",
         ["rustdesk --option {key} 失敗（{status}）", "rustdesk --option {key} failed ({status})", "rustdesk --option {key} 失败（{status}）", "rustdesk --option {key} が失敗しました（{status}）"],
+    ),
+    // 以下兩個是 {reason} 的內容，接在後面四個訊息的開頭，因此結尾不加標點
+    (
+        "account.other",
+        [
+            "登入 Windows 的帳號與執行 rdswitch 的系統管理員帳號不同",
+            "The account signed in to Windows is not the administrator account running rdswitch",
+            "登录 Windows 的账户与运行 rdswitch 的管理员账户不同",
+            "Windows にサインインしているアカウントと、rdswitch を実行している管理者アカウントが異なります",
+        ],
+    ),
+    (
+        "account.unknown",
+        [
+            "無法確認登入 Windows 的帳號與執行 rdswitch 的帳號是否相同",
+            "It could not be confirmed that rdswitch is running under the account signed in to Windows",
+            "无法确认登录 Windows 的账户与运行 rdswitch 的账户是否相同",
+            "Windows にサインインしているアカウントと、rdswitch を実行しているアカウントが同じかどうかを確認できません",
+        ],
+    ),
+    (
+        "warn.account_switch",
+        [
+            "{reason}。為避免改到另一個帳號的設定，已停用切換伺服器與「開機自動啟動」。請直接在 RustDesk 的設定中修改伺服器，或將 RustDesk 安裝為系統服務後再用本程式切換。",
+            "{reason}. To avoid changing another account's settings, switching servers and “Start at login” are turned off. Change the server in RustDesk's own settings, or install RustDesk as a system service and then switch with this app.",
+            "{reason}。为避免改到另一个账户的设置，已停用切换服务器与“开机自动启动”。请直接在 RustDesk 的设置中修改服务器，或将 RustDesk 安装为系统服务后再用本程序切换。",
+            "{reason}。別のアカウントの設定を変更しないように、サーバーの切り替えと「ログイン時に起動」を無効にしました。RustDesk の設定でサーバーを直接変更するか、RustDesk をシステムサービスとしてインストールしてから、このアプリで切り替えてください。",
+        ],
+    ),
+    (
+        "warn.account_autostart",
+        [
+            "{reason}。已停用「開機自動啟動」，以免排程綁定到另一個帳號。切換伺服器不受影響。",
+            "{reason}. “Start at login” is turned off so that the startup task is not tied to another account. Switching servers is not affected.",
+            "{reason}。已停用“开机自动启动”，以免计划任务绑定到另一个账户。切换服务器不受影响。",
+            "{reason}。スタートアップタスクが別のアカウントに関連付けられないように、「ログイン時に起動」を無効にしました。サーバーの切り替えには影響しません。",
+        ],
+    ),
+    (
+        "err.account_switch",
+        [
+            "{reason}，已取消切換，沒有變更任何設定。請直接在 RustDesk 的設定中修改伺服器，或將 RustDesk 安裝為系統服務後再切換",
+            "{reason}, so the switch was cancelled and nothing was changed. Change the server in RustDesk's own settings, or install RustDesk as a system service and try again.",
+            "{reason}，已取消切换，没有更改任何设置。请直接在 RustDesk 的设置中修改服务器，或将 RustDesk 安装为系统服务后再切换",
+            "{reason}。切り替えを中止し、設定は変更していません。RustDesk の設定でサーバーを直接変更するか、RustDesk をシステムサービスとしてインストールしてから再度お試しください",
+        ],
+    ),
+    (
+        "err.account_autostart",
+        [
+            "{reason}，沒有建立開機排程，以免它綁定到另一個帳號",
+            "{reason}, so the startup task was not created; it could be tied to another account.",
+            "{reason}，没有创建开机计划任务，以免它绑定到另一个账户",
+            "{reason}。別のアカウントに関連付けられないように、スタートアップタスクは作成しませんでした",
+        ],
     ),
     (
         "err.autostart_no_user",
@@ -433,6 +570,10 @@ const TABLE: &[(&str, [&str; 4])] = &[
             "本程序位于普通用户可写入（或无法确认安全）的位置：{path}（{err}）。以最高权限在开机时运行它，会让其他程序能通过替换文件获得管理员权限，因此拒绝创建开机计划任务。请将本程序安装到 Program Files 后再开启此功能",
             "このアプリは一般ユーザーが書き込める（または安全性を確認できない）場所にあります：{path}（{err}）。ログイン時に最高権限で実行すると、ファイルを置き換えることで他のプログラムが管理者権限を得られるため、スタートアップタスクを作成しませんでした。Program Files にインストールしてから再度お試しください",
         ],
+    ),
+    (
+        "err.autostart_query",
+        ["無法確認目前是否已開機自動啟動，沒有變更：{err}", "Could not determine whether “Start at login” is on, so nothing was changed: {err}", "无法确认当前是否已开机自动启动，未做更改：{err}", "ログイン時の自動起動が有効かどうかを確認できなかったため、変更していません：{err}"],
     ),
     ("err.task_failed", ["排程工作操作失敗：{err}", "Scheduled task operation failed: {err}", "计划任务操作失败：{err}", "タスクスケジューラの操作に失敗しました：{err}"]),
     ("err.update_check", ["無法檢查更新：{err}", "Cannot check for updates: {err}", "无法检查更新：{err}", "更新を確認できません：{err}"]),
@@ -470,6 +611,15 @@ const TABLE: &[(&str, [&str; 4])] = &[
             "The update file no longer matched the content whose signature was verified. The update was stopped; nothing was changed.",
             "安装前发现更新文件与通过签名验证的内容不同，已中止更新，未做任何更改",
             "インストール前に、更新ファイルが署名を検証した内容と異なることを検出しました。更新を中止し、変更は行っていません",
+        ],
+    ),
+    (
+        "err.update_not_newer",
+        [
+            "電腦上已安裝相同或較新的版本，已中止更新，未做任何變更。請結束並重新開啟本程式",
+            "The same or a newer version is already installed. The update was stopped; nothing was changed. Quit this app and open it again.",
+            "电脑上已安装相同或较新的版本，已中止更新，未做任何更改。请退出并重新打开本程序",
+            "同じかより新しいバージョンがすでにインストールされています。更新を中止し、変更は行っていません。このアプリを終了して、もう一度開いてください",
         ],
     ),
     (
@@ -559,6 +709,18 @@ mod tests {
             "err.unelevated_failed",
             "err.untrusted_exe",
             "err.unprotected_exe",
+            "account.other",
+            "account.unknown",
+            "warn.account_switch",
+            "warn.account_autostart",
+            "err.account_switch",
+            "err.account_autostart",
+            "tray.switch_blocked",
+            "tray.unknown",
+            "err.elevate_timeout",
+            "err.elevate_unknown",
+            "err.update_auth_timeout",
+            "err.update_not_newer",
             "trust.not_local",
             "trust.redirected",
             "trust.wrong_type",
@@ -568,6 +730,11 @@ mod tests {
             "trust.no_acl",
             "trust.unknown_entry",
             "trust.unreadable",
+            "err.unsafe_install",
+            "err.install_fix_location",
+            "err.install_linked",
+            "err.install_in_use",
+            "err.install_download",
         ] {
             assert!(TABLE.iter().any(|(k, _)| *k == key), "缺少鍵：{key}");
         }

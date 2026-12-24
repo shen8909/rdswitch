@@ -111,3 +111,24 @@ jobs:
         run: |
           cargo clippy --locked --manifest-path src-tauri/Cargo.toml --features macos-helper --bin rdswitch-helper -- -D warnings
           cargo build --locked --manifest-path src-tauri/Cargo.toml --features macos-helper --bin rdswitch-helper
+
+      # 以下只在 Windows：NSIS 安裝程式與掛鉤（src-tauri/windows/hooks.nsh）在別處不會被編譯。
+      # 放在這個作業裡，沿用編譯快取，也受同一個必要狀態檢查保護。
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        if: runner.os == 'Windows'
+        with:
+          node-version: 22
+
+      # 只編譯安裝程式，不簽章也不執行
+      - name: 編譯 NSIS 安裝程式
+        if: runner.os == 'Windows'
+        timeout-minutes: 20
+        # bash：任一指令失敗就停止；PowerShell 呼叫 npm 時也會吃掉 "--"
+        shell: bash
+        run: |
+          npm ci --ignore-scripts
+          npm run tauri build -- --debug --bundles nsis --no-sign --ci -- --locked
+
+      - name: 檢查掛鉤依賴的 NSIS 範本行為
+        if: runner.os == 'Windows'
+        run: node scripts/check-nsis.mjs

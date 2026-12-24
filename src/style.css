@@ -111,11 +111,13 @@ body:has(> #toast:not([hidden])) #groups { padding-bottom: 9rem; }
   transition: background-color .14s, border-color .14s, color .14s;
 }
 .btn:hover { border-color: var(--acc); }
-.btn:disabled, .btn[aria-disabled="true"] { opacity: .55; cursor: default; }
-.btn:disabled:hover, .btn[aria-disabled="true"]:hover { border-color: var(--line); }
-.btn.pri:disabled:hover { border-color: var(--acc); }
 .btn.pri { background: var(--acc); border-color: var(--acc); color: var(--on-acc); }
 .btn.pri:hover { background: var(--acc-hover); border-color: var(--acc-hover); }
+/* 停用：以平淡的底色與次要文字表示，不用半透明，文字才讀得清楚（淺色 4.82:1、深色 5.99:1） */
+.btn:is(:disabled, [aria-disabled="true"]),
+.btn:is(:disabled, [aria-disabled="true"]):hover {
+  background: var(--bg); border-color: var(--line); color: var(--mute); cursor: default;
+}
 .icon-btn {
   min-width: 44px; min-height: 44px; display: grid; place-items: center;
   border: 0; border-radius: 8px; background: none; color: var(--mute);
@@ -151,7 +153,8 @@ body:has(> #toast:not([hidden])) #groups { padding-bottom: 9rem; }
 /* 附操作按鈕的警告：寬度不足時按鈕換到下一行 */
 .warn-action { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 14px; }
 .warn-action .warn-body { flex: 1 1 260px; min-width: 0; }
-.warn-action .btn { flex: none; color: var(--fg); }
+.warn-action .btn { flex: none; }
+.warn-action .btn:enabled { color: var(--fg); }
 
 /* ---- 目前狀態列 ---- */
 .statusbar {
@@ -161,8 +164,8 @@ body:has(> #toast:not([hidden])) #groups { padding-bottom: 9rem; }
 }
 .cur-info { flex: 1; min-width: 0; display: flex; align-items: center; gap: 4px 10px; flex-wrap: wrap; padding: 4px 0; }
 .statusbar .label { font-size: 13px; color: var(--mute); }
-.statusbar .cur-name { font-weight: 650; }
-.statusbar .cur-srv { font: 13px ui-monospace, "Cascadia Mono", Consolas, monospace; color: var(--mute); min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.statusbar .cur-name { font-weight: 650; min-width: 0; overflow-wrap: anywhere; }
+.statusbar .cur-srv { font: 13px ui-monospace, "Cascadia Mono", Consolas, monospace; color: var(--mute); min-width: 0; overflow-wrap: anywhere; }
 .dot { flex: none; width: 9px; height: 9px; border-radius: 50%; background: var(--ok-ring); }
 
 /* ---- 伺服器連線狀態：圓點 + 文字（不只靠顏色區分）---- */
@@ -193,6 +196,8 @@ body:has(> #toast:not([hidden])) #groups { padding-bottom: 9rem; }
 .row > .more, .row > .more-ph { grid-column: 5; }
 .name { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .srv { font: 13px ui-monospace, "Cascadia Mono", Consolas, monospace; color: var(--mute); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* 滑鼠可從提示看到被截斷的全文；鍵盤操作時沒有提示，改為展開焦點所在的那一列 */
+.row:has(:focus-visible) :is(.name, .srv) { white-space: normal; overflow-wrap: anywhere; }
 .badge { font: 12px system-ui, sans-serif; color: var(--mute); border: 1px solid var(--line); border-radius: 5px; padding: 0 5px; margin-left: 6px; vertical-align: 1px; font-weight: 400; }
 .star {
   min-width: 44px; min-height: 44px; display: grid; place-items: center;
@@ -244,6 +249,7 @@ body:has(> #toast:not([hidden])) #groups { padding-bottom: 9rem; }
   content: ""; position: absolute; top: 3px; left: 3px; width: 20px; height: 20px; border-radius: 50%;
   background: #fff; box-shadow: 0 1px 3px rgba(0, 0, 0, .3); transition: transform .16s;
 }
+.switch:disabled { opacity: .55; cursor: default; }
 .switch:checked { background: var(--acc); }
 /* 開啟時圓鈕改用 --on-acc：對軌道 淺色 5.33:1、深色 6.45:1（深色模式用白色只有 2.33:1） */
 .switch:checked::after { transform: translateX(18px); background: var(--on-acc); }

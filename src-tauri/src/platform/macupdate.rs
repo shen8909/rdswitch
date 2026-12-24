@@ -6,6 +6,7 @@
 //!
 //! 不能「先檢查權限，可寫才交給外掛」：檢查之後權限或旗標可以再被改掉，外掛就會走回它的授權步驟。
 
+use super::bounded;
 use super::rootstep::{self, Fingerprint, RootStepError};
 use crate::elevate::{sh_quote, valid_abs_path, SAFE_PATH};
 use crate::trust::{self, NodeFacts};
@@ -14,6 +15,7 @@ use std::io::{self, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::Duration;
 
 /// root 的家目錄：只有 root 可讀寫，且與 /Applications 在同一個磁碟卷宗，能以改名的方式搬移。
 pub const ROOT_WORK: &str = "/private/var/root";
@@ -23,6 +25,10 @@ const SH: &str = "/bin/sh";
 const LOCALE: &str = "en_US.UTF-8";
 /// osascript 回報「使用者取消」的錯誤編號。
 const USER_CANCELED: i32 = -128;
+/// 以使用者身分解壓的時限；正常只要幾秒。
+const UNPACK_LIMIT: Duration = Duration::from_secs(120);
+/// 比對版本的時限。
+const COMPARE_LIMIT: Duration = Duration::from_secs(15);
 
 /// 以參數傳入指令與提示文字，不把它們拼進 AppleScript。
 const APPLESCRIPT: [&str; 3] = [
@@ -51,6 +57,7 @@ umask 022
 ///   用「先移走再放入」的話，其他程式能在中間搶先建立同名的資料夾或連結，讓新版被放進別處。
 ///   暫存區與 App 都在系統卷宗（APFS），一定支援對調；失敗就保持原狀。
 /// - 更新修改時間（讓 LaunchServices 重新讀取）在對調之前做，不去碰別人可寫的路徑。
+/// - 磁碟上的 App 已是相同或較新的版本時不替換，見 `rootstep::REQUIRE_NEWER`。
 const SCRIPT: &str = r#"set -eu
 PATH=/usr/bin:/bin:/usr/sbin:/sbin; export PATH
 LC_ALL=en_US.UTF-8; export LC_ALL
@@ -63,7 +70,7 @@ swap() {
 if [ -L "$5" ] || [ ! -d "$5" ]; then fail 66 "not an app folder: $5"; fi
 work=$(/usr/bin/mktemp -d "$1/rdswitch-update.XXXXXXXXXX")
 trap '/bin/rm -rf "$work"' EXIT
-trap 'exit 129' HUP INT TERM
+trap 'exit 129' HUP INT TERM PIPE
 /usr/bin/head -c "$4" < "$2" > "$work/update.tar.gz"
 sum=$(/usr/bin/shasum -a 256 "$work/update.tar.gz")
 if [ "${sum%% *}" != "$3" ]; then fail 65 "checksum mismatch"; fi
@@ -73,10 +80,34 @@ new="$work/new.app"
 odd=$(/usr/bin/find "$new" ! -type f ! -type d -o -type f -links +1)
 if [ -n "$odd" ]; then fail 66 "the update contains links or special files"; fi
 if [ ! -f "$new/Contents/Info.plist" ] || [ ! -d "$new/Contents/MacOS" ]; then fail 66 "the update is not an app"; fi
+require_newer "$(version "$new")" "$(version "$5")"
 /bin/chmod -R u+rwX,go+rX,go-w "$new"
 /usr/bin/touch -h "$new"
 if ! swap "$new" "$5"; then fail 67 "could not put the new version in place"; fi
 "#;
+
+/// sh 函式 `version App的路徑`：印出 App 的版本，讀不出時沒有輸出或不是版本。
+#[cfg(target_os = "macos")]
+const VERSION: &str = r#"version() {
+  /usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$1/Contents/Info.plist"
+}
+"#;
+
+/// 其他系統沒有 PlistBuddy；只供測試使用。
+#[cfg(not(target_os = "macos"))]
+const VERSION: &str = r#"version() {
+  /bin/sed -n 's:.*<string>\(.*\)</string>.*:\1:p' "$1/Contents/Info.plist"
+}
+"#;
+
+/// 以使用者身分比對版本的腳本。參數：`$1` 解壓好的新版、`$2` 要替換的 App。
+const COMPARE: &str = r#"require_newer "$(version "$1")" "$(version "$2")"
+"#;
+
+/// 以 root 執行的完整腳本。
+fn root_script() -> String {
+    [rootstep::REQUIRE_NEWER, VERSION, SCRIPT].concat()
+}
 
 #[derive(Debug)]
 pub enum MacUpdateError {
@@ -133,7 +164,9 @@ pub fn install(
         .open(&package)?
         .write_all(archive)?;
     let staged = dir.join("new.app");
-    extract(&package, &staged)?;
+    extract(&package, &staged, UNPACK_LIMIT)?;
+    // 直接替換的路徑只有這一次比對；需要授權時 root 會在安裝前再比對一次
+    ensure_newer(&staged, bundle)?;
     match replace(bundle, &staged, &SYSTEM_MOVES) {
         Ok(()) => {
             // 讓 Finder 與 LaunchServices 重新讀取 App；失敗不影響更新
@@ -165,16 +198,17 @@ fn staging_dir(bundle: &Path, temp: &Path) -> io::Result<tempfile::TempDir> {
 }
 
 /// 以使用者身分解壓到新建立的 `dest`，去掉壓縮檔裡最外層的資料夾名稱。
-fn extract(package: &Path, dest: &Path) -> io::Result<()> {
+/// 只寫入暫存資料夾，逾時中止不影響現有的 App。
+fn extract(package: &Path, dest: &Path, limit: Duration) -> io::Result<()> {
     fs::create_dir(dest)?;
-    let out = Command::new(SH)
+    let mut unpack = Command::new(SH);
+    unpack
         .env_clear()
         .env("PATH", SAFE_PATH)
         .env("LC_ALL", LOCALE)
         .args(["-c", UNPACK, "rdswitch-unpack"])
-        .args([package, dest])
-        .stdin(Stdio::null())
-        .output()?;
+        .args([package, dest]);
+    let out = bounded::output(&mut unpack, limit).map_err(|e| io::Error::other(e.to_string()))?;
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
         return Err(io::Error::other(format!("tar: {stderr}")));
@@ -186,6 +220,30 @@ fn extract(package: &Path, dest: &Path) -> io::Result<()> {
         ));
     }
     Ok(())
+}
+
+/// 磁碟上的 `bundle` 相同、較新或讀不出版本時回傳錯誤；判斷方式與 root 步驟相同，
+/// 見 `rootstep::REQUIRE_NEWER`。
+fn ensure_newer(staged: &Path, bundle: &Path) -> io::Result<()> {
+    let script = [rootstep::REQUIRE_NEWER, VERSION, COMPARE].concat();
+    let mut compare = Command::new(SH);
+    compare
+        .env_clear()
+        .env("PATH", SAFE_PATH)
+        .env("LC_ALL", LOCALE)
+        .args(["-c", &script, "rdswitch-compare"])
+        .args([staged, bundle]);
+    let out = bounded::output(&mut compare, COMPARE_LIMIT)
+        .map_err(|e| io::Error::other(e.to_string()))?;
+    if out.status.success() {
+        return Ok(());
+    }
+    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    if out.status.code() == Some(rootstep::NOT_NEWER_EXIT) {
+        crate::logging::warn("updater", &format!("已中止安裝，不降級：{stderr}"));
+        return Err(io::Error::other(crate::i18n::tr("err.update_not_newer")));
+    }
+    Err(io::Error::other(stderr))
 }
 
 #[derive(Debug)]
@@ -284,6 +342,10 @@ fn swap(_a: &Path, _b: &Path) -> io::Result<()> {
 ///
 /// App 的上層必須全部由 root 控制（只另外允許 admin 群組可寫）；否則一般使用者能在
 /// 授權後改變路徑指向的位置。
+///
+/// 刻意不設時限：osascript 一直屬於使用者，隨時結束得了，但結束它不保證 root 腳本也停止，
+/// 會變成一邊回報「已取消」、一邊仍在安裝。授權視窗由使用者自行取消；腳本以一次對調替換 App，
+/// 本程式不再等待而結束時，也不會留下只裝了一半的 App。
 pub fn install_as_root(
     bundle: &Path,
     package: &Path,
@@ -298,7 +360,7 @@ pub fn install_as_root(
             reason: "not on the system volume".into(),
         });
     }
-    let command = shell_command(SCRIPT, ROOT_WORK, package, expected, bundle)?;
+    let command = shell_command(&root_script(), ROOT_WORK, package, expected, bundle)?;
     let out = Command::new("/usr/bin/osascript")
         .env_clear()
         .env("PATH", SAFE_PATH)
@@ -366,6 +428,16 @@ mod tests {
     use std::os::unix::fs::symlink;
     use std::process::Output;
 
+    const OLD: &str = "0.3.0-rc.1";
+    const NEW: &str = "0.3.0";
+
+    fn plist(version: &str) -> String {
+        format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\"><dict>\n\
+             <key>CFBundleShortVersionString</key>\n<string>{version}</string>\n</dict></plist>\n"
+        )
+    }
+
     const FILE: u8 = b'0';
     const HARD_LINK: u8 = b'1';
     const SYMLINK: u8 = b'2';
@@ -406,7 +478,13 @@ mod tests {
         let mut all = vec![
             entry(DIR, 0o755, "rdswitch.app/", "", b""),
             entry(DIR, 0o755, "rdswitch.app/Contents/", "", b""),
-            entry(FILE, 0o644, "rdswitch.app/Contents/Info.plist", "", b"new"),
+            entry(
+                FILE,
+                0o644,
+                "rdswitch.app/Contents/Info.plist",
+                "",
+                plist(NEW).as_bytes(),
+            ),
             entry(DIR, 0o755, "rdswitch.app/Contents/MacOS/", "", b""),
             entry(
                 FILE,
@@ -423,23 +501,39 @@ mod tests {
     /// root 腳本。macOS 以外沒有 osascript，改用 Linux 對應的系統呼叫 renameat2(RENAME_EXCHANGE)。
     fn script() -> String {
         if cfg!(target_os = "macos") {
-            return SCRIPT.into();
+            return root_script();
         }
         let number = if cfg!(target_arch = "aarch64") {
             276
         } else {
             316
         };
-        with_swap(&format!(
+        let swap = format!(
             "/usr/bin/perl -e 'exit(syscall({number}, -100, $ARGV[0], -100, $ARGV[1], 2) != 0)' \"$1\" \"$2\""
-        ))
+        );
+        with_body(&root_script(), "swap", &swap)
     }
 
-    /// 把腳本裡的對調換成其他指令。
-    fn with_swap(body: &str) -> String {
-        let (head, rest) = SCRIPT.split_once("swap() {\n").unwrap();
+    /// 把腳本裡的函式 `name` 換成其他指令。
+    fn with_body(script: &str, name: &str, body: &str) -> String {
+        let start = format!("\n{name}() {{\n");
+        let (head, rest) = script.split_once(&start).unwrap();
         let (_, tail) = rest.split_once("\n}\n").unwrap();
-        format!("{head}swap() {{\n{body}\n}}\n{tail}")
+        format!("{head}{start}{body}\n}}\n{tail}")
+    }
+
+    /// 解壓卡住時要在時限內放棄，而且只動到暫存資料夾。
+    #[test]
+    fn a_hung_extraction_is_abandoned() {
+        let s = Sandbox::new();
+        let fifo = s.path("temp/update.tar.gz");
+        let made = Command::new("mkfifo").arg(&fifo).status().unwrap();
+        assert!(made.success());
+        let e = extract(&fifo, &s.path("temp/new.app"), Duration::from_millis(300)).unwrap_err();
+        // 開啟再關閉另一端，讓留下的 tar 讀到結尾而自行結束
+        drop(fs::OpenOptions::new().read(true).write(true).open(&fifo));
+        assert_eq!(e.to_string(), crate::i18n::tr("err.command_timeout"));
+        assert_eq!(s.version(), "old");
     }
 
     struct Sandbox {
@@ -457,7 +551,7 @@ mod tests {
                 fs::create_dir(s.path(d)).unwrap();
             }
             fs::create_dir_all(s.app().join("Contents/MacOS")).unwrap();
-            fs::write(s.app().join("Contents/Info.plist"), "old").unwrap();
+            fs::write(s.app().join("Contents/Info.plist"), plist(OLD)).unwrap();
             s
         }
 
@@ -469,8 +563,14 @@ mod tests {
             self.path("apps/it's \"rd\" switch.app")
         }
 
+        /// 目前的 App 是哪一版："old"、"new" 或其他內容。
         fn version(&self) -> String {
-            fs::read_to_string(self.app().join("Contents/Info.plist")).unwrap()
+            let info = fs::read_to_string(self.app().join("Contents/Info.plist")).unwrap();
+            match info {
+                i if i == plist(OLD) => "old".into(),
+                i if i == plist(NEW) => "new".into(),
+                other => other,
+            }
         }
 
         /// 與 `do shell script` 相同：把整行指令交給 sh。`package` 是磁碟上實際的檔案。
@@ -549,6 +649,27 @@ mod tests {
         // setuid、setgid 與其他人可寫都不保留
         assert_eq!(mode(&app.join("Contents/MacOS/helper")), 0o755);
         assert_eq!(fs::read_dir(s.path("apps")).unwrap().count(), 1);
+    }
+
+    /// 磁碟上已是相同或較新的版本（執行中的是舊行程），或讀不出版本：不替換。
+    #[test]
+    fn root_step_never_replaces_the_same_or_a_newer_app() {
+        let unreadable = "no version here";
+        for (installed, code) in [
+            (plist(NEW), rootstep::NOT_NEWER_EXIT),
+            (plist("0.3.1-rc.1"), rootstep::NOT_NEWER_EXIT),
+            (plist("1.0.0"), rootstep::NOT_NEWER_EXIT),
+            (plist("not a version"), 66),
+            (unreadable.to_string(), 66),
+        ] {
+            let s = Sandbox::new();
+            let info = s.app().join("Contents/Info.plist");
+            fs::write(&info, &installed).unwrap();
+            let out = s.root_install(&update_with(&[]));
+            assert_eq!(out.status.code(), Some(code), "{installed}: {out:?}");
+            assert_eq!(fs::read_to_string(&info).unwrap(), installed);
+            assert_eq!(fs::read_dir(s.path("apps")).unwrap().count(), 1);
+        }
     }
 
     /// 授權視窗開著時壓縮檔被換掉：root 核對不符，不安裝。
@@ -665,7 +786,7 @@ mod tests {
     fn root_step_leaves_the_app_alone_when_the_swap_fails() {
         for body in ["false", "echo failed; return 1"] {
             let s = Sandbox::new();
-            s.assert_refused(&s.run_script(&with_swap(body)), 67);
+            s.assert_refused(&s.run_script(&with_body(&script(), "swap", body)), 67);
             assert_eq!(fs::read_dir(s.path("root work")).unwrap().count(), 0);
         }
     }
@@ -735,6 +856,37 @@ mod tests {
         assert_eq!(fs::read_dir(s.path("apps")).unwrap().count(), 1);
     }
 
+    /// 直接替換的路徑也不降級：相同、較新或讀不出版本時不替換，也不要求授權。
+    #[test]
+    fn a_writable_app_is_never_downgraded() {
+        let not_newer = crate::i18n::tr("err.update_not_newer");
+        let unknown = "rdswitch: could not compare the update with the installed version";
+        for (installed, want) in [
+            (Some(plist(NEW)), not_newer.as_str()),
+            (Some(plist("0.3.1-rc.1")), &not_newer),
+            (Some(plist("1.0.0")), &not_newer),
+            (Some(plist("not a version")), unknown),
+            (Some("no version here".into()), unknown),
+            (None, unknown),
+        ] {
+            let s = Sandbox::new();
+            let info = s.app().join("Contents/Info.plist");
+            match &installed {
+                Some(text) => fs::write(&info, text).unwrap(),
+                None => fs::remove_file(&info).unwrap(),
+            }
+            let r = install(&s.app(), &update_with(&[]), &s.path("temp"), &never_as_root);
+            match r {
+                // 讀不出時前面可能有讀取工具自己的訊息
+                Err(MacUpdateError::Io(e)) => assert!(e.to_string().ends_with(want), "{e}"),
+                other => panic!("{installed:?}: {other:?}"),
+            }
+            assert_eq!(fs::read_to_string(&info).ok(), installed);
+            assert_eq!(fs::read_dir(s.path("apps")).unwrap().count(), 1);
+            assert_eq!(fs::read_dir(s.path("temp")).unwrap().count(), 0);
+        }
+    }
+
     /// 權限不足：交給 root 的是原本的壓縮檔與它的指紋，不是解壓後的內容。
     #[test]
     fn a_protected_app_goes_through_the_root_step() {
@@ -775,7 +927,7 @@ mod tests {
         let s = Sandbox::new();
         let staged = s.path("temp/new.app");
         fs::create_dir_all(staged.join("Contents")).unwrap();
-        fs::write(staged.join("Contents/Info.plist"), "new").unwrap();
+        fs::write(staged.join("Contents/Info.plist"), plist(NEW)).unwrap();
         let moves = Moves {
             swap: &no_swap,
             ..SYSTEM_MOVES
@@ -827,8 +979,8 @@ mod tests {
         };
         assert_eq!(backup.parent(), app.parent());
         assert_ne!(backup, earlier);
-        let plist = backup.join("Contents/Info.plist");
-        assert_eq!(fs::read_to_string(plist).unwrap(), "old");
+        let info = backup.join("Contents/Info.plist");
+        assert_eq!(fs::read_to_string(info).unwrap(), plist(OLD));
         assert!(earlier.join("keep").exists());
         assert!(app.join("squat").exists());
     }
@@ -875,7 +1027,7 @@ mod tests {
         let f = Fingerprint::of(b"x");
         let ok = Path::new("/Applications/a.app");
         let command = |package: &str, bundle: &Path| {
-            shell_command(SCRIPT, ROOT_WORK, Path::new(package), &f, bundle)
+            shell_command(&root_script(), ROOT_WORK, Path::new(package), &f, bundle)
         };
         assert!(command("/tmp/p", ok).is_ok());
         for bad in ["relative.app", "/A/../b.app", "/A/b\n.app", "/"] {

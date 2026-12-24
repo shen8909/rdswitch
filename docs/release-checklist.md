@@ -14,7 +14,7 @@
 
 ## 1. Windows 更新（含 TEMP 掛鉤）
 
-預發行版的建立與發佈照 README 的「預發行版與實機更新測試」。
+預發行版的建立與發佈照 README 的「預發行版與實機更新測試」。三個平台的作業依序執行，最後的「檢查 latest.json 與簽章」作業會確認版本、所有平台與網址，並以程式內嵌的公鑰驗證每個更新檔的簽章。整個流程通過才可以發佈草稿；這個檢查失敗時，刪除草稿後重新執行全部作業（只重跑 macOS 會留下舊的簽章）。
 
 ### 1a. 由 0.2.0 升級（舊流程）
 
@@ -35,6 +35,7 @@
 - 更新期間出現 `rdswitch-update\rdswitch-setup.exe` 與 `rdswitch-update\temp\`。
 - 以 `icacls "C:\Program Files\rdswitch-update"` 查看，一般使用者沒有寫入權限。
 - 程式自動重新啟動；用 Process Explorer 等工具查看新行程的環境變數，`TEMP`、`TMP` 與更新前相同（不是 `rdswitch-update\temp`），且沒有 `RDSWITCH_RESTORE_TEMP`、`RDSWITCH_RESTORE_TMP`。
+- 只重新啟動一次（只有一個 `rdswitch.exe` 是由安裝程式建立的）。另外手動執行一次安裝檔，在完成頁勾選「執行」，程式也能啟動。
 - 下次啟動後幾秒，`rdswitch-update` 資料夾消失。若安裝程式當時還在執行，會留到再下一次啟動。
 
 ### 1c. 受保護資料夾無法使用時中止
@@ -44,6 +45,40 @@
 3. 測完刪除該資料夾。
 
 預期：顯示「無法把安裝檔放到只有系統管理員可寫入的位置」，安裝程式沒有啟動，版本不變，`x.txt` 沒有被刪除。
+
+### 1d. 安裝在一般使用者可寫入的資料夾
+
+1. 手動執行安裝檔，把資料夾改成 `C:\rdswitch-test`（磁碟根目錄下新建的資料夾，預設所有使用者都能修改），啟動程式。
+2. 依畫面說明重新執行安裝檔，改成 `C:\Program Files\rdswitch`，從開始功能表啟動。
+3. 測完刪除 `C:\rdswitch-test`。
+
+預期：
+
+- 步驟 1：顯示程式與有問題的位置、原因、改裝方法與下載網址，語言與設定相同；按確定後程式結束，主視窗與系統匣圖示都沒有出現。`C:\Windows\Logs\rdswitch` 的 `app_*.log` 有一筆 `startup` 錯誤。
+- 步驟 2：安裝程式先帶出 `C:\rdswitch-test`；改裝後正常啟動，profile 與設定仍在，開始功能表的捷徑指向新位置。
+
+另測檔案使用中：裝在 `C:\Program Files\rdswitch`，在系統管理員的 PowerShell 執行 `$f = [IO.File]::Open("$env:ProgramFiles\rdswitch\x.dll", 'Create', 'Write', 'ReadWrite')` 後啟動程式。預期約 1.5 秒後說明 `x.dll` 正由其他程式使用，不提重新安裝。執行 `$f.Close()` 後可以正常啟動；測完刪除 `x.dll`。
+
+另測 Program Files 是連結（只在可還原的虛擬機做，以 junction 指向另一個磁碟上權限相同的資料夾）。手動建立的 junction 會繼承磁碟根目錄的權限，通常所有使用者都能更改它，要先在系統管理員的命令提示字元收緊連結本身：`icacls "C:\Program Files" /inheritance:r /grant:r *S-1-5-32-544:F *S-1-5-18:F *S-1-5-32-545:RX /L`。收緊後須重新開機，因為收緊之前就開啟連結的程式，在關閉之前仍保有原本的權限。
+
+- 收緊之前啟動程式：預期說明路徑經過連結、請改裝到實際位置，且不要刪除檔案。
+- 收緊並重新開機之後：從原本的位置正常啟動；切換已安裝為服務、位於該連結下的 RustDesk 會成功；重做 1b，`rdswitch-update` 出現在實際位置，更新後正常重新啟動。
+- 執行 `icacls "C:\Program Files" /grant *S-1-5-32-545:M /L`，讓一般使用者又可以更改連結本身，並讓程式保持執行（在執行這個指令之前啟動）：切換與更新都被拒絕，並指出 `C:\Program Files`。重新啟動程式則和收緊之前相同；改裝到實際位置後正常啟動。
+- 重新收緊連結並重新開機，改為讓一般使用者可以更改實際位置的 `rdswitch` 資料夾：預期說明那個資料夾有問題，請系統管理員修正，不提重新安裝與下載網址。
+
+### 1e. 沒有 WebView2 的電腦
+
+只在可還原、能連上網路且沒有 WebView2 的虛擬機做（例如舊版 Windows 10）。
+
+1. 手動執行安裝檔，安裝期間觀察 `C:\Program Files\rdswitch-webview2` 與 `%TEMP%`。
+2. 還原虛擬機，中斷網路後再執行一次安裝檔。
+3. 還原虛擬機，以一般權限執行微軟的 WebView2 安裝程式裝好個人版，中斷網路後再執行安裝檔。
+
+預期：
+
+- 步驟 1：`MicrosoftEdgeWebview2Setup.exe` 只出現在 `rdswitch-webview2`，不在 `%TEMP%`；安裝後該資料夾消失，程式正常啟動。
+- 步驟 2：顯示 WebView2 安裝失敗並中止，沒有安裝 rdswitch，也沒有留下 `rdswitch-webview2`。
+- 步驟 3：全機版裝不起來，但安裝繼續完成，程式正常啟動。
 
 ## 2. RustDesk 關閉與重啟（Windows，免安裝／無服務）
 
@@ -76,6 +111,8 @@
 - 清單與系統匣只有一個 profile 標示「使用中」。
 - 操作紀錄有 `profile.switch` 的開始與結果，不含伺服器欄位值或金鑰。
 
+另測：停止 RustDesk 服務（`sc stop RustDesk`）後切換。預期目前的伺服器顯示「無法得知」，切換時說明服務沒有執行、如何啟動並拒絕，沒有新增備份，`%APPDATA%\RustDesk\config\RustDesk2.toml` 與服務的設定都沒有變更；重新啟動服務後可以切換。
+
 失敗還原（寫入中途失敗、設定被停用）由單元測試涵蓋；若手邊有停用設定的客製版 RustDesk，切換時預期顯示「設定已被停用」且不變更任何值。
 
 ## 4. 開機排程（Windows）
@@ -91,7 +128,23 @@
 - 登入後程式在系統匣啟動、不開視窗。
 - 關閉後查不到排程。
 
-另測：直接執行 `target\release` 內的執行檔（不在 `Program Files`）並開啟此功能。預期拒絕建立並說明原因。請在沒有既有排程的狀態下測。
+另測：把執行檔放在只有系統管理員能更改、但不在 `Program Files` 的資料夾，啟動並開啟此功能。預期拒絕建立並說明原因。請在沒有既有排程的狀態下測。資料夾可在系統管理員的命令提示字元（cmd）建立：`mkdir C:\rdswitch-admin`，再執行 `icacls C:\rdswitch-admin /inheritance:r /grant *S-1-5-32-544:(OI)(CI)F *S-1-5-32-545:(OI)(CI)RX`。
+
+### UAC 輸入另一個管理員帳號
+
+需要一個標準使用者 A 與一個系統管理員 B，建議在虛擬機測試。
+
+1. 以 A 登入，啟動 rdswitch，在 UAC 輸入 B 的帳號密碼。
+2. 未安裝 RustDesk 服務時，從主視窗與系統匣切換，並嘗試開啟「開機自動啟動」。
+3. 安裝 RustDesk 服務後再切換一次。
+4. 以 B 登入並啟動 rdswitch（同一個帳號），重做步驟 2。
+
+預期：
+
+- 步驟 2：主視窗顯示帳號不同的說明，目前的伺服器顯示「無法得知」；切換按鈕、系統匣的 profile 與「開機自動啟動」都停用。A 與 B 的 `RustDesk2.toml` 都沒有變更，也沒有建立排程。
+- 步驟 3：可以切換且生效；「開機自動啟動」仍停用。
+- 步驟 4：沒有警告，功能都正常。
+- 操作紀錄的 `account` 是 B；`session_account` 在步驟 1 至 3 是 A，在步驟 4 是 B。
 
 ## 5. Linux
 
@@ -101,8 +154,19 @@ README 註明尚未在實體機器上測試。
 2. 無服務的 RustDesk：啟動 RustDesk 後切換。預期 RustDesk 被結束後重新開啟，設定已更新，原本帶 `--tray` 的仍帶 `--tray`。
 3. 已安裝服務：以一般使用者切換。預期只跳出一次系統密碼視窗，四個欄位生效。
 4. 重做步驟 3，在密碼視窗按取消。預期顯示「已取消授權，未做任何變更」。
-5. 開啟「開機自動啟動」後登出再登入。預期程式自動啟動。
-6. 照 README 的預發行版方式（打包目標改為該平台格式，清單需含該平台）驗證「立即更新」。預期版本更新、程式重新啟動、profile 仍在。
+5. `systemctl stop rustdesk` 後切換。預期說明服務沒有執行並拒絕，不跳出密碼視窗。再啟動服務後切換，密碼視窗出現時停止服務，再輸入密碼：預期同樣拒絕，設定沒有變更。
+6. 開啟「開機自動啟動」後登出再登入。預期程式自動啟動。
+7. 驗證「立即更新」。舊版**不可**用 `v0.2.0` 打包：更新由已安裝的舊版執行，那樣測到的是舊流程。`.deb` 與 `.rpm` 各做一次：
+   1. 在 Linux 上取出預發行版原始碼：`git clone --branch v0.3.0-rc.1 https://github.com/shen8909/rdswitch.git rdswitch-old`。
+   2. 照 1b 的步驟 1 建立設定檔（含 `"version": "0.2.9"`），放在該資料夾之外。
+   3. 在 `rdswitch-old` 執行 `npm ci --ignore-scripts`，再執行 `npx tauri build --bundles deb --config <該設定檔>`（rpm 改為 `--bundles rpm`）。
+   4. 安裝 `src-tauri/target/release/bundle/` 裡的套件並啟動，按「立即更新」。
+
+   預期：跳出系統密碼視窗；授權後版本變為 `0.3.0-rc.1`（`dpkg -s rdswitch`；`rpm -q rdswitch` 會顯示成 `0.3.0~rc.1`）、程式重新啟動、profile 仍在。在密碼視窗按取消時，版本不變。
+
+   `.AppImage` 用 `--bundles appimage` 再做一次，預期不跳出密碼視窗。
+
+   裝了預發行版 `.deb` 的電腦，之後手動改裝正式版時，`apt` 會當成降版（Debian 把 `0.3.0-rc.1` 排在 `0.3.0` 之後），要用 `sudo apt install --allow-downgrades ./<檔名>.deb`。程式內更新使用 `dpkg -i`，只會有警告；`.rpm` 沒有這個問題。
 
 ## 6. macOS
 
@@ -113,7 +177,7 @@ README 註明尚未在實體 Mac 上測試。
 3. 重設授權（`tccutil reset AppleEvents dev.rdswitch.app`）後再切換並拒絕授權。預期顯示錯誤，設定檔沒有被改寫。
 4. 已安裝服務的 RustDesk：切換。預期顯示暫不支援的說明，不要求管理員密碼。
 5. 開啟「開機自動啟動」後登出再登入。預期程式自動啟動。
-6. 照第 5 節步驟 6 驗證「立即更新」。
+6. 照第 5 節步驟 7 驗證「立即更新」，打包目標改為 `--bundles app`，安裝方式改為把產出的 `rdswitch.app` 放進「應用程式」。
 
 ## 收尾
 
