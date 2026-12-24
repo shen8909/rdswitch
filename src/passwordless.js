@@ -44,7 +44,9 @@ function createPasswordlessView(api, notify) {
     if (s.busy === "enable") return "";
     if (s.busy) return t("pwl.waiting");
     if (s.done) return doneText(s);
-    return s.asked ? t("pwl.asked", { name: s.asked }) : "";
+    const asked = (s.rows || []).find((r) => r.asked);
+    if (!asked) return "";
+    return asked.changed ? t("pwl.asked_changed", { name: s.asked }) : t("pwl.asked", { name: s.asked });
   }
 
   function installText(s) {
@@ -52,12 +54,27 @@ function createPasswordlessView(api, notify) {
     return s.install === "reinstall" ? t("pwl.reinstall") : t("pwl.install");
   }
 
+  function badgeHtml(r) {
+    if (r.locked && !r.approved) return `<span class="badge">${esc(t("pwl.with_install"))}</span>`;
+    return r.changed ? `<span class="badge warn-badge">${esc(t("pwl.changed"))}</span>` : "";
+  }
+
+  function fieldHtml(f) {
+    const blank = t("pwl.blank");
+    const differs = f.was !== null;
+    const was = differs ? `<span class="was">${esc(t("pwl.was", { value: f.was || blank }))}</span>` : "";
+    return `<div${differs ? ' class="changed"' : ""}><dt>${esc(t("dlg." + f.key))}</dt><dd>${esc(f.value || blank)}${was}</dd></div>`;
+  }
+
+  // 四個欄位都要完整列出：核准的是全部內容，只看位址無法察覺中繼、API 或公鑰被改過
   function rowHtml(r) {
     const name = r.names.length ? r.names.join(" / ") : t("pwl.orphan");
-    const address = r.address || t("row.official");
-    const badge = r.locked && !r.approved ? `<span class="badge">${esc(t("pwl.with_install"))}</span>` : "";
-    return `<li><label class="check"><input type="checkbox" data-id="${esc(r.id)}">
-      <span class="check-text"><span class="check-name">${esc(name)}${badge}</span><span class="check-addr">${esc(address)}</span></span></label></li>`;
+    const details = `pwl-d-${esc(r.id)}`;
+    const fields = r.official
+      ? `<p class="check-fields" id="${details}">${esc(t("row.official"))}</p>`
+      : `<dl class="check-fields" id="${details}">${r.fields.map(fieldHtml).join("")}</dl>`;
+    return `<li${r.asked ? ' class="asked"' : ""}><label class="check"><input type="checkbox" data-id="${esc(r.id)}" aria-describedby="${details}">
+      <span class="check-name">${esc(name)}${badgeHtml(r)}</span></label>${fields}</li>`;
   }
 
   function renderRows(s) {
@@ -133,7 +150,18 @@ function createPasswordlessView(api, notify) {
     render();
     dialog.showModal();
     // 需要安裝時先看到內容與風險；其他情況收起來
-    vm.refresh().then(() => ($("pwl-about").open = ["install", "reinstall"].includes(vm.snapshot().install)));
+    vm.refresh().then(() => {
+      const s = vm.snapshot();
+      $("pwl-about").open = ["install", "reinstall"].includes(s.install);
+      if ((s.rows || []).some((r) => r.asked)) showAsked();
+    });
+  }
+
+  // 清單很長時，要核對的那一列可能不在畫面內
+  function showAsked() {
+    const row = $("pwl-list").querySelector(".asked");
+    row.querySelector("input").focus({ preventScroll: true });
+    row.scrollIntoView({ block: "center" });
   }
 
   return {

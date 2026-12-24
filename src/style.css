@@ -305,9 +305,17 @@ dialog.wide { width: min(560px, calc(100vw - 24px)); scroll-padding-bottom: 9rem
 .check-list li + li { border-top: 1px solid var(--line); }
 .check { display: flex; align-items: center; gap: 12px; min-height: 44px; padding: 8px 14px; }
 .check input { flex: none; width: 20px; height: 20px; margin: 0; accent-color: var(--acc); }
-.check-text { min-width: 0; display: flex; flex-direction: column; overflow-wrap: anywhere; }
-.check-name { font-weight: 600; }
-.check-addr { font: 13px ui-monospace, "Cascadia Mono", Consolas, monospace; color: var(--mute); }
+.check-list .asked { background: var(--hover); border-radius: 11px; }
+.check-name { min-width: 0; font-weight: 600; overflow-wrap: anywhere; }
+.warn-badge { display: inline-block; background: var(--warn-bg); color: var(--warn-fg); border-color: var(--warn-line); }
+/* 與名稱對齊：核取方塊 20 + 間距 12 + 內距 14 */
+.check-fields { margin: 0; padding: 0 10px 10px 46px; font-size: 13px; color: var(--mute); overflow-wrap: anywhere; }
+.check-fields div { display: flex; flex-wrap: wrap; gap: 0 10px; padding: 2px 0; } /* 寬度不夠時，內容換到標籤下方 */
+.check-fields dt { flex: 0 0 7em; }
+.check-fields dd { flex: 1 1 12rem; min-width: 0; margin: 0; font-family: ui-monospace, "Cascadia Mono", Consolas, monospace; color: var(--fg); }
+.check-fields .changed { margin: 2px -8px; padding: 4px 8px; border-radius: 6px; background: var(--warn-bg); color: var(--warn-fg); }
+.check-fields .changed dd { color: inherit; font-weight: 600; }
+.was { display: block; font-weight: 400; }
 /* 清單很長時，結果與動作按鈕固定在對話框底部 */
 .stick {
   position: sticky; bottom: -20px; margin: 18px -22px -20px; padding: 12px 22px 20px;

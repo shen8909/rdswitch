@@ -62,8 +62,11 @@ pub struct Entry {
     pub id: String,
     /// 使用這組設定的 profile；已核准但沒有對應的 profile 時是空的。
     pub names: Vec<String>,
-    /// 供辨識的位址；RustDesk 官方預設是空字串。
-    pub address: String,
+    /// 四個欄位的全部內容。核准的是全部，只給位址的話，中繼、API 或公鑰被改過也看不出來。
+    pub fields: Fields,
+    /// 還沒核准時，已核准的設定中與它最相近的一組，供畫面標示哪些欄位不同。
+    /// 取自只有 root 能更改的核准清單，一般權限的程式無法偽造。
+    pub similar: Option<Fields>,
     pub approved: bool,
     /// RustDesk 官方預設（介面上的 Default），安裝時會一併核准。
     pub official: bool,
@@ -95,27 +98,40 @@ pub fn server_of(p: &Profile) -> Option<Server> {
     .ok()
 }
 
-fn address_of(server: &Server) -> String {
-    server
-        .options()
+/// `approved` 中與 `server` 最相近的：ID 伺服器相同的優先，其次是相同的欄位較多的。
+/// 空白不算相同（只在前兩項平手時比較）；沒有任何相同的欄位時為 `None`。
+fn similar(server: &Server, approved: &[Server]) -> Option<Fields> {
+    let likeness = |other: &Server| {
+        let (ours, theirs) = (server.options(), other.options());
+        let equal = |i: &usize| ours[*i].1 == theirs[*i].1;
+        let filled = |i: &usize| !ours[*i].1.is_empty() && equal(i);
+        let count = |same: &dyn Fn(&usize) -> bool| (0..ours.len()).filter(same).count();
+        (filled(&0), count(&filled), count(&equal))
+    };
+    approved
         .iter()
-        .map(|(_, value)| *value)
-        .find(|v| !v.is_empty())
-        .unwrap_or_default()
-        .to_string()
+        .filter(|other| likeness(other).1 > 0)
+        .max_by_key(|other| likeness(other))
+        .map(|other| other.clone().into())
 }
 
 /// 已儲存的伺服器（內容相同的合併成一列），後面接著已核准但沒有對應 profile 的項目：
 /// 那些仍然可以免密碼切換，所以一定要列出來讓使用者能取消。
 pub fn entries(profiles: &[Profile], approved: Option<&ApprovedList>) -> Vec<Entry> {
     let official = Server::official_default();
+    let approved = approved.map(ApprovedList::servers).unwrap_or_default();
     let entry = |server: &Server| {
-        let id = server.id();
+        let known = approved.contains(server);
         Entry {
-            id: id.to_string(),
+            id: server.id().to_string(),
             names: Vec::new(),
-            address: address_of(server),
-            approved: approved.is_some_and(|l| l.find(&id).is_some()),
+            fields: server.clone().into(),
+            similar: if known {
+                None
+            } else {
+                similar(server, approved)
+            },
+            approved: known,
             official: *server == official,
         }
     };
@@ -129,7 +145,7 @@ pub fn entries(profiles: &[Profile], approved: Option<&ApprovedList>) -> Vec<Ent
         });
         out[at].names.push(p.name.clone());
     }
-    for server in approved.map(ApprovedList::servers).unwrap_or_default() {
+    for server in approved {
         let id = server.id().to_string();
         if !out.iter().any(|e| e.id == id) {
             out.push(entry(server));
@@ -222,7 +238,7 @@ mod tests {
         let approved = list(501, &["b.example.com", "old.example.com"]);
         let rows: Vec<(String, String, bool, bool)> = entries(&ps, Some(&approved))
             .into_iter()
-            .map(|e| (e.names.join("|"), e.address, e.approved, e.official))
+            .map(|e| (e.names.join("|"), e.fields.server, e.approved, e.official))
             .collect();
         let row = |n: &str, a: &str, ok, official| (n.to_string(), a.to_string(), ok, official);
         assert_eq!(
@@ -237,16 +253,87 @@ mod tests {
         assert!(entries(&ps, None).iter().all(|e| !e.approved));
     }
 
-    /// 改過任何一個欄位就是另一組設定，要重新核准。
+    /// 改過任何一個欄位就是另一組設定，要重新核准，而且看得到全部內容與原本核准的內容。
     #[test]
     fn an_edited_profile_is_no_longer_approved() {
         let approved = list(501, &["a.example.com"]);
+        let p = profile("a", "a.example.com");
+        let before = &entries(std::slice::from_ref(&p), Some(&approved))[0];
+        assert!(before.approved);
+        assert_eq!(before.similar, None);
+        let edits: [fn(&mut Profile); 3] = [
+            |p| p.relay = "203.0.113.1".into(),
+            |p| p.api = "https://203.0.113.1".into(),
+            |p| p.key = "NEWKEY".into(),
+        ];
+        for edit in edits {
+            let mut edited = p.clone();
+            edit(&mut edited);
+            let rows = entries(std::slice::from_ref(&edited), Some(&approved));
+            let shown = &rows[0].fields;
+            assert_eq!(
+                [&shown.server, &shown.relay, &shown.api, &shown.key],
+                [&edited.server, &edited.relay, &edited.api, &edited.key]
+            );
+            assert!(!rows[0].approved);
+            assert_eq!(rows[0].similar, Some(server("a.example.com").into()));
+            assert!(rows.iter().any(|e| e.names.is_empty() && e.approved));
+        }
+    }
+
+    #[test]
+    fn an_unapproved_server_is_compared_with_the_most_similar_approval() {
+        let make = |server: &str, relay: &str, key: &str| {
+            let (server, relay, key) = (server.into(), relay.into(), key.into());
+            Fields {
+                server,
+                relay,
+                api: String::new(),
+                key,
+            }
+        };
+        let a = make("a.example.com", "", "KEYA");
+        let a2 = make("a.example.com", "r.example.com", "KEYA");
+        let b = make("b.example.com", "r.example.com", "KEYB");
+        let approved: Vec<Server> = [&a, &a2, &b]
+            .into_iter()
+            .map(|f| Server::try_from(f.clone()).unwrap())
+            .chain([Server::official_default()])
+            .collect();
+        for (fields, want) in [
+            (make("a.example.com", "r.example.com", "NEW"), Some(&a2)),
+            // 位址相同的優先，即使另一組有比較多相同的欄位
+            (make("a.example.com", "r.example.com", "KEYB"), Some(&a2)),
+            (make("a.example.com", "", "NEW"), Some(&a)),
+            // 換掉位址、其他照舊
+            (make("evil.example.com", "r.example.com", "KEYB"), Some(&b)),
+            (make("new.example.com", "", ""), None),
+        ] {
+            let server = Server::try_from(fields).unwrap();
+            assert_eq!(similar(&server, &approved).as_ref(), want);
+        }
+        // 欄位都是空白不算相同
+        assert_eq!(similar(&Server::official_default(), &approved), None);
+    }
+
+    /// 前端依這些名稱讀取（src/passwordless-vm.js）。
+    #[test]
+    fn entries_are_serialized_as_the_front_end_expects() {
+        let approved = list(501, &["a.example.com"]);
         let mut p = profile("a", "a.example.com");
-        assert!(entries(&[p.clone()], Some(&approved))[0].approved);
-        p.key = "NEWKEY".into();
-        let rows = entries(&[p], Some(&approved));
-        assert!(!rows[0].approved);
-        assert!(rows.iter().any(|e| e.names.is_empty() && e.approved));
+        p.relay = "r.example.com".into();
+        let row = &entries(&[p], Some(&approved))[0];
+        assert_eq!(
+            serde_json::to_value(row).unwrap(),
+            serde_json::json!({
+                "id": row.id,
+                "names": ["a"],
+                "fields": {"server": "a.example.com", "relay": "r.example.com", "api": "", "key": ""},
+                "similar": {"server": "a.example.com", "relay": "", "api": "", "key": ""},
+                "approved": false,
+                "official": false,
+            })
+        );
     }
 
     #[test]

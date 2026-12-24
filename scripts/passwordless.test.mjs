@@ -16,10 +16,13 @@ const settle = async () => {
   for (let i = 0; i < 10; i++) await new Promise((r) => setTimeout(r, 0));
 };
 
-const DEFAULT = { id: "d0", names: ["Default"], address: "", approved: false, official: true };
-const A = { id: "a0", names: ["a"], address: "a.example.com", approved: false, official: false };
-const B = { id: "b0", names: ["b"], address: "b.example.com", approved: false, official: false };
-const GONE = { id: "c0", names: [], address: "c.example.com", approved: true, official: false };
+const fields = (server, relay = "", api = "", key = "") => ({ server, relay, api, key });
+const DEFAULT = { id: "d0", names: ["Default"], fields: fields(""), similar: null, approved: false, official: true };
+const A = { id: "a0", names: ["a"], fields: fields("a.example.com"), similar: null, approved: false, official: false };
+const B = { id: "b0", names: ["b"], fields: fields("b.example.com"), similar: null, approved: false, official: false };
+const GONE = { id: "c0", names: [], fields: fields("c.example.com"), similar: null, approved: true, official: false };
+/** 名稱與位址不變，但中繼與公鑰被改過的 b。 */
+const TAMPERED = { ...B, id: "e0", fields: fields("b.example.com", "relay.evil.example", "", "NEWKEY"), similar: fields("b.example.com", "", "", "OLDKEY") };
 const approved = (s) => ({ ...s, approved: true });
 
 const absent = (over) => ({
@@ -141,15 +144,26 @@ test("不能使用時仍可關閉，但不可開啟", async () => {
   assert.equal((await model(installed({ status: "damaged", enabled: false }))).m.snapshot().canToggle, false);
 });
 
-test("切換到還沒核准的伺服器時，先預選並請使用者核准", async () => {
+test("切換到還沒核准的伺服器時標示它，但不替使用者勾選", async () => {
   const { m, rows } = await model(installed());
   assert.equal(await m.needsApproval("a"), false);
   assert.equal(await m.needsApproval("沒有這個"), false); // 由後端說明
   assert.equal(await m.needsApproval("b"), true);
   assert.equal(m.snapshot().asked, "b");
-  assert.deepEqual(rows()[2], ["b0", true, false]);
+  assert.deepEqual(rows()[2], ["b0", false, false]);
+  assert.equal(m.snapshot().changed, false, "沒有勾選就沒有可以套用的變更");
+  assert.deepEqual(plain(m.snapshot().rows.map((r) => r.asked)), [false, false, true]);
   for (const over of [{ enabled: false }, { service: false }, { status: "damaged" }])
     assert.equal(await (await model(installed(over))).m.needsApproval("b"), false);
+});
+
+test("四個欄位全部交給畫面，並標出與已核准版本不同的", async () => {
+  const { m } = await model(installed({ servers: [approved(DEFAULT), approved(A), TAMPERED] }));
+  const [, same, changed] = plain(m.snapshot().rows);
+  assert.deepEqual(same.fields.map((f) => [f.key, f.value, f.was]), [["server", "a.example.com", null], ["relay", "", null], ["api", "", null], ["key", "", null]]);
+  assert.equal(same.changed, false);
+  assert.deepEqual(changed.fields.map((f) => f.was), [null, "", null, "OLDKEY"], "原本空白的欄位也要標示");
+  assert.equal(changed.changed, true);
 });
 
 // ---------- 畫面 ----------
@@ -261,9 +275,11 @@ test("已核准的直接切換；還沒核准的先開啟對話框，不送出�
   await app.use("b");
   assert.deepEqual(app.sent(), []);
   assert.equal(app.$("pwl").open, true);
-  assert.match(app.$("pwl-message").textContent, /「b」還沒有核准/);
+  assert.match(app.$("pwl-message").textContent, /「b」的設定還沒有核准/);
   const box = app.$("pwl-list").querySelectorAll("input").find((b) => b.dataset.id === "b0");
-  assert.equal(box.checked, true);
+  assert.equal(box.checked, false, "要由使用者核對後自己勾選");
+  assert.equal(app.$("pwl-apply").disabled, true);
+  app.$("pwl-list").listeners.change({ target: { dataset: { id: "b0" }, checked: true } });
   await app.click("pwl-apply");
   assert.deepEqual(app.sent(), [["change_approvals", { approve: ["b0"], revoke: [] }]]);
 
@@ -273,14 +289,26 @@ test("已核准的直接切換；還沒核准的先開啟對話框，不送出�
   assert.equal(other.$("pwl").open, false);
 });
 
-test("名稱與位址以純文字顯示", async () => {
-  const evil = { ...B, names: ['<img src=x onerror="1">'], address: "<b>" };
+test("內容被改過的伺服器：列出全部欄位、原本的值，並提醒不是自己改的不要核准", async () => {
+  const app = await boot(installed({ servers: [approved(DEFAULT), approved(A), TAMPERED] }));
+  await app.use("b");
+  assert.deepEqual(app.sent(), []);
+  assert.match(app.$("pwl-message").textContent, /「b」的設定與已核准的不同.*確定是你自己改的/);
+  const row = app.$("pwl-list").innerHTML.split("<li").find((li) => li.includes("e0"));
+  assert.equal(row.match(/<dt>/g).length, 4);
+  assert.equal(row.match(/class="changed"/g).length, 2);
+  for (const text of ["與已核准的不同", "b.example.com", "relay.evil.example", "已核准的是 （空白）", "NEWKEY", "已核准的是 OLDKEY"]) assert.ok(row.includes(text), text);
+});
+
+test("名稱與內容以純文字顯示", async () => {
+  const evil = { ...B, names: ['<img src=x onerror="1">'], fields: fields("<b>"), similar: fields("<i>") };
   const app = await boot(installed({ servers: [evil] }));
   app.$("open-pwl").onclick();
   await settle();
   const html = app.$("pwl-list").innerHTML;
   assert.ok(html.includes("&lt;img src=x onerror=&quot;1&quot;&gt;") && html.includes("&lt;b&gt;"));
-  assert.ok(!html.includes("<img") && !html.includes("<b>"));
+  assert.ok(html.includes("&lt;i&gt;"));
+  assert.ok(!html.includes("<img") && !html.includes("<b>") && !html.includes("<i>"));
 });
 
 test("等待授權時關閉對話框，結果改用提示訊息顯示", async () => {

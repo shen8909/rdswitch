@@ -124,7 +124,7 @@ Windows 上切換免安裝／無服務的 RustDesk 時，本程式會以**桌面
 
 - 把一個小工具放到 `/Library/PrivilegedHelperTools/rdswitch-helper`。它以 root 執行，修改 RustDesk 服務的設定並重新啟動服務，本身不會執行 RustDesk。
 - 加入 sudo 規則 `/etc/sudoers.d/rdswitch`（`NOPASSWD`），只給你的帳號、只限這個小工具，而且只限不帶參數的呼叫（也就是切換）。安裝、核准與解除安裝一律需要管理員授權。
-- 建立核准清單 `/Library/Application Support/rdswitch/approved.json`，包含 RustDesk 官方預設（Default）與你勾選的伺服器。這台 Mac 的所有使用者都能讀取這個檔案，內容有伺服器位址與公鑰。改過內容的 profile 要重新核准。
+- 建立核准清單 `/Library/Application Support/rdswitch/approved.json`，包含 RustDesk 官方預設（Default）與你勾選的伺服器。這台 Mac 的所有使用者都能讀取這個檔案，內容有伺服器位址與公鑰。改過內容的 profile 要重新核准，畫面會列出全部欄位並標示與已核准的不同之處。不是你自己改的，請不要核准。
 
 **仍然存在的風險：**
 

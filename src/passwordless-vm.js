@@ -13,11 +13,27 @@ function createPasswordlessVm(api, onChange) {
 
   const ready = () => view.status === "ready";
 
+  // 核准的是四個欄位的全部內容，所以一定要全部交給畫面，不可只挑一個
+  const FIELDS = ["server", "relay", "api", "key"];
+  /** 欄位的內容；`was` 是最相近的已核准設定中不同的值，相同或沒有可比較的時是 null。 */
+  const fieldsOf = (s) =>
+    FIELDS.map((key) => {
+      const differs = !!s.similar && s.similar[key] !== s.fields[key];
+      return { key, value: s.fields[key], was: differs ? s.similar[key] : null };
+    });
+
   function rows() {
     return view.servers.map((s) => {
       // 安裝時一定會核准（官方預設）或沿用的項目不可取消，畫面才會與安裝後的結果一致
       const locked = !ready() && (view.keeps_list ? s.approved : s.official);
-      return { ...s, locked, checked: locked || (choice.get(s.id) ?? s.approved) };
+      return {
+        ...s,
+        fields: fieldsOf(s),
+        changed: !!s.similar,
+        asked: asked !== null && s.names.includes(asked),
+        locked,
+        checked: locked || (choice.get(s.id) ?? s.approved),
+      };
     });
   }
 
@@ -101,7 +117,10 @@ function createPasswordlessVm(api, onChange) {
       done = null;
       asked = null;
     },
-    /** 切換之前確認。伺服器還沒有核准時預先勾選並回傳 true；其他問題由後端說明。 */
+    /**
+     * 切換之前確認。伺服器還沒有核准時標示它並回傳 true；其他問題由後端說明。
+     * 不預先勾選：profiles.json 可能被別的程式改過，要由使用者核對內容後自己勾選。
+     */
     async needsApproval(name) {
       try {
         await read();
@@ -110,7 +129,6 @@ function createPasswordlessVm(api, onChange) {
       }
       const s = view.servers.find((x) => x.names.includes(name));
       if (!s || s.approved || !view.service || !view.enabled || !ready()) return false;
-      choice.set(s.id, true);
       asked = name;
       return true;
     },

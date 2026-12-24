@@ -124,7 +124,7 @@ Only for macOS, only when RustDesk is installed as a system service, and off by 
 
 - Copies a small helper to `/Library/PrivilegedHelperTools/rdswitch-helper`. It runs as root, edits the settings of the RustDesk service and restarts the service. It never runs RustDesk itself.
 - Adds the sudo rule `/etc/sudoers.d/rdswitch` (`NOPASSWD`) for your account. It covers only this helper and only without arguments, which means "switch". Installing, approving and uninstalling always need an administrator.
-- Creates the approved list `/Library/Application Support/rdswitch/approved.json` with the official RustDesk default (*Default*) and the servers you selected. Every user of the Mac can read this file; it contains the server addresses and public keys. An edited profile has to be approved again.
+- Creates the approved list `/Library/Application Support/rdswitch/approved.json` with the official RustDesk default (*Default*) and the servers you selected. Every user of the Mac can read this file; it contains the server addresses and public keys. An edited profile has to be approved again; the dialog lists every field and highlights what differs from the approved settings. Do not approve changes you did not make yourself.
 
 **Risks that remain:**
 
