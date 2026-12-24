@@ -94,7 +94,8 @@ Var RdswitchLock
   Pop $R5
 !macroend
 
-; 釋放鎖；沒有持有時不做任何事。
+; 釋放鎖；沒有持有時不做任何事。以 Abort 中止之前也要釋放：安裝程式的視窗會留著，
+; 使用者關掉它之前行程不會結束，所有工作階段都不能切換。
 !macro RDSWITCH_RELEASE_LOCK
   ${If} $RdswitchLock != ""
     System::Call 'kernel32::CloseHandle(p $RdswitchLock)'

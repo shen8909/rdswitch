@@ -116,6 +116,26 @@ function checkWebview2(lines, finishPage) {
   return problems;
 }
 
+const RELEASE = "!insertmacro RDSWITCH_RELEASE_LOCK";
+const closeMacro = (text) => block(statements(text), /^!macro\s+CheckIfAppIsRunning\b/, "!macroend") ?? [];
+
+/**
+ * 檢查 close-running-app.nsh 的覆寫：除了釋放操作鎖，內容要與範本的 utils.nsh 相同，
+ * 而且每次中止之前都已釋放。回傳問題清單。
+ */
+export function checkCloseMacro(override, template) {
+  const own = closeMacro(override);
+  const original = closeMacro(template);
+  const problems = [];
+  if (original.length === 0 || own.filter((line) => line !== RELEASE).join("\n") !== original.join("\n")) {
+    problems.push("範本的 CheckIfAppIsRunning 內容已改變，close-running-app.nsh 的覆寫要同步更新");
+  }
+  if (own.some((line, i) => /\bAbort\b/.test(line) && own[i - 1] !== RELEASE)) {
+    problems.push("close-running-app.nsh 有 Abort 之前沒有釋放操作鎖");
+  }
+  return problems;
+}
+
 // hooks.nsh 以同樣的內容覆寫 MUI2 的 MUI_PAGE_FINISH，MUI2 改了就要跟著改
 const FINISH_PAGE_MACRO = [
   "!verbose push",

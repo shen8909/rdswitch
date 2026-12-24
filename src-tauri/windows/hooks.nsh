@@ -154,6 +154,7 @@
 !macroend
 
 !include "${__FILEDIR__}\operation-lock.nsh"
+!include "${__FILEDIR__}\close-running-app.nsh"
 !include "${__FILEDIR__}\autostart-task.nsh"
 
 ; 在範本關閉執行中的 rdswitch 之前。
