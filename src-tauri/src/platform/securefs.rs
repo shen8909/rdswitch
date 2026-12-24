@@ -47,6 +47,19 @@ impl SecureDir {
         self.inner.create_file(name)
     }
 
+    /// 開啟這個資料夾內供跨行程上鎖的檔案（不存在就建立，已存在則沿用），不跟隨 symlink。
+    /// 一般使用者不可開啟它：Windows 上只要能讀取就能鎖住檔案，讓其他人等不到鎖。
+    /// Unix 為 0600；Windows 的 `strict` 另設只給系統管理員的 ACL，既有檔案的 ACL 不符就失敗。
+    pub fn open_lock_file(&self, name: &str, strict: bool) -> io::Result<File> {
+        check_leaf(name)?;
+        let file = self.inner.open_lock_file(name, strict)?;
+        let m = file.metadata()?;
+        if imp::is_link_or_reparse(&m) || !m.is_file() {
+            return Err(unsafe_path(Path::new(name), "not a regular file"));
+        }
+        Ok(file)
+    }
+
     /// 刪除這個資料夾內的檔案（用於清掉寫到一半的檔案）。
     pub fn remove_file(&self, name: &str) -> io::Result<()> {
         check_leaf(name)?;
@@ -339,6 +352,9 @@ mod imp {
     /// 建立備份檔用的旗標：只寫、必須是新檔、不跟隨 symlink、exec 時關閉。
     const FILE_FLAGS: libc::c_int =
         libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    /// 上鎖用檔案的旗標：不跟隨 symlink；O_NONBLOCK 避免 FIFO 讓開啟卡住。
+    const LOCK_FLAGS: libc::c_int =
+        libc::O_RDWR | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC;
     /// 新檔案的權限。openat 是 C 可變參數函式，mode 必須以 c_uint 傳遞
     /// （macOS 的 mode_t 是 u16，不能直接傳）。
     const FILE_MODE: libc::c_uint = 0o600;
@@ -376,6 +392,34 @@ mod imp {
         }
         // SAFETY: fd 是 openat 剛回傳、有效且尚未被任何人擁有的 fd，交給 OwnedFd 後由它負責關閉。
         Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+    }
+
+    /// 開啟檔案，不存在就建立；多方同時執行時都會得到同一個檔案。
+    ///
+    /// 不用不含 `O_EXCL` 的 `O_CREAT`：macOS 上多方同時以它建立同一個檔案時，有的會得到
+    /// `ENOENT`，但檔案其實已經建立（Zig 的編譯快取也遇過，見 ziglang/zig 34286530）。
+    /// 分成兩步之後結果沒有歧義：`create_new` 回報 `EEXIST` 是別人剛建立，再開一次就好；
+    /// 回報 `ENOENT` 則是資料夾真的不在了。
+    pub(super) fn open_or_create<T>(
+        open: impl Fn() -> io::Result<T>,
+        create_new: impl Fn() -> io::Result<T>,
+    ) -> io::Result<T> {
+        /// 正常只需要一兩次；檔案一直被建立又刪除時也不會無限重試。
+        const ATTEMPTS: usize = 20;
+        const PAUSE: std::time::Duration = std::time::Duration::from_millis(1);
+        let mut attempt = 1;
+        loop {
+            match open() {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                done => return done,
+            }
+            match create_new() {
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists && attempt < ATTEMPTS => {}
+                done => return done,
+            }
+            attempt += 1;
+            std::thread::sleep(PAUSE);
+        }
     }
 
     /// `mkdirat`，已存在視為成功（之後一律以 O_NOFOLLOW 重新開啟並檢查，不信任它）。
@@ -482,6 +526,17 @@ mod imp {
             open_at(self.fd.as_raw_fd(), &name, FILE_FLAGS, FILE_MODE).map(File::from)
         }
 
+        /// 資料夾由自己擁有且為 0700（見 `prepare_private_dir`），`strict` 不需要額外處理。
+        pub fn open_lock_file(&self, name: &str, _strict: bool) -> io::Result<File> {
+            let name = cstring(name.as_bytes())?;
+            let open = |flags| open_at(self.fd.as_raw_fd(), &name, flags, FILE_MODE);
+            open_or_create(
+                || open(LOCK_FLAGS),
+                || open(LOCK_FLAGS | libc::O_CREAT | libc::O_EXCL),
+            )
+            .map(File::from)
+        }
+
         pub fn remove_file(&self, name: &str) -> io::Result<()> {
             let name = cstring(name.as_bytes())?;
             // SAFETY: name 是以 NUL 結尾的有效 C 字串；fd 由 self 持有，在呼叫期間有效。
@@ -565,6 +620,8 @@ mod imp {
     use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
     use std::os::windows::io::AsRawHandle;
     use std::path::{Component, PathBuf};
+
+    use crate::platform::winadminfile;
 
     const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
     const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
@@ -784,6 +841,22 @@ mod imp {
                 .create_new(true)
                 .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
                 .open(self.path.join(name))
+        }
+
+        /// 不給 FILE_SHARE_DELETE：開啟期間檔案不會被刪除後重建，所有行程鎖的都是同一個檔案。
+        pub fn open_lock_file(&self, name: &str, strict: bool) -> io::Result<File> {
+            let path = self.path.join(name);
+            if strict {
+                return winadminfile::open_or_create(&path);
+            }
+            fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(path)
         }
 
         pub fn remove_file(&self, name: &str) -> io::Result<()> {
@@ -1384,6 +1457,68 @@ mod tests {
         assert!(!victim.join("x.toml").exists());
         drop(d);
         let _ = fs::remove_dir_all(&base);
+    }
+
+    /// 多個行程第一次啟動時會同時建立鎖檔：每一個都要成功，而且開到同一個檔案，否則互斥失效。
+    #[cfg(unix)]
+    #[test]
+    fn unix_racing_openers_all_get_the_same_lock_file() {
+        use std::collections::BTreeSet;
+        use std::os::unix::fs::MetadataExt;
+        const OPENERS: usize = 8;
+        let base = temp_dir("lock-race");
+        let dir = prepare_private_dir(&base, false).unwrap();
+        for round in 0..200 {
+            let name = format!("{round}.lock");
+            let start = std::sync::Barrier::new(OPENERS);
+            let inodes: BTreeSet<u64> = std::thread::scope(|s| {
+                let open = || {
+                    start.wait();
+                    let file = dir.open_lock_file(&name, false).unwrap();
+                    file.metadata().unwrap().ino()
+                };
+                let openers: Vec<_> = (0..OPENERS).map(|_| s.spawn(open)).collect();
+                openers.into_iter().map(|t| t.join().unwrap()).collect()
+            });
+            assert_eq!(inodes.len(), 1, "{round}");
+        }
+        drop(dir);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// 只重試「剛被別人建立」，次數有上限；資料夾不在了或其他錯誤立刻回報。
+    #[cfg(unix)]
+    #[test]
+    fn unix_open_or_create_only_retries_a_lost_race() {
+        use io::ErrorKind::{AlreadyExists, NotFound, PermissionDenied};
+        use std::cell::Cell;
+
+        let opens = Cell::new(0);
+        let appears_late = || {
+            opens.set(opens.get() + 1);
+            if opens.get() < 3 {
+                Err(NotFound.into())
+            } else {
+                Ok("theirs")
+            }
+        };
+        let got = imp::open_or_create(appears_late, || Err(AlreadyExists.into()));
+        assert_eq!((got.unwrap(), opens.get()), ("theirs", 3));
+
+        let creates = Cell::new(0);
+        let run = |open: io::ErrorKind, create: fn() -> io::Error| {
+            creates.set(0);
+            let create = || {
+                creates.set(creates.get() + 1);
+                Err::<(), _>(create())
+            };
+            let error = imp::open_or_create(|| Err(open.into()), create).unwrap_err();
+            (error.kind(), creates.get())
+        };
+        assert_eq!(run(NotFound, || NotFound.into()), (NotFound, 1));
+        assert_eq!(run(PermissionDenied, || NotFound.into()).1, 0);
+        let (kind, tries) = run(NotFound, || AlreadyExists.into());
+        assert!(kind == AlreadyExists && (2..100).contains(&tries));
     }
 
     /// 既有資料夾權限過寬：以 fchmod 收緊成 0700。
