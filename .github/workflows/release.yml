@@ -17,6 +17,9 @@ jobs:
       contents: write # 建立 Release 並上傳安裝檔、簽章與 latest.json
     strategy:
       fail-fast: false
+      # 一次只跑一個平台。tauri-action 沒有鎖定機制：同時執行時，各作業下載 latest.json、
+      # 加入自己的平台再上傳，會互相覆蓋；也可能都找不到草稿而各自建立一個。
+      max-parallel: 1
       matrix:
         include:
           - os: windows-2025
@@ -112,3 +115,43 @@ jobs:
           # tauri.release.conf.json 開啟 createUpdaterArtifacts：產生 .sig 與 latest.json，供應用程式內更新使用
           # 結尾的 -- --locked 會傳給 cargo：Cargo.lock 過期就失敗，不悄悄升級相依套件
           args: ${{ matrix.args }} --config src-tauri/tauri.release.conf.json -- --locked
+
+  # 缺少平台或簽章不符時讓整個流程失敗。草稿會留著，但不可以發佈。
+  verify:
+    name: 檢查 latest.json 與簽章
+    needs: build
+    permissions:
+      contents: write # 只讀取，但草稿 release 只有具寫入權限的權杖才看得到
+    runs-on: ubuntu-24.04 # 22.04 的套件庫沒有 minisign
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+
+      - name: 安裝 minisign
+        timeout-minutes: 10
+        run: |
+          apt_opts=(-o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 -o DPkg::Lock::Timeout=120)
+          sudo apt-get "${apt_opts[@]}" update
+          sudo apt-get "${apt_opts[@]}" install -y minisign=0.11-1
+
+      # 具寫入權限的權杖只交給這個步驟的 gh，不交給後面的腳本
+      - name: 下載草稿的更新檔
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          gh release download "$TAG" --dir "$RUNNER_TEMP/release" \
+            --pattern latest.json --pattern '*.sig' --pattern '*-setup.exe' \
+            --pattern '*.AppImage' --pattern '*.deb' --pattern '*.rpm' --pattern '*.app.tar.gz'
+
+      - name: 檢查所有平台、網址與簽章
+        env:
+          TAG: ${{ github.ref_name }}
+        run: node scripts/check-updater-json.mjs "$TAG" "$GITHUB_REPOSITORY" "$RUNNER_TEMP/release"

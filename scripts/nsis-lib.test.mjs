@@ -5,12 +5,18 @@ import { checkFinishPageMacro, checkInstallerScript } from "./nsis-lib.mjs";
 // 照 Tauri 2.12.6 產生的 installer.nsi 節錄
 const template = String.raw`!include MUI2.nsh
 !include "D:\repo\src-tauri\windows\hooks.nsh"
+!define INSTALLWEBVIEW2MODE "embedBootstrapper"
 Var PassiveMode
+Var UpdateMode
 !define MUI_FINISHPAGE_RUN_FUNCTION RunMainBinary
 !insertmacro MUI_PAGE_FINISH
 Function RunMainBinary
   nsis_tauri_utils::RunAsUser "$INSTDIR\app.exe" ""
 FunctionEnd
+Section WebView2
+  StrCpy $6 "$TEMP\MicrosoftEdgeWebview2Setup.exe"
+  ExecWait "$6 /install" $1
+SectionEnd
 Section Install
   !insertmacro NSIS_HOOK_POSTINSTALL
 SectionEnd
@@ -48,6 +54,25 @@ test("範本不看 /R 就重新啟動：失敗", () => {
 test("範本多了別的啟動點：失敗", () => {
   failsWith(`${template}Function .onGUIEnd\n  nsis_tauri_utils::RunAsUser "x" ""\nFunctionEnd\n`, /沒有取代/);
   failsWith(`${template}Function Extra\n  Call RunMainBinary\nFunctionEnd\n`, /RunMainBinary/);
+});
+
+test("WebView2 安裝程式不是內嵌的：失敗", () => {
+  failsWith(template.replace("embedBootstrapper", "downloadBootstrapper"), /明文 HTTP/);
+});
+
+test("UpdateMode 改名：失敗", () => {
+  failsWith(template.replace("Var UpdateMode", "Var Updating"), /UpdateMode/);
+});
+
+test("WebView2 區段不是第一個，或排在完成頁之前：失敗", () => {
+  failsWith(template.replace("Section WebView2", "Section Early\nSectionEnd\nSection WebView2"), /第一個區段/);
+  failsWith(template.replace("Section WebView2", "SectionGroup Early\nSection WebView2"), /第一個區段/);
+  const page = "!insertmacro MUI_PAGE_FINISH\n";
+  failsWith(template.replace(page, "") + page, /第一個區段/);
+});
+
+test("範本在別處使用 $TEMP：失敗", () => {
+  failsWith(`${template}Function Extra\n  Exec "$TEMP\\x.exe"\nFunctionEnd\n`, /以外使用 \$TEMP/);
 });
 
 test("MUI_PAGE_FINISH 的內容：相同才通過", () => {
