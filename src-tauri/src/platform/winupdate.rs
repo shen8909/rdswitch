@@ -12,12 +12,17 @@
 //!
 //! 任何一步失敗都中止更新，沒有退回使用者 %TEMP% 的路徑。
 
+use super::winexetrust::{self, TrustedFolder, Untrusted};
 use super::{securefs, winacl};
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::{Component, Path, PathBuf, Prefix};
 use std::process::{Command, Stdio};
+
+/// 暫存資料夾的名稱。放在 Program Files 底下，一般使用者無法事先建立或寫入；
+/// 不放在本程式的安裝資料夾內，避免解除安裝時因資料夾不是空的而留下。
+const FOLDER_NAME: &str = "rdswitch-update";
 
 /// 固定檔名：資料夾只有系統管理員可寫入，不需要靠亂數避免被猜到；
 /// 上一個安裝程式還在執行時會刪不掉而中止，也避免同時執行兩個。
@@ -108,6 +113,40 @@ fn is_inside(path: &Path, dir: &Path) -> bool {
         .is_some_and(|p| p.starts_with(&dir))
 }
 
+/// 暫存資料夾的位置（可能還沒建立）。上層資料夾與經過的連結都已檢查並持有，`Stage` 借用它，
+/// 所以從準備到啟動安裝程式為止，它們都無法被改名或刪除。
+///
+/// 本程式結束後就不再持有，安裝程式仍從這裡載入檔案；因此上層的權限也必須正確，
+/// 不能只靠持有：非管理員若能把上層改名，就能在那之後整個換掉。
+pub struct Location {
+    dir: PathBuf,
+    _parent: TrustedFolder,
+}
+
+impl Location {
+    /// `parent` 可以是連結或經過連結（例如 Program Files 被移到其他磁碟），規則見 `winexetrust`；
+    /// 之後一律使用檢查過的實際位置。
+    pub fn in_folder(parent: &Path) -> Result<Self, Untrusted> {
+        winexetrust::verify_folder(parent).map(Self::new)
+    }
+
+    fn new(parent: TrustedFolder) -> Self {
+        Self {
+            dir: parent.path().join(FOLDER_NAME),
+            _parent: parent,
+        }
+    }
+
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+}
+
+/// `parent` 底下是否有暫存資料夾。只用來略過不需要的清除，不是安全檢查。
+pub fn has_leftovers(parent: &Path) -> io::Result<bool> {
+    exists(&parent.join(FOLDER_NAME))
+}
+
 /// 安裝檔的暫存位置。安全檢查由外部注入，方便在一般權限下測試。
 pub struct Stage<'a> {
     dir: &'a Path,
@@ -115,9 +154,9 @@ pub struct Stage<'a> {
 }
 
 impl<'a> Stage<'a> {
-    pub fn new(dir: &'a Path) -> Self {
+    pub fn new(location: &'a Location) -> Self {
         Self {
-            dir,
+            dir: location.dir(),
             verify: &winacl::verify_admin_only,
         }
     }
@@ -340,9 +379,11 @@ mod tests {
     fn a_user_writable_location_is_refused() {
         let t = TestDir::new("writable");
         let dir = t.stage();
-        let e = Stage::new(&dir)
-            .run(DATA, &mut must_not_launch)
-            .unwrap_err();
+        let stage = Stage {
+            dir: &dir,
+            verify: &winacl::verify_admin_only,
+        };
+        let e = stage.run(DATA, &mut must_not_launch).unwrap_err();
         assert!(
             matches!(&e, StageError::Prepare(e) if e.kind() == io::ErrorKind::PermissionDenied),
             "{e:?}"
@@ -612,29 +653,107 @@ mod tests {
         assert!(!dir.exists());
     }
 
-    /// 正式的位置與正式的檢查，但不啟動任何東西。以管理員執行（CI）時必須準備成功；
-    /// 以一般權限執行時必須在啟動前就失敗。兩種情況都不留下檔案。
+    /// 上層資料夾是連結（例如 Program Files 被移到其他磁碟）：在實際位置準備並啟動，
+    /// 到啟動為止連結與實際位置都不能被換掉。
+    #[test]
+    fn a_linked_parent_is_resolved_and_held_until_the_launch() {
+        let t = TestDir::new("linked");
+        let base = securefs::long_path(&t.0).unwrap();
+        let (real, link) = (base.join("real"), base.join("link"));
+        fs::create_dir(&real).unwrap();
+        junction(&link, &real);
+        assert!(!has_leftovers(&link).unwrap());
+
+        let parent = winexetrust::verify_folder_with(&link, &|_, _| Ok(())).unwrap();
+        let location = Location::new(parent);
+        let dir = real.join(FOLDER_NAME);
+        assert_eq!(location.dir(), dir);
+        let stage = Stage {
+            verify: &accept,
+            ..Stage::new(&location)
+        };
+        let mut launched = false;
+        stage
+            .run(DATA, &mut |staged| {
+                assert_eq!(staged.installer, dir.join(INSTALLER_NAME));
+                assert_eq!(staged.temp, dir.join(TEMP_NAME));
+                assert_eq!(fs::read(&staged.installer)?, DATA);
+                assert!(fs::remove_dir(&link).is_err());
+                assert!(fs::rename(&link, base.join("moved")).is_err());
+                assert!(fs::rename(&real, base.join("moved")).is_err());
+                launched = true;
+                Ok(())
+            })
+            .unwrap();
+        assert!(launched);
+        assert!(has_leftovers(&link).unwrap());
+        stage.clean().unwrap();
+        assert!(!has_leftovers(&link).unwrap());
+        drop(location);
+        fs::remove_dir(&link).unwrap(); // 只移除 junction 本身
+        assert!(real.is_dir());
+    }
+
+    /// 正式的檢查：一般使用者能更改上層資料夾時，不論有沒有經過連結都拒絕，也不建立任何東西。
+    #[test]
+    fn a_parent_that_users_may_change_is_refused() {
+        let t = TestDir::new("parent");
+        let (real, link) = (t.0.join("real"), t.0.join("link"));
+        fs::create_dir(&real).unwrap();
+        junction(&link, &real);
+        for parent in [&real, &link] {
+            assert!(Location::in_folder(parent).is_err());
+            assert!(!has_leftovers(parent).unwrap());
+        }
+        fs::remove_dir(&link).unwrap();
+    }
+
+    /// 正式的位置與正式的檢查，但不啟動任何東西。以管理員執行（CI）時必須準備成功，
+    /// 上層是連結時也一樣；連結開放給一般使用者更改後就拒絕。
+    /// 以一般權限執行時必須在啟動前就失敗。各種情況都不留下檔案。
     #[test]
     fn program_files_is_accepted_when_elevated_and_never_falls_back() {
         let program_files = PathBuf::from(std::env::var_os("ProgramFiles").unwrap());
-        let dir = program_files.join(format!("rdswitch-update-test-{}", std::process::id()));
-        let elevated = match fs::create_dir(&dir) {
+        let base = program_files.join(format!("rdswitch-update-test-{}", std::process::id()));
+        let elevated = match fs::create_dir(&base) {
             Ok(()) => true,
             Err(e) if e.kind() == io::ErrorKind::PermissionDenied => false,
             Err(e) => panic!("{e}"),
         };
-        let mut launched = false;
-        let e = Stage::new(&dir)
-            .run(DATA, &mut |staged| {
-                assert!(staged.installer.starts_with(&program_files));
-                assert!(staged.temp.starts_with(&program_files));
-                launched = true;
-                Err(io::ErrorKind::Other.into())
-            })
-            .unwrap_err();
-        assert_eq!(launched, elevated, "{e:?}");
-        assert_eq!(matches!(e, StageError::Launch(_)), elevated, "{e:?}");
-        assert!(!dir.exists());
+        let prepare = |parent: &Path| {
+            let location = Location::in_folder(parent).unwrap();
+            let mut launched = false;
+            let e = Stage::new(&location)
+                .run(DATA, &mut |staged| {
+                    assert!(staged.installer.starts_with(&program_files));
+                    assert!(staged.temp.starts_with(&program_files));
+                    launched = true;
+                    Err(io::ErrorKind::Other.into())
+                })
+                .unwrap_err();
+            assert_eq!(launched, elevated, "{e:?}");
+            assert_eq!(matches!(e, StageError::Launch(_)), elevated, "{e:?}");
+            assert!(!has_leftovers(parent).unwrap());
+        };
+        if !elevated {
+            return prepare(&program_files);
+        }
+        let real = base.join("real");
+        let link = base.join("link");
+        fs::create_dir(&real).unwrap();
+        junction(&link, &real);
+        prepare(&real);
+        prepare(&link);
+        let granted = Command::new("icacls")
+            .arg(&link)
+            .args(["/grant", "*S-1-5-32-545:M", "/L"])
+            .output()
+            .unwrap();
+        assert!(granted.status.success(), "{granted:?}");
+        let refused = Location::in_folder(&link).err().map(|e| e.path);
+        assert_eq!(refused, Some(link.clone()));
+        fs::remove_dir(&link).unwrap();
+        fs::remove_dir_all(&base).unwrap();
     }
 
     fn staged() -> Staged {

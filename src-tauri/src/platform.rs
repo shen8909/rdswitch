@@ -1083,13 +1083,6 @@ pub fn service_installed() -> bool {
     }
 }
 
-/// 必須在程式一開始、建立視窗之前呼叫：Windows 上此後只從系統資料夾尋找 DLL（見 windll.rs）。
-pub fn restrict_library_search() -> std::io::Result<()> {
-    #[cfg(windows)]
-    windll::restrict_search()?;
-    Ok(())
-}
-
 /// Linux 查詢 RustDesk 服務狀態的指令，正在執行時輸出 `active`。使用固定的絕對路徑，不經過 PATH。
 fn linux_service_query() -> Option<[&'static str; 3]> {
     ["/usr/bin/systemctl", "/bin/systemctl"]
@@ -1133,6 +1126,13 @@ pub fn service_running() -> bool {
 /// 服務沒有執行，或無法確認時，回傳可翻譯的錯誤。
 pub fn ensure_service_running() -> Result<(), String> {
     service_state().ensure_running()
+}
+
+/// 必須在程式一開始、建立視窗之前呼叫：Windows 上此後只從系統資料夾尋找 DLL（見 windll.rs）。
+pub fn restrict_library_search() -> std::io::Result<()> {
+    #[cfg(windows)]
+    windll::restrict_search()?;
+    Ok(())
 }
 
 const NEED_ADMIN_MSG: &str = "privileges required";
@@ -1743,13 +1743,6 @@ pub fn install_app_update(archive: &[u8], download_page: &str) -> Result<(), Str
     })
 }
 
-/// 更新安裝檔的暫存資料夾。放在 Program Files 底下，一般使用者無法事先建立或寫入；
-/// 不放在本程式的安裝資料夾內，避免解除安裝時因資料夾不是空的而留下。
-#[cfg(windows)]
-fn update_staging_dir() -> Result<PathBuf, String> {
-    Ok(known_folder(&FOLDERID_PROGRAM_FILES)?.join("rdswitch-update"))
-}
-
 /// 安裝與清除不可同時進行（清除會刪掉剛寫好、還沒啟動的安裝檔）。
 #[cfg(windows)]
 static UPDATE_STAGING: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -1757,17 +1750,21 @@ static UPDATE_STAGING: std::sync::Mutex<()> = std::sync::Mutex::new(());
 /// 啟動已驗證簽章的更新安裝檔。成功後呼叫端必須立刻結束本程式，安裝程式才能替換檔案。
 #[cfg(windows)]
 pub fn launch_update_installer(installer: &[u8], start_minimized: bool) -> Result<(), String> {
-    use winupdate::{installer_command, temp_inside, OriginalTemp, Stage, StageError};
+    use winupdate::{installer_command, temp_inside, Location, OriginalTemp, Stage, StageError};
     let _guard = UPDATE_STAGING.lock().unwrap_or_else(|e| e.into_inner());
     let original_temp = OriginalTemp::read(&|name| env::var_os(name))
         .map_err(|name| trf("err.update_invalid_temp", &[("name", name)]))?;
     let unsafe_staging =
         |path: &str, e: &str| trf("err.update_unsafe_staging", &[("path", path), ("err", e)]);
-    let dir = update_staging_dir().map_err(|e| unsafe_staging("Program Files", &e))?;
-    if let Some(name) = temp_inside(&dir, &|name| env::var_os(name)) {
+    let program_files =
+        known_folder(&FOLDERID_PROGRAM_FILES).map_err(|e| unsafe_staging("Program Files", &e))?;
+    let location = Location::in_folder(&program_files)
+        .map_err(|u| unsafe_staging(&u.path.display().to_string(), &trust_reason(&u.reason)))?;
+    let dir = location.dir();
+    if let Some(name) = temp_inside(dir, &|name| env::var_os(name)) {
         return Err(trf("err.update_invalid_temp", &[("name", name)]));
     }
-    Stage::new(&dir)
+    Stage::new(&location)
         .run(installer, &mut |staged| {
             installer_command(staged, &original_temp, start_minimized)
                 .spawn()
@@ -1784,11 +1781,16 @@ pub fn launch_update_installer(installer: &[u8], start_minimized: bool) -> Resul
 #[cfg(windows)]
 pub fn clean_update_staging() -> Result<(), String> {
     let _guard = UPDATE_STAGING.lock().unwrap_or_else(|e| e.into_inner());
-    let dir = update_staging_dir()?;
-    if let Some(name) = winupdate::temp_inside(&dir, &|name| env::var_os(name)) {
-        return Err(format!("{name} points into {}", dir.display()));
+    let program_files = known_folder(&FOLDERID_PROGRAM_FILES)?;
+    // 沒有東西可清就不檢查位置：否則位置不符合要求時每次都失敗，會被當成安裝程式還在執行
+    if !winupdate::has_leftovers(&program_files).map_err(|e| e.to_string())? {
+        return Ok(());
     }
-    winupdate::Stage::new(&dir)
+    let location = winupdate::Location::in_folder(&program_files).map_err(|u| u.to_string())?;
+    if let Some(name) = winupdate::temp_inside(location.dir(), &|name| env::var_os(name)) {
+        return Err(format!("{name} points into {}", location.dir().display()));
+    }
+    winupdate::Stage::new(&location)
         .clean()
         .map_err(|e| e.to_string())
 }
