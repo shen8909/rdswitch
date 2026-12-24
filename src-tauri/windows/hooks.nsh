@@ -15,8 +15,7 @@
 ;   範本在 Section Install 的結尾插入 NSIS_HOOK_POSTINSTALL，之後才在 .onInstSuccess
 ;   依 $CMDLINE 的 /R 重新啟動程式
 ;   範本以 MUI_PAGE_FINISH 建立完成頁，勾選「執行」時呼叫 MUI_FINISHPAGE_RUN_FUNCTION
-;   範本的 Section WebView2 在完成頁之後，只在登錄檔查不到 WebView2 時才安裝，
-;   其他地方不使用 $TEMP
+;   範本的第一個區段是 Section WebView2，且在完成頁之後；其他地方不使用 $TEMP
 ;
 ; 與啟動端的約定，變數名稱不可更改（舊版程式會用同樣的名稱啟動新版安裝程式）：
 ;   RDSWITCH_RESTORE_<名稱> 不存在：不是由應用程式內更新啟動，不做任何事
@@ -53,30 +52,40 @@
   ${EndIf}
 !macroend
 
-; WebView2 的安裝資訊，讀取的位置與範本的 Section WebView2 相同。沒有安裝時 $R9 是空字串。
+; 讀取全機版 WebView2 的版本到 $R9，位置與範本的 Section WebView2 相同；沒有安裝時是空字串。
 !macro RDSWITCH_READ_WEBVIEW2
   ${If} ${RunningX64}
     ReadRegStr $R9 HKLM "SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\${WEBVIEW2APPGUID}" "pv"
   ${Else}
     ReadRegStr $R9 HKLM "SOFTWARE\Microsoft\EdgeUpdate\Clients\${WEBVIEW2APPGUID}" "pv"
   ${EndIf}
-  ${If} $R9 == ""
-    ReadRegStr $R9 HKCU "SOFTWARE\Microsoft\EdgeUpdate\Clients\${WEBVIEW2APPGUID}" "pv"
-  ${EndIf}
 !macroend
 
-; 缺少 WebView2 時搶在範本之前安裝，範本的 Section WebView2 看到已安裝就會略過。
+; 取代範本的 Section WebView2，由這裡安裝 WebView2。
 ; 範本把微軟的安裝程式放在 %TEMP% 再以系統管理員權限執行，一般權限的行程可以在執行前替換它，
 ; 或先在旁邊放好 DLL。這裡改放在 Program Files 之下，只有系統管理員可以寫入。
 ; 不用 $PLUGINSDIR：它本身雖有權限保護，上層的 %TEMP% 仍允許使用者把整個資料夾改名換掉。
 ; 安裝程式要用內嵌的（tauri.conf.json 的 webviewInstallMode 為 embedBootstrapper）：
 ; 預設的 downloadBootstrapper 用 NSISdl 下載，它不支援 TLS，https:// 的網址也以明文 HTTP 連線，
 ; 而且不驗證下載的檔案。
-; 任何一步失敗都中止安裝，不可以繼續，否則範本會改用 %TEMP% 再裝一次。
+;
+; 範本的區段一律停用，不能靠「已安裝就會略過」：個人版的登錄（HKCU）由使用者控制，
+; 可以在兩次讀取之間改掉，讓這裡略過、範本卻執行 %TEMP% 的檔案。
+; 個人版因此只用來決定裝不起全機版時要不要繼續（例如離線的電腦），不會用來略過安裝。
 !macro RDSWITCH_SECTION_WEBVIEW2
-  Section "-RdswitchWebView2"
+  Section "-RdswitchWebView2" RdswitchSectionWebView2
+    Push $1
     Push $R8
     Push $R9
+
+    ; 範本的區段緊接在這個區段之後。名稱不符代表範本已改變，不可以繼續
+    IntOp $R8 ${RdswitchSectionWebView2} + 1
+    SectionGetText $R8 $R9
+    ${If} $R9 != "WebView2"
+      Abort "Unexpected installer layout"
+    ${EndIf}
+    SectionSetFlags $R8 0
+
     !insertmacro RDSWITCH_READ_WEBVIEW2
     ; 更新時不安裝，與範本相同
     ${If} $R9 == ""
@@ -85,23 +94,31 @@
       CreateDirectory "$PROGRAMFILES64\rdswitch-webview2"
       File "/oname=$PROGRAMFILES64\rdswitch-webview2\MicrosoftEdgeWebview2Setup.exe" "${WEBVIEW2BOOTSTRAPPERPATH}"
       ClearErrors
-      StrCpy $R8 ""
-      ExecWait '"$PROGRAMFILES64\rdswitch-webview2\MicrosoftEdgeWebview2Setup.exe" ${WEBVIEW2INSTALLERARGS} /install' $R8
+      ; 結束碼放在 $1：範本的 webview2InstallError 訊息會顯示它
+      ExecWait '"$PROGRAMFILES64\rdswitch-webview2\MicrosoftEdgeWebview2Setup.exe" ${WEBVIEW2INSTALLERARGS} /install' $1
       ${If} ${Errors}
-        StrCpy $R8 "not started"
+        StrCpy $1 "unknown (not started)"
       ${EndIf}
       Delete "$PROGRAMFILES64\rdswitch-webview2\MicrosoftEdgeWebview2Setup.exe"
       RMDir "$PROGRAMFILES64\rdswitch-webview2"
+
+      ; 以登錄的結果為準：裝好了但結束碼不是 0（例如需要重新開機）時不中止
       !insertmacro RDSWITCH_READ_WEBVIEW2
-      ${If} $R8 != "0"
-      ${OrIf} $R9 == ""
+      ${If} $R9 != ""
+        DetailPrint "$(webview2InstallSuccess)"
+      ${Else}
         DetailPrint "$(webview2InstallError)"
-        Abort "$(webview2AbortError)"
+        ReadRegStr $R9 HKCU "SOFTWARE\Microsoft\EdgeUpdate\Clients\${WEBVIEW2APPGUID}" "pv"
+        ${If} $R9 == ""
+          Abort "$(webview2AbortError)"
+        ${EndIf}
+        DetailPrint "Using the WebView2 installed for the current user"
       ${EndIf}
-      DetailPrint "$(webview2InstallSuccess)"
     ${EndIf}
+
     Pop $R9
     Pop $R8
+    Pop $1
   SectionEnd
 !macroend
 

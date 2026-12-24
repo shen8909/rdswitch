@@ -7,27 +7,15 @@ const template = String.raw`!include MUI2.nsh
 !include "D:\repo\src-tauri\windows\hooks.nsh"
 !define INSTALLWEBVIEW2MODE "embedBootstrapper"
 Var PassiveMode
+Var UpdateMode
 !define MUI_FINISHPAGE_RUN_FUNCTION RunMainBinary
 !insertmacro MUI_PAGE_FINISH
 Function RunMainBinary
   nsis_tauri_utils::RunAsUser "$INSTDIR\app.exe" ""
 FunctionEnd
 Section WebView2
-  ; Check if Webview2 is already installed and skip this section
-  ${"$"}{If} ${"$"}{RunningX64}
-    ReadRegStr $4 HKLM "SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\${WEBVIEW2APPGUID}" "pv"
-  ${"$"}{Else}
-    ReadRegStr $4 HKLM "SOFTWARE\Microsoft\EdgeUpdate\Clients\${WEBVIEW2APPGUID}" "pv"
-  ${"$"}{EndIf}
-  ${"$"}{If} $4 == ""
-    ReadRegStr $4 HKCU "SOFTWARE\Microsoft\EdgeUpdate\Clients\${WEBVIEW2APPGUID}" "pv"
-  ${"$"}{EndIf}
-  ${"$"}{If} $4 == ""
-    ${"$"}{If} $UpdateMode <> 1
-      StrCpy $6 "$TEMP\MicrosoftEdgeWebview2Setup.exe"
-      ExecWait "$6 /install" $1
-    ${"$"}{EndIf}
-  ${"$"}{EndIf}
+  StrCpy $6 "$TEMP\MicrosoftEdgeWebview2Setup.exe"
+  ExecWait "$6 /install" $1
 SectionEnd
 Section Install
   !insertmacro NSIS_HOOK_POSTINSTALL
@@ -72,13 +60,13 @@ test("WebView2 安裝程式不是內嵌的：失敗", () => {
   failsWith(template.replace("embedBootstrapper", "downloadBootstrapper"), /明文 HTTP/);
 });
 
-test("範本判斷 WebView2 的方式改變：失敗", () => {
-  failsWith(template.replace("$4 HKCU", "$4 HKLM"), /判斷 WebView2/);
-  failsWith(template.replace("$UpdateMode <> 1", "$UpdateMode = 0"), /判斷 WebView2/);
+test("UpdateMode 改名：失敗", () => {
+  failsWith(template.replace("Var UpdateMode", "Var Updating"), /UpdateMode/);
 });
 
 test("WebView2 區段不是第一個，或排在完成頁之前：失敗", () => {
   failsWith(template.replace("Section WebView2", "Section Early\nSectionEnd\nSection WebView2"), /第一個區段/);
+  failsWith(template.replace("Section WebView2", "SectionGroup Early\nSection WebView2"), /第一個區段/);
   const page = "!insertmacro MUI_PAGE_FINISH\n";
   failsWith(template.replace(page, "") + page, /第一個區段/);
 });

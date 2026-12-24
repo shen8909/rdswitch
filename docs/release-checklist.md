@@ -72,11 +72,13 @@
 
 1. 手動執行安裝檔，安裝期間觀察 `C:\Program Files\rdswitch-webview2` 與 `%TEMP%`。
 2. 還原虛擬機，中斷網路後再執行一次安裝檔。
+3. 還原虛擬機，以一般權限執行微軟的 WebView2 安裝程式裝好個人版，中斷網路後再執行安裝檔。
 
 預期：
 
 - 步驟 1：`MicrosoftEdgeWebview2Setup.exe` 只出現在 `rdswitch-webview2`，不在 `%TEMP%`；安裝後該資料夾消失，程式正常啟動。
 - 步驟 2：顯示 WebView2 安裝失敗並中止，沒有安裝 rdswitch，也沒有留下 `rdswitch-webview2`。
+- 步驟 3：全機版裝不起來，但安裝繼續完成，程式正常啟動。
 
 ## 2. RustDesk 關閉與重啟（Windows，免安裝／無服務）
 
