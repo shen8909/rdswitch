@@ -765,7 +765,11 @@ async fn install_update(app: AppHandle) -> Result<(), String> {
     });
     updater::install(&app)
         .await
-        .inspect_err(|e| logging::in_scope(&id, || logging::failure("update.install", &version, e)))
+        .inspect_err(|e| {
+            logging::in_scope(&id, || logging::failure("update.install", &version, e));
+            // 寫完才忘掉：兩者之間結束程式時寧可重複記錄（ID 相同可辨識），不可漏記
+            updater::failure_recorded(&id);
+        })
 }
 
 #[tauri::command(async)]

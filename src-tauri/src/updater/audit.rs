@@ -160,9 +160,15 @@ impl Downloading {
         *self.slot() = Some(Handover::new(version));
     }
 
-    /// 下載結束（成功或失敗）。回傳 false 表示已由 `interrupted` 記下結果。
+    /// 即將開始安裝。回傳 false 表示已由 `interrupted` 記下結果，不可再安裝。
     pub fn end(&self) -> bool {
         self.slot().take().is_some()
+    }
+
+    /// 呼叫端已記下 `correlation_id` 那次更新的結果。別次更新的紀錄保留。
+    pub fn recorded(&self, correlation_id: &str) {
+        self.slot()
+            .take_if(|handover| handover.correlation_id == correlation_id);
     }
 
     /// 程式即將結束：還在下載的更新沒有安裝，記為失敗。沒有時什麼都不做。
@@ -394,6 +400,20 @@ mod tests {
         assert_eq!(lines.len(), 2, "{lines:?}");
         assert!(lines[0].ends_with(&format!("update.install 1.10.0 Failure {ID}")));
         assert_eq!(lines[1], "sync");
+    }
+
+    /// 同時按第二次而被拒絕時，第一次的下載仍在進行。
+    #[test]
+    fn only_the_recorded_update_is_forgotten() {
+        let (log, downloading) = (Journal::default(), Downloading::new());
+        logging::in_scope(ID, || downloading.begin("1.10.0"));
+        downloading.recorded("fedcba9876543210");
+        downloading.interrupted(&log);
+        assert_eq!(log.0.borrow().len(), 2);
+
+        logging::in_scope(ID, || downloading.begin("1.10.0"));
+        downloading.recorded(ID);
+        assert!(!downloading.end());
     }
 
     #[test]
