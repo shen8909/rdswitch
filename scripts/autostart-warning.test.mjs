@@ -2,18 +2,12 @@
 //
 //   node --test scripts/autostart-warning.test.mjs
 //
-// 作法同 test-favorites-banner.mjs：以最小的假 DOM 與假的 window.__TAURI__ 執行 src/app.js。
+// 作法同 test-favorites-banner.mjs：以最小的假 DOM 與假的 window.__TAURI__ 執行前端的全部 script。
 // 這不是真實瀏覽器：版面、顏色對比不在驗證範圍內。
 
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
-import { dirname, join } from "node:path";
 import { test } from "node:test";
-import { fileURLToPath } from "node:url";
-import vm from "node:vm";
-
-const root = join(dirname(fileURLToPath(import.meta.url)), "..");
-const read = (rel) => readFileSync(join(root, rel), "utf8");
+import { runScripts } from "./frontend-lib.mjs";
 
 const OLD_EXE = "C:\\Users\\alice\\AppData\\Local\\rdswitch\\rdswitch.exe";
 
@@ -106,9 +100,7 @@ async function boot(backend) {
     },
     event: { listen: (name, fn) => (listeners[name] = fn) },
   };
-  vm.createContext(ctx);
-  vm.runInContext(read("src/i18n.js"), ctx);
-  vm.runInContext(read("src/app.js"), ctx);
+  runScripts(ctx);
   await settle();
   return { getEl, removals, listeners, doc: ctx.document };
 }

@@ -53,9 +53,7 @@ jobs:
           node-version: 22
 
       - name: 前端語法檢查
-        run: |
-          node --check src/app.js
-          node --check src/i18n.js
+        run: for f in src/*.js; do node --check "$f" || exit 1; done
 
       - name: 翻譯字典一致性
         run: node scripts/check-i18n.mjs

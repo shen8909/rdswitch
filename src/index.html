@@ -43,7 +43,10 @@
   </header>
 
   <div id="admin-warn" class="warn" role="alert" data-i18n="warn.admin" hidden></div>
-  <div id="service-warn" class="warn" role="alert" data-i18n="warn.service_unsupported" hidden></div>
+  <div id="service-warn" class="warn warn-action" role="alert" hidden>
+    <div class="warn-body" data-i18n="warn.service_unsupported"></div>
+    <button type="button" class="btn" id="service-setup" data-i18n="pwl.open"></button>
+  </div>
   <div id="account-warn" class="warn" role="alert" hidden></div>
 
   <div id="task-warn" class="warn warn-action" role="alert" hidden>
@@ -117,6 +120,13 @@
         <option value="ja">日本語</option>
       </select>
     </label>
+    <div class="setting" id="pwl-setting" hidden>
+      <span class="setting-text">
+        <span class="setting-title" data-i18n="pwl.title"></span>
+        <span class="setting-desc" id="pwl-setting-desc"></span>
+      </span>
+      <button type="button" class="btn" id="open-pwl" data-i18n="pwl.open"></button>
+    </div>
     <div class="setting">
       <span class="setting-text">
         <span class="setting-title" data-i18n="set.version"></span>
@@ -139,7 +149,55 @@
   </div>
 </dialog>
 
+<dialog id="pwl" class="wide" aria-labelledby="pwl-title">
+  <h2 id="pwl-title" tabindex="-1" autofocus data-i18n="pwl.title"></h2>
+  <p id="pwl-status" class="pwl-status"></p>
+  <p id="pwl-note" class="note" hidden></p>
+  <div class="panel" id="pwl-enable-row" hidden>
+    <label class="setting">
+      <span class="setting-text">
+        <span class="setting-title" data-i18n="pwl.enable"></span>
+        <span class="setting-desc" data-i18n="pwl.enable_desc"></span>
+      </span>
+      <input type="checkbox" role="switch" id="pwl-enable" class="switch">
+    </label>
+  </div>
+  <details id="pwl-about" class="about">
+    <summary data-i18n="pwl.about"></summary>
+    <h3 data-i18n="pwl.does"></h3>
+    <ul>
+      <li data-i18n="pwl.does_helper"></li>
+      <li data-i18n="pwl.does_rule"></li>
+      <li data-i18n="pwl.does_default"></li>
+    </ul>
+    <h3 data-i18n="pwl.risks"></h3>
+    <ul>
+      <li data-i18n="pwl.risk_account"></li>
+      <li data-i18n="pwl.risk_signature"></li>
+      <li data-i18n="pwl.risk_app"></li>
+      <li data-i18n="pwl.risk_remove"></li>
+    </ul>
+  </details>
+  <fieldset id="pwl-servers" class="check-group" hidden>
+    <legend data-i18n="pwl.servers"></legend>
+    <p class="hint" data-i18n="pwl.servers_hint"></p>
+    <ul id="pwl-list" class="check-list"></ul>
+  </fieldset>
+  <div class="stick">
+    <p id="pwl-message" class="note" role="status"></p>
+    <p id="pwl-err" class="err" role="alert" hidden></p>
+    <div class="dlg-actions">
+      <button type="button" class="btn danger" id="pwl-uninstall" data-i18n="pwl.uninstall" hidden></button>
+      <button type="button" class="btn" id="pwl-close" data-i18n="pwl.close"></button>
+      <button type="button" class="btn" id="pwl-install" hidden></button>
+      <button type="button" class="btn pri" id="pwl-apply" data-i18n="pwl.apply" hidden></button>
+    </div>
+  </div>
+</dialog>
+
 <script src="i18n.js"></script>
+<script src="passwordless-vm.js"></script>
+<script src="passwordless.js"></script>
 <script src="app.js"></script>
 </body>
 </html>
