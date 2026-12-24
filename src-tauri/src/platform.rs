@@ -1384,14 +1384,16 @@ fn foreign_command(status: Result<TaskStatus, String>) -> Option<String> {
     }
 }
 
+/// 工作定義檔的大小上限。本程式的只有數 KB；超過的部分不讀，避免異常的大檔耗盡記憶體。
+#[cfg(windows)]
+const MAX_TASK_BYTES: u64 = 1024 * 1024;
+
 /// 已登錄的工作定義；不存在時為 `Ok(None)`，存在但讀不到或格式不符時為 `Err`。
 /// 直接讀工作排程器儲存的檔案：`schtasks /Query /XML` 的輸出會轉成主控台字碼頁，
 /// 路徑中該字碼頁沒有的字元會遺失，無法正確比對。
 #[cfg(windows)]
 fn registered_task_xml() -> Result<Option<String>, String> {
     use std::io::Read;
-    /// 本程式的工作定義只有數 KB；超過上限的部分不讀，避免異常的大檔耗盡記憶體。
-    const MAX_TASK_BYTES: u64 = 1024 * 1024;
     let path = known_folder(&FOLDERID_SYSTEM)?
         .join("Tasks")
         .join(TASK_NAME);
@@ -1850,6 +1852,8 @@ mod autostart_tests {
     fn the_uninstaller_removes_the_same_task() {
         let task = include_str!("../windows/autostart-task.nsh");
         assert!(task.contains(&format!(r#"!define RDSWITCH_TASK_NAME "{TASK_NAME}""#)));
+        let limit = format!("!define RDSWITCH_MAX_TASK_BYTES {MAX_TASK_BYTES}\n");
+        assert!(task.replace("\r\n", "\n").contains(&limit));
     }
 
     #[test]

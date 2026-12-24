@@ -4,6 +4,9 @@
 ; 判斷方式與 src/autostart.rs 的 task_status 相同：直接讀工作排程器儲存的定義（UTF-16LE），
 ; 剛好有一個 <Command>，內容就是本程式的實際路徑。無法判斷時保留。
 
+; 工作定義檔的大小上限（位元組），與 src/platform.rs 的 MAX_TASK_BYTES 相同。本程式的只有數 KB。
+!define RDSWITCH_MAX_TASK_BYTES 1048576
+
 ; 與 src/platform.rs 的 TASK_NAME 相同（該處的測試會比對）。
 !define RDSWITCH_TASK_NAME "rdswitch"
 
@@ -43,7 +46,7 @@ Var RdswitchExePath
   Pop $R7
 !macroend
 
-; 讀取工作定義檔 FILE 要執行的程式，放在 $R9；不是剛好一個，或格式不符時是空字串。
+; 讀取工作定義檔 FILE 要執行的程式，放在 $R9；不是剛好一個、格式不符，或檔案太大時是空字串。
 !macro RDSWITCH_READ_TASK_COMMAND FILE
   Push $R5
   Push $R6
@@ -54,6 +57,12 @@ Var RdswitchExePath
   ClearErrors
   FileOpen $R7 "${FILE}" r
   ${IfNot} ${Errors}
+    ; 太大或取不到大小（負數）時跳到結尾，之後讀不到任何內容
+    FileSeek $R7 0 END $R6
+    ${If} $R6 >= 0
+    ${AndIf} $R6 <= ${RDSWITCH_MAX_TASK_BYTES}
+      FileSeek $R7 0 SET
+    ${EndIf}
     ${Do}
       FileReadUTF16LE $R7 $R6
       ${If} ${Errors}
