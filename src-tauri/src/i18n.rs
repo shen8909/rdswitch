@@ -624,6 +624,15 @@ const TABLE: &[(&str, [&str; 4])] = &[
         ],
     ),
     (
+        "err.update_not_newer",
+        [
+            "電腦上已安裝相同或較新的版本，已中止更新，未做任何變更。請結束並重新開啟本程式",
+            "The same or a newer version is already installed. The update was stopped; nothing was changed. Quit this app and open it again.",
+            "电脑上已安装相同或较新的版本，已中止更新，未做任何更改。请退出并重新打开本程序",
+            "同じかより新しいバージョンがすでにインストールされています。更新を中止し、変更は行っていません。このアプリを終了して、もう一度開いてください",
+        ],
+    ),
+    (
         "err.update_no_pkexec",
         [
             "這個版本由系統套件（deb／rpm）安裝，更新需要系統管理員授權，但找不到 pkexec，無法自動安裝。請到 {url} 下載新版套件後自行安裝",
@@ -721,6 +730,7 @@ mod tests {
             "err.elevate_timeout",
             "err.elevate_unknown",
             "err.update_auth_timeout",
+            "err.update_not_newer",
             "trust.not_local",
             "trust.redirected",
             "trust.wrong_type",
