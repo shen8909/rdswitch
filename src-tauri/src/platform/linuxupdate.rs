@@ -24,7 +24,9 @@ const WORK_ROOT: &str = "/run";
 /// 收到訊號時改為正常結束，才會執行清除；正在安裝時會等安裝程式做完。
 /// 安裝程式的訊息先寫到暫存檔：本程式若在途中結束，直接寫到管線會讓安裝程式被 SIGPIPE 中斷，
 /// 留下只裝了一半的套件。
-const SCRIPT: &str = r#"set -eu
+///
+/// 這一段收下並核對內容；之後依序是 `Installer::guard` 與 `INSTALL`，由 `script` 組合。
+const RECEIVE: &str = r#"set -eu
 PATH=/usr/bin:/bin:/usr/sbin:/sbin; export PATH
 umask 022
 cd /
@@ -37,10 +39,40 @@ if [ "${sum%% *}" != "$2" ]; then
   echo "rdswitch: checksum mismatch" >&2
   exit 65
 fi
-if "$4" "$5" "$work/package" < /dev/null > /dev/null 2> "$work/log"; then exit 0; else code=$?; fi
+"#;
+
+const INSTALL: &str = r#"if "$4" "$5" "$work/package" < /dev/null > /dev/null 2> "$work/log"; then exit 0; else code=$?; fi
 /bin/cat "$work/log" >&2
 exit "$code"
 "#;
+
+/// deb 的版本檢查：`dpkg -i` 會照樣降級，所以要先與已安裝的版本比對。
+/// 套件已被移除時（可能留有設定檔）沒有可比對的版本，照常安裝。
+const DEB_GUARD: &str = r#"name=$(/usr/bin/dpkg-deb --field "$work/package" Package)
+version=$(/usr/bin/dpkg-deb --field "$work/package" Version)
+if found=$(/usr/bin/dpkg-query --show --showformat='${db:Status-Status} ${Version}' "$name" 2> "$work/log"); then :; else
+  code=$?
+  # 1 表示沒有這個套件；其他是查詢失敗
+  if [ "$code" != 1 ]; then /bin/cat "$work/log" >&2; exit "$code"; fi
+  found="not-installed "
+fi
+case "$found" in
+  "not-installed "* | "config-files "*) ;;
+  *) require_newer "$version" "${found#* }" ;;
+esac
+"#;
+
+fn script(guard: &str) -> String {
+    [rootstep::REQUIRE_NEWER, RECEIVE, guard, INSTALL].concat()
+}
+
+/// 安裝步驟使用的程式、參數與安裝前的檢查。
+struct Installer<'a> {
+    tool: &'a str,
+    flag: &'a str,
+    /// 插在核對內容之後、安裝之前的 sh 片段；中止時自行結束。
+    guard: &'a str,
+}
 
 /// 套件格式。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -63,11 +95,19 @@ impl Package {
         }
     }
 
-    /// 安裝程式與它的參數。
-    fn installer(self) -> (&'static str, &'static str) {
+    fn installer(self) -> Installer<'static> {
         match self {
-            Self::Deb => ("/usr/bin/dpkg", "-i"),
-            Self::Rpm => ("/usr/bin/rpm", "-U"),
+            Self::Deb => Installer {
+                tool: "/usr/bin/dpkg",
+                flag: "-i",
+                guard: DEB_GUARD,
+            },
+            // `-U` 本身就拒絕相同與較舊的版本
+            Self::Rpm => Installer {
+                tool: "/usr/bin/rpm",
+                flag: "-U",
+                guard: "",
+            },
         }
     }
 
@@ -100,12 +140,10 @@ pub fn install(
     }
     let mut c = Command::new(pkexec);
     c.arg(sh);
-    let (tool, flag) = package.installer();
     run(
         c,
         WORK_ROOT,
-        tool,
-        flag,
+        &package.installer(),
         &Fingerprint::of(data),
         data,
         limit,
@@ -116,16 +154,15 @@ pub fn install(
 fn run(
     mut shell: Command,
     work_root: &str,
-    tool: &str,
-    flag: &str,
+    installer: &Installer,
     expected: &Fingerprint,
     data: &[u8],
     limit: Duration,
 ) -> Result<(), RootStepError> {
     shell
-        .args(["-c", SCRIPT, "rdswitch-update", work_root])
+        .args(["-c", &script(installer.guard), "rdswitch-update", work_root])
         .args([&expected.sha256, &expected.len.to_string()])
-        .args([tool, flag]);
+        .args([installer.tool, installer.flag]);
     let out = rootstep::finished(bounded::output_with_input(&mut shell, data.to_vec(), limit))?;
     let code = out.status.code();
     rootstep::check(&out, code, elevate::is_cancelled(code))
@@ -174,11 +211,24 @@ mod tests {
         }
 
         fn run_with(&self, shell: Command, expected: &Fingerprint, data: &[u8]) -> Outcome {
+            self.run_guarded(shell, "", expected, data)
+        }
+
+        fn run_guarded(
+            &self,
+            shell: Command,
+            guard: &str,
+            expected: &Fingerprint,
+            data: &[u8],
+        ) -> Outcome {
             let result = run(
                 shell,
                 self.path("work root").to_str().unwrap(),
-                self.path("installer").to_str().unwrap(),
-                "-i",
+                &Installer {
+                    tool: self.path("installer").to_str().unwrap(),
+                    flag: "-i",
+                    guard,
+                },
                 expected,
                 data,
                 LIMIT,
@@ -251,9 +301,9 @@ mod tests {
     /// 腳本本身不靠 PATH 找任何程式：PATH 指向不存在的位置仍能完成。
     #[test]
     fn the_script_uses_absolute_paths_only() {
-        assert!(SCRIPT.contains(&format!("PATH={}; ", elevate::SAFE_PATH)));
+        assert!(RECEIVE.contains(&format!("PATH={}; ", elevate::SAFE_PATH)));
         let s = Sandbox::new();
-        let script = SCRIPT.replace(elevate::SAFE_PATH, "/nonexistent");
+        let script = script("").replace(elevate::SAFE_PATH, "/nonexistent");
         let expected = Fingerprint::of(DEB);
         let mut c = Command::new(SH);
         c.args(["-c", &script, "t", s.path("work root").to_str().unwrap()])
@@ -261,8 +311,69 @@ mod tests {
             .args([s.path("installer").to_str().unwrap(), "-i"]);
         let out = bounded::output_with_input(&mut c, DEB.to_vec(), LIMIT).unwrap();
         assert!(out.status.success(), "{out:?}");
-        for (tool, _) in [Package::Deb.installer(), Package::Rpm.installer()] {
-            assert!(Path::new(tool).is_absolute());
+        for installer in [Package::Deb.installer(), Package::Rpm.installer()] {
+            assert!(Path::new(installer.tool).is_absolute());
+        }
+    }
+
+    /// 以假的 dpkg-deb、dpkg-query 執行 deb 的版本檢查；`query` 是 dpkg-query 的內容。
+    fn install_deb_over(query: &str) -> Outcome {
+        let s = Sandbox::new();
+        let fake = |name: &str, body: &str| {
+            let path = s.path(name);
+            fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+            path.to_str().unwrap().to_string()
+        };
+        let field =
+            r#"case "$3" in Package) echo rdswitch ;; Version) echo 0.3.0 ;; *) exit 2 ;; esac"#;
+        let guard = DEB_GUARD
+            .replace("/usr/bin/dpkg-deb", &fake("dpkg-deb", field))
+            .replace("/usr/bin/dpkg-query", &fake("dpkg-query", query));
+        s.run_guarded(Command::new(SH), &guard, &Fingerprint::of(DEB), DEB)
+    }
+
+    /// 磁碟上已是相同或較新的版本（執行中的是舊行程）：不可執行安裝程式。
+    #[test]
+    fn a_deb_never_replaces_the_same_or_a_newer_version() {
+        for state in ["installed", "unpacked", "half-configured"] {
+            for version in ["0.3.0", "0.3.1", "0.4.0-rc.1", "1.0.0"] {
+                let r = install_deb_over(&format!("printf '{state} {version}'"));
+                match r.result {
+                    Err(RootStepError::Failed { stderr, .. }) => {
+                        assert_eq!(stderr, crate::i18n::tr("err.update_not_newer"));
+                    }
+                    other => panic!("{state} {version}: {other:?}"),
+                }
+                assert_eq!(r.installed, None);
+            }
+        }
+    }
+
+    #[test]
+    fn a_deb_replaces_older_versions_and_removed_packages() {
+        for query in [
+            "printf 'installed 0.2.0'",
+            "printf 'installed 0.3.0-rc.1'", // dpkg 自己的順序會認為它比 0.3.0 新
+            "printf 'config-files 0.9.0'",
+            "echo 'no packages found matching rdswitch' >&2; exit 1",
+        ] {
+            let r = install_deb_over(query);
+            assert!(r.result.is_ok(), "{query}: {:?}", r.result);
+            assert_eq!(r.installed.as_deref(), Some(DEB), "{query}");
+        }
+    }
+
+    /// 查不到或看不懂已安裝的版本：不安裝。
+    #[test]
+    fn a_deb_is_not_installed_when_the_installed_version_is_unknown() {
+        for query in ["echo locked >&2; exit 2", "exit 0", "printf 'installed '"] {
+            let r = install_deb_over(query);
+            assert!(
+                matches!(r.result, Err(RootStepError::Failed { .. })),
+                "{query}"
+            );
+            assert_eq!(r.installed, None, "{query}");
         }
     }
 
@@ -299,8 +410,11 @@ mod tests {
         let r = run(
             Command::new(&waiting),
             s.path("work root").to_str().unwrap(),
-            s.path("installer").to_str().unwrap(),
-            "-i",
+            &Installer {
+                tool: s.path("installer").to_str().unwrap(),
+                flag: "-i",
+                guard: "",
+            },
             &Fingerprint::of(DEB),
             DEB,
             Duration::from_millis(300),
@@ -323,7 +437,12 @@ mod tests {
         );
         let expected = Fingerprint::of(DEB);
         let mut child = Command::new(SH)
-            .args(["-c", SCRIPT, "t", s.path("work root").to_str().unwrap()])
+            .args([
+                "-c",
+                &script(""),
+                "t",
+                s.path("work root").to_str().unwrap(),
+            ])
             .args([&expected.sha256, &expected.len.to_string()])
             .args([s.path("installer").to_str().unwrap(), "-i"])
             .stdin(Stdio::piped())
