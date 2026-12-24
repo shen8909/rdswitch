@@ -472,8 +472,25 @@ test("文字與輸入框邊框的對比（淺色與深色）", () => {
     const inUseRow = mix(of("ok-bg"), of("card"), 0.38);
     assert.ok(ratio(of("mute"), inUseRow) >= 4.5, "使用中列的次要文字");
     assert.ok(ratio(of("danger"), of("hover")) >= 4.5, "選單「刪除」的滑過底色");
+    assert.ok(ratio(of("mute"), of("bg")) >= 4.5, "停用的按鈕");
     for (const ground of ["card", "bg"]) assert.ok(ratio(of("field-line"), of(ground)) >= 3, `輸入框邊框對 --${ground}`);
   }
+});
+
+test("停用的按鈕不用半透明，文字維持 --mute 對 --bg 的對比", () => {
+  const block = cssBlock(read("src/style.css"), '.btn:is(:disabled, [aria-disabled="true"]):hover');
+  assert.match(block, /background: var\(--bg\);.* color: var\(--mute\);/);
+  assert.doesNotMatch(block, /opacity/);
+});
+
+test("清單中被截斷的名稱與位址有完整內容的提示，並經過跳脫", async () => {
+  const name = `${"很長的名稱".repeat(20)}"<b>`;
+  const server = `${"a".repeat(60)}.example.com:21116`;
+  const { $ } = await boot({ get_state: () => baseState({ profiles: [profile(name, server)] }) });
+  const html = $("groups").innerHTML;
+  const escaped = name.replace('"', "&quot;").replace("<", "&lt;").replace(">", "&gt;");
+  assert.ok(html.includes(`<div class="name" title="${escaped}">${escaped}</div>`));
+  assert.ok(html.includes(`<div class="srv" title="${server}">${server}</div>`));
 });
 
 test("開關關閉狀態的非文字對比至少 3:1（淺色與深色）", () => {
