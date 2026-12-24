@@ -36,6 +36,14 @@ export function checkInstallerScript(text) {
     problems.push("Section Install 沒有插入 NSIS_HOOK_POSTINSTALL");
   }
 
+  // 解除安裝時移除 WebView2 的使用者資料夾；要在範本結束本程式之後，更新時則保留
+  const uninstall = block(lines, /^Section\s+Uninstall$/, "SectionEnd") ?? [];
+  const closed = uninstall.findIndex((line) => line.startsWith("!insertmacro CheckIfAppIsRunning"));
+  const removed = uninstall.indexOf("!insertmacro NSIS_HOOK_POSTUNINSTALL");
+  if (closed === -1 || removed < closed || !lines.includes("Var UpdateMode")) {
+    problems.push("Section Uninstall 沒有在結束本程式之後插入 NSIS_HOOK_POSTUNINSTALL，或沒有 UpdateMode 變數");
+  }
+
   if (!lines.includes("Var PassiveMode")) {
     problems.push("範本沒有宣告 PassiveMode 變數，掛鉤無法判斷被動更新");
   }

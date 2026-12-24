@@ -8,6 +8,7 @@ const template = String.raw`!include MUI2.nsh
 !include "D:\repo\src-tauri\windows\hooks.nsh"
 !define INSTALLWEBVIEW2MODE "embedBootstrapper"
 Var PassiveMode
+Var UpdateMode
 !define MUI_FINISHPAGE_RUN_FUNCTION RunMainBinary
 !insertmacro MUI_PAGE_FINISH
 Function RunMainBinary
@@ -19,6 +20,10 @@ Section WebView2
 SectionEnd
 Section Install
   !insertmacro NSIS_HOOK_POSTINSTALL
+SectionEnd
+Section Uninstall
+  !insertmacro CheckIfAppIsRunning "$INSTDIR\app.exe" "app"
+  !insertmacro NSIS_HOOK_POSTUNINSTALL
 SectionEnd
 Function .onInstSuccess
   ${"$"}{GetOptions} $CMDLINE "/R" $R0
@@ -41,6 +46,13 @@ test("完成頁改用別的方式建立，或 hooks.nsh 太晚載入：失敗", 
 
 test("安裝後掛鉤沒有插入，或只剩註解：失敗", () => {
   failsWith(template.replace("  !insertmacro NSIS_HOOK_POSTINSTALL", "  ; !insertmacro NSIS_HOOK_POSTINSTALL"), /NSIS_HOOK_POSTINSTALL/);
+});
+
+test("解除安裝的掛鉤沒有插入，或在結束本程式之前：失敗", () => {
+  const hook = "  !insertmacro NSIS_HOOK_POSTUNINSTALL\n";
+  failsWith(template.replace(hook, ""), /NSIS_HOOK_POSTUNINSTALL/);
+  failsWith(template.replace(hook, "").replace("Section Uninstall\n", `Section Uninstall\n${hook}`), /NSIS_HOOK_POSTUNINSTALL/);
+  failsWith(template.replace("Var UpdateMode", "Var Updating"), /UpdateMode/);
 });
 
 test("PassiveMode 改名：失敗", () => {

@@ -6,21 +6,24 @@
 //! 2. HKLM 再 HKCU 的原則 `Software\Policies\Microsoft\Edge\WebView2`。
 //! 3. HKLM 再 HKCU 登錄的已安裝版本（後者是個人版，檔案在使用者自己的資料夾）。
 //!
-//! 使用者的環境變數、HKCU 與個人版，一般權限的程式都可以更改，等於能讓本程式執行它的程式碼。
-//! 因此在建立視窗之前：清除所有 `WEBVIEW2_*` 變數，由 HKLM 找出全機版並檢查，再以第 1 項指定它。
-//! 第 1 項存在時，loader 不會再看後面兩項。這是目前這一版 loader 的行為：微軟的文件說提升權限時會忽略
-//! `WEBVIEW2_*`，之後的 loader 若真的忽略，這裡的指定就會失效。tests/webview2_loader.rs 在升級時檢查。
+//! 使用者資料夾也一樣：先看 `WEBVIEW2_USER_DATA_FOLDER`，再看原則，最後才是建立視窗時指定的位置。
+//!
+//! 使用者的環境變數、HKCU、個人版與 `%LOCALAPPDATA%`，一般權限的程式都可以更改，等於能讓本程式執行
+//! 它的程式碼。因此在建立視窗之前：清除所有 `WEBVIEW2_*` 變數，由 HKLM 找出全機版並檢查，準備好只有
+//! 系統管理員能存取的使用者資料夾（見 `winwebdata`），再以環境變數指定這兩個位置。
+//! 環境變數存在時，loader 不會再看後面的項目。這是目前這一版 loader 的行為：微軟的文件說提升權限時會
+//! 忽略 `WEBVIEW2_*`，之後的 loader 若真的忽略，這裡的指定就會失效。升級時由 tests/webview2_loader.rs 與
+//! tests/webview2_user_data.rs 檢查。使用者資料夾另外也在建立視窗時指定（見 `enforce`），那時仍會是同一個位置。
 //!
 //! 執行階段本身也會讀取環境變數與 HKCU 的瀏覽器參數；提升權限時會忽略它們的版本才接受，
 //! 見 `MIN_MAJOR`。
 //!
 //! 無法確認時一律不啟動（fail closed），只有確定沒有提升權限才不檢查。沒有關閉這個檢查的方法。
 //! 通過之後不繼續持有檔案：非管理員無法更改任何一層，繼續持有會擋住 WebView2 的自動更新。
-//!
-//! 限制：瀏覽器的使用者資料夾仍在 `%LOCALAPPDATA%`，一般權限的程式可以更改其中的內容。
 
 use super::winacl::{self, AclError, OthersMay};
 use super::winexetrust::{self, Reason, Untrusted};
+use super::winwebdata::{self, Unusable};
 use super::{winreg, Elevation};
 use crate::i18n::trf;
 use std::ffi::{OsStr, OsString};
@@ -63,6 +66,7 @@ const CLIENT_DLL: &str = if cfg!(target_arch = "x86_64") {
 
 const VARIABLE_PREFIX: &str = "WEBVIEW2_";
 const FOLDER_VARIABLE: &str = "WEBVIEW2_BROWSER_EXECUTABLE_FOLDER";
+const DATA_VARIABLE: &str = "WEBVIEW2_USER_DATA_FOLDER";
 
 /// 微軟提供給一般使用者的下載頁。
 const DOWNLOAD_PAGE: &str = "https://developer.microsoft.com/microsoft-edge/webview2/consumer/";
@@ -76,6 +80,8 @@ enum Problem {
     Outdated(PathBuf),
     /// 非系統管理員可以更改，或無法確認。
     Untrusted(Untrusted),
+    /// 沒有可以使用的使用者資料夾。
+    Data(Unusable),
 }
 
 /// 寫入日誌用的技術描述；畫面上的說明見 `message`。
@@ -87,6 +93,7 @@ impl fmt::Display for Problem {
                 write!(f, "{}: older than {MIN_MAJOR}", folder.display())
             }
             Self::Untrusted(u) => u.fmt(f),
+            Self::Data(u) => write!(f, "user data folder: {u}"),
         }
     }
 }
@@ -127,8 +134,17 @@ impl Variables for ProcessVariables {
     }
 }
 
+/// 確認過、已經指定給 loader 的位置。
+#[derive(Debug, PartialEq)]
+struct Prepared {
+    runtime: PathBuf,
+    data: PathBuf,
+}
+
 /// 沒有可以安全使用的 WebView2 時說明原因並結束程式，不會返回。必須在建立視窗之前呼叫。
-pub fn enforce() {
+/// 回傳使用者資料夾，沒有提升權限時是 `None`。建立視窗時也要指定它：否則 Tauri 會以系統管理員權限，
+/// 在一般權限的程式可以更改的 `%LOCALAPPDATA%` 建立預設的資料夾。
+pub fn enforce() -> Option<PathBuf> {
     let prepared = prepare(
         super::elevation(),
         &ProcessVariables,
@@ -139,24 +155,35 @@ pub fn enforce() {
                 &thread::sleep,
             )
         },
+        &winwebdata::for_current_account,
     );
     match prepared {
-        Ok(Some(folder)) => {
-            crate::logging::info("startup", &format!("使用 WebView2：{}", folder.display()));
+        Ok(None) => None,
+        Ok(Some(Prepared { runtime, data })) => {
+            crate::logging::info(
+                "startup",
+                &format!(
+                    "使用 WebView2：{}，使用者資料夾：{}",
+                    runtime.display(),
+                    data.display()
+                ),
+            );
+            Some(data)
         }
-        Ok(None) => {}
         Err(problem) => refuse(&problem),
     }
 }
 
-/// 回傳指定給 loader 的資料夾；沒有提升權限時不做任何事，回傳 `None`。
+/// 回傳指定給 loader 的位置；沒有提升權限時不做任何事，回傳 `None`。
 /// `registered`：讀取全機版登錄的位置。`verify`：檢查它並回傳實際位置（見 `verify_runtime`）。
+/// `data`：準備使用者資料夾。
 fn prepare(
     elevation: Elevation,
     variables: &dyn Variables,
     registered: &dyn Fn() -> io::Result<String>,
     verify: &dyn Fn(&Path) -> Result<PathBuf, Untrusted>,
-) -> Result<Option<PathBuf>, Problem> {
+    data: &dyn Fn() -> Result<PathBuf, Unusable>,
+) -> Result<Option<Prepared>, Problem> {
     if !elevation.requires_strict_checks() {
         return Ok(None);
     }
@@ -166,12 +193,14 @@ fn prepare(
         // 依微軟文件，空字串也代表沒有安裝
         return Err(Problem::NotInstalled(io::ErrorKind::NotFound.into()));
     }
-    let folder = verify(Path::new(&registered))?;
-    if major_version(&folder).is_none_or(|major| major < MIN_MAJOR) {
-        return Err(Problem::Outdated(folder));
+    let runtime = verify(Path::new(&registered))?;
+    if major_version(&runtime).is_none_or(|major| major < MIN_MAJOR) {
+        return Err(Problem::Outdated(runtime));
     }
-    variables.set(FOLDER_VARIABLE, &folder);
-    Ok(Some(folder))
+    let data = data().map_err(Problem::Data)?;
+    variables.set(FOLDER_VARIABLE, &runtime);
+    variables.set(DATA_VARIABLE, &data);
+    Ok(Some(Prepared { runtime, data }))
 }
 
 /// 移除所有 `WEBVIEW2_*` 變數；Windows 的變數名稱不分大小寫。
@@ -235,7 +264,7 @@ fn message(problem: &Problem) -> String {
                 ("url", DOWNLOAD_PAGE),
             ],
         ),
-        Problem::Untrusted(u) if u.in_use() => trf(
+        Problem::Untrusted(u) | Problem::Data(Unusable::Untrusted(u)) if u.in_use() => trf(
             "err.webview2_in_use",
             &[("path", &u.path.display().to_string())],
         ),
@@ -246,6 +275,20 @@ fn message(problem: &Problem) -> String {
                 ("reason", &super::trust_reason(&u.reason)),
             ],
         ),
+        Problem::Data(unusable) => {
+            let (path, reason) = match unusable {
+                Unusable::Create { path, error } => (path, error.to_string()),
+                Unusable::Untrusted(u) => (&u.path, super::trust_reason(&u.reason)),
+            };
+            trf(
+                "err.webview2_data",
+                &[
+                    ("path", &path.display().to_string()),
+                    ("reason", &reason),
+                    ("folder", winwebdata::FOLDER_NAME),
+                ],
+            )
+        }
     }
 }
 
@@ -259,6 +302,7 @@ mod tests {
 
     const CHECKED: [Elevation; 2] = [Elevation::Elevated, Elevation::Unknown];
     const RUNTIME: &str = r"C:\Program Files (x86)\Microsoft\EdgeWebView\Application\150.0.1.2";
+    const DATA: &str = r"C:\Program Files\rdswitch-webview-data\S-1-5-21-1-2-3-1001";
 
     /// 記在記憶體裡的環境變數。
     struct Fake(RefCell<Vec<(OsString, OsString)>>);
@@ -298,6 +342,10 @@ mod tests {
         Ok(folder.to_path_buf())
     }
 
+    fn data() -> Result<PathBuf, Unusable> {
+        Ok(DATA.into())
+    }
+
     fn untrusted(reason: Reason) -> Untrusted {
         Untrusted {
             path: RUNTIME.into(),
@@ -316,16 +364,22 @@ mod tests {
             let variables = Fake::new(&[
                 ("PATH", "p"),
                 (FOLDER_VARIABLE, r"C:\Users\a\evil"),
+                (DATA_VARIABLE, r"C:\Users\a\evil-data"),
                 ("webview2_Additional_Browser_Arguments", "--evil"),
                 ("WEBVIEW2_", "x"),
                 ("MY_WEBVIEW2_X", "kept"),
             ]);
-            let used = prepare(elevation, &variables, &found(RUNTIME), &trust).unwrap();
-            assert_eq!(used, Some(RUNTIME.into()));
+            let used = prepare(elevation, &variables, &found(RUNTIME), &trust, &data).unwrap();
+            let expected = Prepared {
+                runtime: RUNTIME.into(),
+                data: DATA.into(),
+            };
+            assert_eq!(used, Some(expected));
             let expected = [
                 ("PATH", "p"),
                 ("MY_WEBVIEW2_X", "kept"),
                 (FOLDER_VARIABLE, RUNTIME),
+                (DATA_VARIABLE, DATA),
             ];
             assert_eq!(
                 variables.all(),
@@ -343,20 +397,52 @@ mod tests {
             &variables,
             &|| panic!("不應該讀取登錄"),
             &|_| panic!("不應該檢查"),
+            &|| panic!("不應該建立資料夾"),
         );
         assert!(matches!(used, Ok(None)));
         assert_eq!(variables.all(), [(FOLDER_VARIABLE.into(), "x".into())]);
     }
 
-    /// 每一種拒絕的情況：都已經清除變數，而且沒有指定任何位置。
+    /// 每一種拒絕的情況：都已經清除變數，而且沒有指定任何位置，也沒有建立使用者資料夾。
     fn refused(
         registered: &dyn Fn() -> io::Result<String>,
         verify: &dyn Fn(&Path) -> Result<PathBuf, Untrusted>,
     ) -> Problem {
-        let variables = Fake::new(&[(FOLDER_VARIABLE, "x")]);
-        let problem = prepare(Elevation::Elevated, &variables, registered, verify).unwrap_err();
+        let unused = || panic!("不應該建立資料夾");
+        refused_with_data(registered, verify, &unused)
+    }
+
+    fn refused_with_data(
+        registered: &dyn Fn() -> io::Result<String>,
+        verify: &dyn Fn(&Path) -> Result<PathBuf, Untrusted>,
+        data: &dyn Fn() -> Result<PathBuf, Unusable>,
+    ) -> Problem {
+        let variables = Fake::new(&[(FOLDER_VARIABLE, "x"), (DATA_VARIABLE, "x")]);
+        let problem =
+            prepare(Elevation::Elevated, &variables, registered, verify, data).unwrap_err();
         assert!(variables.all().is_empty());
         problem
+    }
+
+    /// 沒有可以使用的使用者資料夾時不退回預設的位置；不存在也不會被當成沒有安裝 WebView2。
+    #[test]
+    fn a_missing_or_untrusted_data_folder_is_refused() {
+        let problems: [fn() -> Unusable; 3] = [
+            || Unusable::Create {
+                path: DATA.into(),
+                error: io::ErrorKind::PermissionDenied.into(),
+            },
+            || Unusable::Untrusted(untrusted(Reason::Acl(Violation::NoAcl))),
+            || {
+                Unusable::Untrusted(untrusted(Reason::Unreadable(
+                    io::ErrorKind::NotFound.into(),
+                )))
+            },
+        ];
+        for unusable in problems {
+            let problem = refused_with_data(&found(RUNTIME), &trust, &|| Err(unusable()));
+            assert!(matches!(problem, Problem::Data(_)), "{problem:?}");
+        }
     }
 
     /// 只有個人版時 HKLM 沒有登錄，結果與沒有安裝相同。
@@ -507,6 +593,19 @@ mod tests {
             (
                 Problem::Untrusted(untrusted(in_use())),
                 vec![RUNTIME],
+                false,
+            ),
+            (
+                Problem::Data(Unusable::Create {
+                    path: DATA.into(),
+                    error: io::Error::other("disk full"),
+                }),
+                vec![DATA, "disk full"],
+                false,
+            ),
+            (
+                Problem::Data(Unusable::Untrusted(acl())),
+                vec![RUNTIME, winwebdata::FOLDER_NAME],
                 false,
             ),
         ] {

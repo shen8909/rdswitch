@@ -11,6 +11,7 @@
     "windows": [
       {
         "label": "main",
+        "create": false,
         "title": "rdswitch",
         "width": 720,
         "height": 560,

@@ -31,6 +31,7 @@ use gate::{Closing, OPERATIONS};
 use i18n::{tr, trf};
 use profiles::Profile;
 use serde::Serialize;
+use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::Duration;
 use tauri::menu::{
@@ -38,7 +39,7 @@ use tauri::menu::{
     SubmenuBuilder,
 };
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Emitter, Manager, RunEvent, WindowEvent, Wry};
+use tauri::{AppHandle, Emitter, Manager, RunEvent, WebviewWindowBuilder, WindowEvent, Wry};
 #[cfg(not(windows))]
 use tauri_plugin_autostart::ManagerExt as _;
 
@@ -85,8 +86,26 @@ struct Toast {
     op: Option<u32>,
 }
 
+const MAIN_WINDOW: &str = "main";
+
+/// 依 tauri.conf.json 的設定建立主視窗。設定檔裡是 `create: false`，不由 Tauri 自動建立，才能指定
+/// `webview_data`：WebView 的使用者資料夾（見 `platform::secure_webview`），`None` 代表預設的位置。
+fn create_main_window(app: &AppHandle, webview_data: Option<PathBuf>) -> tauri::Result<()> {
+    let windows = &app.config().app.windows;
+    let config = windows
+        .iter()
+        .find(|w| w.label == MAIN_WINDOW)
+        .ok_or(tauri::Error::WindowNotFound)?;
+    let mut builder = WebviewWindowBuilder::from_config(app, config)?;
+    if let Some(folder) = webview_data {
+        builder = builder.data_directory(folder);
+    }
+    builder.build()?;
+    Ok(())
+}
+
 fn show_window(app: &AppHandle) {
-    if let Some(w) = app.get_webview_window("main") {
+    if let Some(w) = app.get_webview_window(MAIN_WINDOW) {
         let _ = w.unminimize();
         let _ = w.show();
         let _ = w.set_focus();
@@ -719,7 +738,7 @@ pub fn run() {
     let context = tauri::generate_context!();
     // 必須在建立視窗、載入 WebView 等其他動作之前；只有說明要用的語言與內嵌設定先準備好
     platform::refuse_unsafe_install(updater::manual_page_in(context.config()));
-    platform::secure_webview();
+    let webview_data = platform::secure_webview();
     // single-instance 必須最先註冊：再次啟動時直接叫出既有視窗
     #[allow(unused_mut)] // Windows 不註冊 autostart plugin，不會重新指派
     let mut builder = tauri::Builder::default()
@@ -757,8 +776,9 @@ pub fn run() {
                 let _ = window.hide();
             }
         })
-        .setup(|app| {
+        .setup(move |app| {
             let handle = app.handle().clone();
+            create_main_window(&handle, webview_data)?;
             logging::info(
                 "app",
                 &format!("程式啟動，版本 {}", app.package_info().version),
@@ -809,7 +829,7 @@ pub fn run() {
 mod tests {
     use super::{
         autostart_audit_target, autostart_item_id, build_profile_views, change_to, current_label,
-        ServiceWarning as W, AUTOSTART_OFF, AUTOSTART_ON,
+        ServiceWarning as W, AUTOSTART_OFF, AUTOSTART_ON, MAIN_WINDOW,
     };
     use crate::i18n::tr;
     use crate::profiles::Profile;
@@ -845,6 +865,17 @@ mod tests {
             change_to(true, Ok(false), |_| Err("x".into())),
             Err("x".into())
         );
+    }
+
+    /// 主視窗由 `create_main_window` 建立；設定檔也建立的話會重複，程式無法啟動。
+    #[test]
+    fn only_the_main_window_is_configured_and_tauri_does_not_create_it() {
+        let config: serde_json::Value =
+            serde_json::from_str(include_str!("../tauri.conf.json")).unwrap();
+        let windows = config["app"]["windows"].as_array().unwrap();
+        assert_eq!(windows.len(), 1);
+        assert_eq!(windows[0]["label"], MAIN_WINDOW);
+        assert_eq!(windows[0]["create"], false);
     }
 
     fn prof(name: &str) -> Profile {

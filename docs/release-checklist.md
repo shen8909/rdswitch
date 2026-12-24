@@ -185,18 +185,24 @@ README 註明尚未在實體 Mac 上測試。
 
 ## 7. WebView2（Windows）
 
-自動化測試只在一般權限下驗證；以系統管理員權限實際啟動要在這裡做。步驟 4、5 只在可還原的虛擬機做。
+CI 以系統管理員權限驗證 WebView2 的位置、使用者資料夾的權限與畫面能載入；完整的程式由使用者登入的桌面啟動要在這裡做。步驟 4、5 只在可還原的虛擬機做。
 
 1. 在一般的電腦（已有全機版 WebView2）啟動程式。
 2. 結束程式，執行 `setx WEBVIEW2_BROWSER_EXECUTABLE_FOLDER C:\none` 與 `setx WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS --remote-debugging-port=9222`，登出再登入後啟動程式。測完以 `reg delete HKCU\Environment /v <名稱>` 刪除這兩個變數。
 3. 結束程式，在系統管理員的命令提示字元執行 `reg add HKCU\Software\Policies\Microsoft\Edge\WebView2\BrowserExecutableFolder /v * /d C:\none` 後啟動程式。測完刪除這個機碼。
 4. 移除全機版 WebView2，以一般權限執行微軟的安裝程式裝好個人版，啟動程式；再依畫面說明以系統管理員身分執行安裝程式，重新啟動程式。
 5. 停用 WebView2 的自動更新並安裝 150 以前的全機版，啟動程式；再依畫面說明更新，重新啟動程式。
+6. 程式執行中，以一般權限的檔案總管開啟 `C:\Program Files\rdswitch-webview-data`；再啟動一次程式。
+7. 結束程式，在系統管理員的命令提示字元執行 `icacls "C:\Program Files\rdswitch-webview-data" /grant *S-1-5-32-545:M` 後啟動程式；再刪除整個資料夾，重新啟動程式。
+8. 重新安裝新版（不更新），再解除安裝。
 
 預期：
 
-- 步驟 1 至 3：畫面正常。`app_*.log` 有「使用 WebView2」與 `Program Files (x86)` 下的位置；步驟 2 另有兩筆忽略環境變數的警告，而且 9222 埠沒有開啟（`netstat -ano | findstr 9222`）。
+- 步驟 1 至 3：畫面正常。`app_*.log` 有「使用 WebView2」、`Program Files (x86)` 下的位置，與 `rdswitch-webview-data` 下以帳號 SID 命名的資料夾；該資料夾有 `EBWebView`，`%LOCALAPPDATA%\dev.rdswitch.app` 沒有新增或變更的檔案。步驟 2 另有兩筆忽略環境變數的警告，而且 9222 埠沒有開啟（`netstat -ano | findstr 9222`）。
 - 步驟 4、5：先說明原因、處理方式與下載網址，語言與設定相同，按確定後程式結束，日誌有一筆 `startup` 錯誤；照說明處理後正常啟動。若微軟的安裝程式無法更新既有的舊版，要改寫畫面與 README 的說明。
+- 步驟 6：檔案總管沒有權限開啟（不要按「繼續」，否則會加入自己的權限）；再次啟動時叫出既有的視窗，沒有錯誤訊息。
+- 步驟 7：先說明 `rdswitch-webview-data` 可以由非系統管理員更改並結束；刪除後正常啟動，profile 與設定都還在。
+- 步驟 8：重新安裝後正常啟動；解除安裝後 `rdswitch-webview-data` 消失。
 
 ## 收尾
 

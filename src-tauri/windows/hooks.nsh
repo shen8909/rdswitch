@@ -16,7 +16,8 @@
 ;   依 $CMDLINE 的 /R 重新啟動程式
 ;   範本以 MUI_PAGE_FINISH 建立完成頁，勾選「執行」時呼叫 MUI_FINISHPAGE_RUN_FUNCTION
 ;   範本的第一個區段是 Section WebView2，且在完成頁之後；其他地方不使用 $TEMP
-;   範本載入 WordFunc.nsh（VersionCompare）
+;   範本載入 WordFunc.nsh（VersionCompare）；在 Section Uninstall 結束本程式之後插入
+;   NSIS_HOOK_POSTUNINSTALL，更新時 $UpdateMode 是 1
 ;
 ; 與啟動端的約定，變數名稱不可更改（舊版程式會用同樣的名稱啟動新版安裝程式）：
 ;   RDSWITCH_RESTORE_<名稱> 不存在：不是由應用程式內更新啟動，不做任何事
@@ -212,4 +213,21 @@
   ${EndIf}
   Pop $R9
   Pop $R8
+!macroend
+
+; 移除 WebView2 的使用者資料夾（見 src/platform/winwebdata.rs）。裡面沒有使用者的設定，不必詢問；
+; 只有系統管理員能在這裡建立東西，所以遞迴刪除不會被引導到別處。更新時保留。
+; 瀏覽器的行程可能比本程式晚結束，仍在使用中就稍候再試；最後刪不掉也不影響解除安裝。
+!macro NSIS_HOOK_POSTUNINSTALL
+  ${If} $UpdateMode <> 1
+    Push $R9
+    ${For} $R9 1 10
+      RMDir /r "$PROGRAMFILES64\rdswitch-webview-data"
+      ${IfNot} ${FileExists} "$PROGRAMFILES64\rdswitch-webview-data\*.*"
+        ${Break}
+      ${EndIf}
+      Sleep 500
+    ${Next}
+    Pop $R9
+  ${EndIf}
 !macroend

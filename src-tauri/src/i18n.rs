@@ -456,6 +456,15 @@ const TABLE: &[(&str, [&str; 4])] = &[
         ],
     ),
     (
+        "err.webview2_data",
+        [
+            "無法準備只有系統管理員能存取的 Microsoft Edge WebView2 資料夾，因此 rdswitch 沒有啟動。\n\n有問題的位置：{path}\n原因：{reason}\n\nrdswitch 以系統管理員權限執行，並使用 WebView2 顯示畫面，其他程式若能更改這裡的檔案，就能藉此取得系統管理員權限。\n\n處理方式：請系統管理員依上述原因修正有問題的位置，再啟動 rdswitch。如果有問題的位置在 {folder} 資料夾，也可以刪除整個 {folder} 資料夾，rdswitch 會重新建立。profile 與設定不在裡面，不會遺失。",
+            "rdswitch did not start because it could not prepare a Microsoft Edge WebView2 folder that only administrators can access.\n\nProblem location: {path}\nReason: {reason}\n\nrdswitch runs with administrator privileges and uses WebView2 to show its window, so any program that can change the files here could gain them too.\n\nWhat to do: ask an administrator to correct the location according to the reason above, then start rdswitch again. If the location is the {folder} folder or inside it, you can also delete the whole {folder} folder and rdswitch will create it again. Your profiles and settings are not stored there and will not be lost.",
+            "无法准备只有系统管理员能访问的 Microsoft Edge WebView2 文件夹，因此 rdswitch 没有启动。\n\n有问题的位置：{path}\n原因：{reason}\n\nrdswitch 以管理员权限运行，并使用 WebView2 显示界面，其他程序如果能更改这里的文件，就能借此获得管理员权限。\n\n处理方法：请系统管理员根据上述原因修正有问题的位置，再启动 rdswitch。如果有问题的位置在 {folder} 文件夹，也可以删除整个 {folder} 文件夹，rdswitch 会重新创建。配置与设置不在里面，不会丢失。",
+            "管理者だけがアクセスできる Microsoft Edge WebView2 のフォルダーを準備できないため、rdswitch は起動しませんでした。\n\n問題のある場所：{path}\n理由：{reason}\n\nrdswitch は管理者権限で実行され、画面の表示に WebView2 を使用するため、ここにあるファイルを変更できるプログラムは管理者権限を取得できてしまいます。\n\n対処方法：上記の理由に従って問題のある場所を管理者が修正し、rdswitch をもう一度起動してください。問題のある場所が {folder} フォルダーまたはその中にある場合は、{folder} フォルダーごと削除してもかまいません。rdswitch が作り直します。プロファイルと設定はここには保存されていないため、失われません。",
+        ],
+    ),
+    (
         "err.webview2_in_use",
         [
             "Microsoft Edge WebView2 的檔案正由其他程式使用，無法完成啟動前的安全檢查，因此 rdswitch 沒有啟動。\n\n使用中的檔案：{path}\n\n可能是 WebView2 正在更新，或防毒軟體正在處理這個檔案。請稍候再啟動 rdswitch。如果一直發生，請重新啟動電腦。",
@@ -775,6 +784,7 @@ mod tests {
             "err.webview2_outdated",
             "err.webview2_unsafe",
             "err.webview2_in_use",
+            "err.webview2_data",
         ] {
             assert!(TABLE.iter().any(|(k, _)| *k == key), "缺少鍵：{key}");
         }

@@ -210,8 +210,8 @@ extern "system" {
     fn LocalFree(mem: *mut c_void) -> *mut c_void;
 }
 
-/// 由系統以 LocalAlloc 配置的記憶體；丟棄時釋放。
-struct Local(*mut c_void);
+/// 由系統以 LocalAlloc 配置、要求呼叫端以 LocalFree 釋放的記憶體；丟棄時釋放。
+pub struct Local(pub *mut c_void);
 
 impl Drop for Local {
     fn drop(&mut self) {

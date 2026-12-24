@@ -3060,6 +3060,8 @@ dependencies = [
  "tauri-plugin-updater",
  "tempfile",
  "tiny_http",
+ "webview2-com",
+ "windows",
  "windows-sys 0.61.2",
 ]
 

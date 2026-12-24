@@ -74,6 +74,8 @@ windows-sys = { version = "0.61.2", features = [
     "Wdk_System_Threading",
     "Win32_Foundation",
     "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
     "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_Environment",
     "Win32_System_LibraryLoader",
@@ -83,6 +85,11 @@ windows-sys = { version = "0.61.2", features = [
     "Win32_System_Threading",
     "Win32_UI_WindowsAndMessaging",
 ] }
+
+# 確認 WebView2 的使用者資料夾由哪裡決定。兩者原本就在相依樹中（wry 依賴它們）。授權 MIT OR Apache-2.0。
+[target.'cfg(windows)'.dev-dependencies]
+webview2-com = "0.39"
+windows = { version = "0.62", features = ["Win32_System_Com"] }
 
 [profile.release]
 opt-level = "s"
