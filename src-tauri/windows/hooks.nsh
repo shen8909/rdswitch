@@ -154,6 +154,7 @@
 !macroend
 
 !include "${__FILEDIR__}\operation-lock.nsh"
+!include "${__FILEDIR__}\autostart-task.nsh"
 
 ; 在範本關閉執行中的 rdswitch 之前。
 !macro NSIS_HOOK_PREINSTALL
@@ -182,15 +183,17 @@
   Pop $R8
 !macroend
 
-; 在範本關閉執行中的 rdswitch 之前。
+; 在範本關閉執行中的 rdswitch、刪除執行檔之前。
 !macro NSIS_HOOK_PREUNINSTALL
   !insertmacro RDSWITCH_HOLD_LOCK "${RDSWITCH_LOCK_DIR}" "${RDSWITCH_LOCK_DIR_SDDL}" "${RDSWITCH_LOCK_FILE_SDDL}"
+  !insertmacro RDSWITCH_RESOLVE_EXE "$INSTDIR\${MAINBINARYNAME}.exe"
 !macroend
 
-; 更新時保留操作鎖的資料夾。日誌與操作紀錄一律保留。
+; 更新時保留操作鎖的資料夾與開機排程。日誌與操作紀錄一律保留。
 !macro NSIS_HOOK_POSTUNINSTALL
   !insertmacro RDSWITCH_RELEASE_LOCK
   ${If} $UpdateMode <> 1
     !insertmacro RDSWITCH_REMOVE_LOCK
+    !insertmacro RDSWITCH_REMOVE_OWN_TASK
   ${EndIf}
 !macroend

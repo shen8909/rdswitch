@@ -1847,6 +1847,12 @@ mod autostart_tests {
     }
 
     #[test]
+    fn the_uninstaller_removes_the_same_task() {
+        let task = include_str!("../windows/autostart-task.nsh");
+        assert!(task.contains(&format!(r#"!define RDSWITCH_TASK_NAME "{TASK_NAME}""#)));
+    }
+
+    #[test]
     fn protected_roots_are_program_files() {
         let roots = protected_install_roots().unwrap();
         assert_eq!(roots.len(), 2);
