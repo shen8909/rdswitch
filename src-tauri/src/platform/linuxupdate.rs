@@ -58,6 +58,8 @@ if found=$(/usr/bin/dpkg-query --show --showformat='${db:Status-Status} ${Versio
 fi
 case "$found" in
   "not-installed "* | "config-files "*) ;;
+  # 同一版本只解開到一半：configure 修不好，重裝才行
+  "half-installed $version") ;;
   "unpacked $version" | "half-configured $version")
     echo "rdswitch: $version is not fully configured" >&2
     exit 69 ;;
@@ -374,6 +376,7 @@ mod tests {
     #[test]
     fn a_deb_replaces_older_versions_and_removed_packages() {
         for query in [
+            "printf 'half-installed 0.3.0'", // 上次解開到一半就中斷，重裝修復
             "printf 'installed 0.2.0'",
             "printf 'installed 0.3.0-rc.1'", // dpkg 自己的順序會認為它比 0.3.0 新
             "printf 'config-files 0.9.0'",
