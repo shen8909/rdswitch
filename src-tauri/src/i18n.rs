@@ -633,6 +633,24 @@ const TABLE: &[(&str, [&str; 4])] = &[
         ],
     ),
     (
+        "err.update_unverifiable",
+        [
+            "無法確認更新檔的內容或電腦上已安裝的版本，已中止更新，未做任何變更。請到 {url} 下載新版後自行安裝",
+            "The update or the installed version could not be verified, so the update was stopped; nothing was changed. Download the new version from {url} and install it yourself.",
+            "无法确认更新文件的内容或电脑上已安装的版本，已中止更新，未做任何更改。请到 {url} 下载新版后自行安装",
+            "更新ファイルの内容、またはインストール済みのバージョンを確認できないため、更新を中止しました。変更は行っていません。{url} から新しいバージョンをダウンロードしてインストールしてください",
+        ],
+    ),
+    (
+        "err.update_half_configured",
+        [
+            "這個版本的套件尚未完成設定（上次安裝可能中斷），已中止更新。請在終端機執行 sudo dpkg --configure -a，完成後結束並重新開啟本程式",
+            "The package for this version is not fully configured (an earlier installation may have been interrupted), so the update was stopped. Run sudo dpkg --configure -a in a terminal, then quit this app and open it again.",
+            "这个版本的软件包尚未完成配置（上次安装可能中断），已中止更新。请在终端执行 sudo dpkg --configure -a，完成后退出并重新打开本程序",
+            "このバージョンのパッケージは設定が完了していないため（前回のインストールが中断された可能性があります）、更新を中止しました。端末で sudo dpkg --configure -a を実行してから、このアプリを終了してもう一度開いてください",
+        ],
+    ),
+    (
         "err.update_no_pkexec",
         [
             "這個版本由系統套件（deb／rpm）安裝，更新需要系統管理員授權，但找不到 pkexec，無法自動安裝。請到 {url} 下載新版套件後自行安裝",

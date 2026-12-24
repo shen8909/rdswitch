@@ -227,9 +227,9 @@ fn apply(app: &AppHandle, update: &Update, installer: &[u8]) -> Result<(), Strin
 /// Linux 的 deb/rpm 不使用外掛的安裝步驟，見 `platform::linuxupdate`；
 /// AppImage 不需要提升權限，仍由外掛安裝。
 #[cfg(all(unix, not(target_os = "macos")))]
-fn apply(_app: &AppHandle, update: &Update, installer: &[u8]) -> Result<(), String> {
+fn apply(app: &AppHandle, update: &Update, installer: &[u8]) -> Result<(), String> {
     update.verify(installer).map_err(|e| e.to_string())?;
-    crate::platform::install_update_package(installer)
+    crate::platform::install_update_package(installer, manual_page(app))
         .unwrap_or_else(|| update.install(installer).map_err(|e| e.to_string()))
 }
 

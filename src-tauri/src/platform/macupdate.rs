@@ -121,6 +121,7 @@ pub enum MacUpdateError {
     Io(io::Error),
     /// 替換失敗，舊版也沒能放回原位；舊版保留在這個路徑。
     NotRestored(PathBuf),
+    /// root 步驟或安裝前的版本比對失敗。
     RootStep(RootStepError),
 }
 
@@ -224,7 +225,7 @@ fn extract(package: &Path, dest: &Path, limit: Duration) -> io::Result<()> {
 
 /// 磁碟上的 `bundle` 相同、較新或讀不出版本時回傳錯誤；判斷方式與 root 步驟相同，
 /// 見 `rootstep::REQUIRE_NEWER`。
-fn ensure_newer(staged: &Path, bundle: &Path) -> io::Result<()> {
+fn ensure_newer(staged: &Path, bundle: &Path) -> Result<(), MacUpdateError> {
     let script = [rootstep::REQUIRE_NEWER, VERSION, COMPARE].concat();
     let mut compare = Command::new(SH);
     compare
@@ -241,9 +242,12 @@ fn ensure_newer(staged: &Path, bundle: &Path) -> io::Result<()> {
     let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
     if out.status.code() == Some(rootstep::NOT_NEWER_EXIT) {
         crate::logging::warn("updater", &format!("已中止安裝，不降級：{stderr}"));
-        return Err(io::Error::other(crate::i18n::tr("err.update_not_newer")));
+        return Err(io::Error::other(crate::i18n::tr("err.update_not_newer")).into());
     }
-    Err(io::Error::other(stderr))
+    if out.status.code() == Some(rootstep::UNVERIFIABLE_EXIT) {
+        return Err(MacUpdateError::RootStep(rootstep::unverifiable(&stderr)));
+    }
+    Err(io::Error::other(stderr).into())
 }
 
 #[derive(Debug)]
@@ -860,14 +864,15 @@ mod tests {
     #[test]
     fn a_writable_app_is_never_downgraded() {
         let not_newer = crate::i18n::tr("err.update_not_newer");
-        let unknown = "rdswitch: could not compare the update with the installed version";
+        // None 表示版本讀不出、無法比較
+        let newer = Some(not_newer.as_str());
         for (installed, want) in [
-            (Some(plist(NEW)), not_newer.as_str()),
-            (Some(plist("0.3.1-rc.1")), &not_newer),
-            (Some(plist("1.0.0")), &not_newer),
-            (Some(plist("not a version")), unknown),
-            (Some("no version here".into()), unknown),
-            (None, unknown),
+            (Some(plist(NEW)), newer),
+            (Some(plist("0.3.1-rc.1")), newer),
+            (Some(plist("1.0.0")), newer),
+            (Some(plist("not a version")), None),
+            (Some("no version here".into()), None),
+            (None, None),
         ] {
             let s = Sandbox::new();
             let info = s.app().join("Contents/Info.plist");
@@ -876,10 +881,10 @@ mod tests {
                 None => fs::remove_file(&info).unwrap(),
             }
             let r = install(&s.app(), &update_with(&[]), &s.path("temp"), &never_as_root);
-            match r {
-                // 讀不出時前面可能有讀取工具自己的訊息
-                Err(MacUpdateError::Io(e)) => assert!(e.to_string().ends_with(want), "{e}"),
-                other => panic!("{installed:?}: {other:?}"),
+            match (r, want) {
+                (Err(MacUpdateError::Io(e)), Some(want)) => assert_eq!(e.to_string(), want),
+                (Err(MacUpdateError::RootStep(RootStepError::Unverifiable)), None) => {}
+                (other, _) => panic!("{installed:?}: {other:?}"),
             }
             assert_eq!(fs::read_to_string(&info).ok(), installed);
             assert_eq!(fs::read_dir(s.path("apps")).unwrap().count(), 1);

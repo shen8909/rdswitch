@@ -1705,12 +1705,14 @@ fn set_autostart_checked(on: bool, issue: impl FnOnce() -> Option<Issue>) -> Res
 
 /// 更新時由 root 執行的步驟失敗，轉成使用者看得懂的訊息。
 #[cfg(unix)]
-fn root_step_error(e: rootstep::RootStepError) -> String {
+fn root_step_error(e: rootstep::RootStepError, download_page: &str) -> String {
     use rootstep::RootStepError as E;
     match e {
         E::Cancelled => tr("err.elevate_cancelled"),
         E::TimedOut => tr("err.update_auth_timeout"),
         E::Tampered => tr("err.update_tampered"),
+        E::Unverifiable => trf("err.update_unverifiable", &[("url", download_page)]),
+        E::HalfConfigured => tr("err.update_half_configured"),
         E::Start(e) => trf("err.update_launch", &[("err", &e.to_string())]),
         E::Failed { status, stderr } => trf(
             "err.elevate_failed",
@@ -1732,11 +1734,11 @@ pub fn ensure_update_supported(download_page: &str) -> Result<(), String> {
 /// 由 deb/rpm 安裝的程式：以 root 核對並安裝已驗證簽章的套件。
 /// 其他形式（AppImage）不需要提升權限，回傳 None，由呼叫端以更新外掛安裝。
 #[cfg(all(unix, not(target_os = "macos")))]
-pub fn install_update_package(data: &[u8]) -> Option<Result<(), String>> {
+pub fn install_update_package(data: &[u8], download_page: &str) -> Option<Result<(), String>> {
     let package = linuxupdate::Package::current()?;
     Some(
         linuxupdate::install(package, data, PKEXEC, SH, AUTHORIZATION_LIMIT)
-            .map_err(root_step_error),
+            .map_err(|e| root_step_error(e, download_page)),
     )
 }
 
@@ -1771,7 +1773,7 @@ pub fn install_app_update(archive: &[u8], download_page: &str) -> Result<(), Str
             "err.update_not_restored",
             &[("path", &path.display().to_string())],
         ),
-        E::RootStep(e) => root_step_error(e),
+        E::RootStep(e) => root_step_error(e, download_page),
     })
 }
 
