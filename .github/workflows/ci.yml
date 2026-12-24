@@ -53,9 +53,7 @@ jobs:
           node-version: 22
 
       - name: 前端語法檢查
-        run: |
-          node --check src/app.js
-          node --check src/i18n.js
+        run: for f in src/*.js; do node --check "$f" || exit 1; done
 
       - name: 翻譯字典一致性
         run: node scripts/check-i18n.mjs
@@ -74,7 +72,7 @@ jobs:
     # 升級 runner 版本時名稱不變，才不會讓規則等不到回報而擋住合併。
     name: 測試（${{ matrix.label }}）
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -105,13 +103,31 @@ jobs:
       - name: cargo test
         run: cargo test --locked --manifest-path src-tauri/Cargo.toml
 
-      # 以下只在 Windows：NSIS 安裝程式與掛鉤（src-tauri/windows/hooks.nsh）在別處不會被編譯。
-      # 放在這個作業裡，沿用編譯快取，也受同一個必要狀態檢查保護。
+      # 只有 macOS 才會編譯的程式碼：主程式的 macOS 部分，以及預設不建置的 root 小工具
+      - name: macOS 專用程式碼（clippy）
+        if: runner.os == 'macOS'
+        run: cargo clippy --locked --manifest-path src-tauri/Cargo.toml --lib --bins --tests --features macos-helper -- -D warnings
+
+      # 以下在 Windows 與 macOS 檢查打包。放在這個作業裡，沿用編譯快取，也受同一個必要狀態檢查保護。
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        if: runner.os == 'Windows'
+        if: runner.os != 'Linux'
         with:
           node-version: 22
 
+      # 與發佈相同的通用版：確認 root 小工具有放進 App、合併了兩個架構，而且不是 root 就拒絕執行
+      - name: 打包 macOS App 並檢查 root 小工具
+        if: runner.os == 'macOS'
+        timeout-minutes: 30
+        run: |
+          rustup target add aarch64-apple-darwin x86_64-apple-darwin
+          npm ci --ignore-scripts
+          npm run tauri build -- --debug --bundles app --no-sign --ci --target universal-apple-darwin -- --locked
+          helper=src-tauri/target/universal-apple-darwin/debug/bundle/macos/rdswitch.app/Contents/MacOS/rdswitch-helper
+          test -x "$helper"
+          lipo "$helper" -verify_arch arm64 x86_64
+          "$helper" < /dev/null | grep '"code":"not_root"'
+
+      # 以下只在 Windows：NSIS 安裝程式與掛鉤（src-tauri/windows/hooks.nsh）在別處不會被編譯。
       # 只編譯安裝程式，不簽章也不執行
       - name: 編譯 NSIS 安裝程式
         if: runner.os == 'Windows'

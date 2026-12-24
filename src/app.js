@@ -195,6 +195,8 @@ function render() {
   renderTaskWarning();
   $("apply-btn").disabled = switching !== null || !!state.switch_blocked;
   renderAutostart();
+  $("pwl-setting").hidden = state.platform !== "macos";
+  setText($("pwl-setting-desc"), state.passwordless ? t("pwl.on") : t("pwl.off"));
   $("lang").value = state.lang_setting;
   $("platform-desc").textContent = { windows: "Windows", macos: "macOS", linux: "Linux" }[state.platform] || state.platform;
   $("version-desc").textContent = "v" + state.version;
@@ -320,6 +322,7 @@ async function load() {
   applyStaticI18n();
   render();
   checkAll(false); // 只檢查還沒有結果的（新增的伺服器）；不阻塞畫面
+  offerSetup();
 }
 
 // ---------- 更多選單 ----------
@@ -402,9 +405,13 @@ function finishSwitch(op) {
 }
 
 // 用 aria-disabled 而不是 disabled：按鈕保有鍵盤焦點，螢幕閱讀器仍能得知它暫時無法使用
-function startSwitch(name) {
+async function startSwitch(name) {
   if (switching !== null) return;
   if (state.switch_blocked) return toast(state.account_warning, true); // 後端也會拒絕；這裡直接說明原因
+  if (state.passwordless) {
+    if (await passwordless.askFirst(name)) return; // 還沒有核准：先開啟對話框，由使用者決定
+    if (switching !== null) return; // 確認期間已經開始另一個切換
+  }
   const op = nextOp++;
   switching = op;
   toast(t("toast.switching", { name }), false, true);
@@ -530,6 +537,31 @@ $("lang").addEventListener("change", async (e) => {
   }
   load(); // 取得新的有效語言並重新套用整個畫面
 });
+
+// ---------- 伺服器切換服務（macOS）----------
+const passwordless = createPasswordlessView(
+  {
+    view: () => invoke("get_passwordless"),
+    install: (approve) => invoke("install_passwordless", { approve }),
+    uninstall: () => invoke("uninstall_passwordless"),
+    change: (approve, revoke) => invoke("change_approvals", { approve, revoke }),
+    enable: (enabled) => invoke("set_passwordless", { enabled }),
+    offer: () => invoke("offer_passwordless"),
+  },
+  toast,
+);
+$("open-pwl").onclick = passwordless.open;
+$("service-setup").onclick = passwordless.open;
+
+// 每次執行只問後端一次要不要主動顯示安裝畫面。開機自動啟動時視窗是隱藏的，等到顯示才問，
+// 否則「只有一次」會用在沒有人看到的時候
+let offerPending = true;
+function offerSetup() {
+  if (!offerPending || state.platform !== "macos" || document.visibilityState !== "visible") return;
+  offerPending = false;
+  passwordless.offer();
+}
+document.addEventListener("visibilitychange", offerSetup);
 
 // ---------- 狀態重新檢查：手動、視窗取得焦點、視窗可見時每 30 秒 ----------
 $("recheck").onclick = () => checkAll(true);

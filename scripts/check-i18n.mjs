@@ -5,21 +5,18 @@
 // 檢查：
 //   1. 每個語言都有繁中字典的所有鍵，且沒有多餘的鍵
 //   2. 每個鍵在各語言的 {變數} 都相同
-//   3. index.html 與 app.js 用到的鍵都有定義
+//   3. index.html 與它載入的 script 用到的鍵都有定義
 //   4. 沒有定義了卻從未使用的鍵（避免字典越積越多）
 //
 // 後端字典（src-tauri/src/i18n.rs）有自己的 Rust 測試，這裡只檢查前端。
 
-import { readFileSync } from "node:fs";
-import { dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
 import vm from "node:vm";
+import { html, scripts } from "./frontend-lib.mjs";
 
-const root = join(dirname(fileURLToPath(import.meta.url)), "..");
-const read = (rel) => readFileSync(join(root, rel), "utf8");
+const dictionary = scripts.find((s) => s.name === "i18n.js").code;
 
 // i18n.js 是給瀏覽器用的一般 script（沒有 export），在隔離環境執行後取出字典
-const { DICT, LANGS } = vm.runInNewContext(`${read("src/i18n.js")}\n({ DICT, LANGS })`, {
+const { DICT, LANGS } = vm.runInNewContext(`${dictionary}\n({ DICT, LANGS })`, {
   document: { documentElement: {}, querySelectorAll: () => [] },
 });
 
@@ -47,15 +44,15 @@ for (const lang of LANGS) {
   }
 }
 
-// 收集 index.html 與 app.js 實際用到的鍵
+// 收集 index.html 與各個 script 實際用到的鍵
 const used = new Set();
-const html = read("src/index.html");
-const app = read("src/app.js");
 for (const m of html.matchAll(/data-i18n="([\w.]+)"/g)) used.add(m[1]);
 for (const m of html.matchAll(/data-i18n-attr="([^"]+)"/g)) {
   for (const pair of m[1].split(";")) used.add(pair.split(":")[1].trim());
 }
-for (const m of app.matchAll(/\bt\("([\w.]+)"/g)) used.add(m[1]);
+for (const { code } of scripts) {
+  for (const m of code.matchAll(/\bt\("([\w.]+)"/g)) used.add(m[1]);
+}
 
 // 動態組出來的鍵（t("code." + …)）：只要是 code.* 就視為有被使用
 const isDynamic = (key) => key.endsWith(".") || key.startsWith("code.");

@@ -322,10 +322,201 @@ const TABLE: &[(&str, [&str; 4])] = &[
     (
         "err.service_unsupported_macos",
         [
-            "macOS 上以系統服務型態安裝的 RustDesk 暫不支援切換伺服器：本程式無法確認 RustDesk 不會被一般使用者替換，因此不會以管理員權限執行它。請改用未安裝系統服務的 RustDesk（不安裝服務／免安裝），或直接在 RustDesk 的設定中修改伺服器",
-            "Switching servers is not supported yet on macOS when RustDesk is installed as a system service: this app cannot confirm that RustDesk could not be replaced by a regular user, so it will not run it with administrator privileges. Use RustDesk without the system service, or change the server in RustDesk's own settings.",
-            "macOS 上以系统服务形式安装的 RustDesk 暂不支持切换服务器：本程序无法确认 RustDesk 不会被普通用户替换，因此不会以管理员权限运行它。请改用未安装系统服务的 RustDesk（不安装服务／免安装），或直接在 RustDesk 的设置中修改服务器",
-            "macOS でシステムサービスとしてインストールされた RustDesk のサーバー切り替えには、まだ対応していません。RustDesk が一般ユーザーに置き換えられないことを確認できないため、このアプリは管理者権限で RustDesk を実行しません。システムサービスなしで RustDesk を使うか、RustDesk 自体の設定でサーバーを変更してください",
+            "RustDesk 在 macOS 上以系統服務型態安裝時，要先到「設定 → 伺服器切換服務」安裝才能切換伺服器。也可以改用沒有安裝系統服務的 RustDesk，或直接在 RustDesk 的設定中修改伺服器",
+            "RustDesk is installed as a system service on this Mac, so switching servers needs the server switching service: install it in “Settings → Server switching service”. You can also use RustDesk without the system service, or change the server in RustDesk's own settings.",
+            "RustDesk 在 macOS 上以系统服务形式安装时，要先到“设置 → 服务器切换服务”安装才能切换服务器。也可以改用没有安装系统服务的 RustDesk，或直接在 RustDesk 的设置中修改服务器",
+            "macOS で RustDesk がシステムサービスとしてインストールされている場合、サーバーを切り替えるには「設定 → サーバー切り替えサービス」でインストールする必要があります。システムサービスなしの RustDesk を使うか、RustDesk 自体の設定でサーバーを変更することもできます",
+        ],
+    ),
+    // ---- macOS 伺服器切換服務（passwordless）：root 小工具的結果 ----
+    ("helper.unsupported", ["伺服器切換服務只支援 macOS", "The server switching service is only available on macOS", "服务器切换服务只支持 macOS", "サーバー切り替えサービスは macOS でのみ利用できます"]),
+    ("helper.user", ["伺服器切換服務只能由一般使用者帳號使用", "The server switching service can only be used from a regular user account", "服务器切换服务只能由普通用户账号使用", "サーバー切り替えサービスは、通常のユーザーアカウントでのみ利用できます"]),
+    (
+        "helper.no_service",
+        [
+            "RustDesk 沒有安裝成系統服務，不需要小工具就能切換",
+            "RustDesk is not installed as a system service, so switching works without the helper",
+            "RustDesk 没有安装成系统服务，不需要小工具就能切换",
+            "RustDesk はシステムサービスとしてインストールされていないため、補助ツールなしで切り替えできます",
+        ],
+    ),
+    (
+        "helper.no_package",
+        [
+            "這份 rdswitch 沒有附帶小工具（例如開發版），無法安裝或解除安裝",
+            "This copy of rdswitch does not include the helper (for example a development build), so it cannot install or uninstall it",
+            "这份 rdswitch 没有附带小工具（例如开发版），无法安装或卸载",
+            "この rdswitch には補助ツールが含まれていないため（開発版など）、インストールもアンインストールもできません",
+        ],
+    ),
+    (
+        "helper.stale_list",
+        [
+            "伺服器清單已經改變，沒有做任何變更。請重新確認勾選的項目再試一次",
+            "The server list has changed, so nothing was done. Review the selected servers and try again.",
+            "服务器列表已经改变，没有做任何更改。请重新确认勾选的项目再试一次",
+            "サーバーの一覧が変わったため、何も変更していません。選択した項目を確認してから再度お試しください",
+        ],
+    ),
+    ("helper.prompt_install", ["rdswitch 要安裝伺服器切換服務。之後切換到核准的伺服器時不再詢問密碼。", "rdswitch wants to install the server switching service. Switching to approved servers will no longer ask for a password.", "rdswitch 要安装服务器切换服务。之后切换到批准的服务器时不再询问密码。", "rdswitch がサーバー切り替えサービスをインストールしようとしています。以後、承認したサーバーへの切り替えではパスワードを求めません。"]),
+    ("helper.prompt_uninstall", ["rdswitch 要移除伺服器切換服務。", "rdswitch wants to remove the server switching service.", "rdswitch 要移除服务器切换服务。", "rdswitch がサーバー切り替えサービスを削除しようとしています。"]),
+    ("helper.prompt_change", ["rdswitch 要變更核准切換的伺服器。", "rdswitch wants to change which servers are approved for switching.", "rdswitch 要更改批准切换的服务器。", "rdswitch が切り替えを承認するサーバーを変更しようとしています。"]),
+    ("helper.start", ["無法啟動系統的授權程式：{err}", "Could not start the system authorization program: {err}", "无法启动系统的授权程序：{err}", "システムの認証プログラムを起動できませんでした：{err}"]),
+    (
+        "helper.not_allowed",
+        [
+            "系統沒有允許執行小工具，可能是 sudo 規則被移除了。沒有變更任何設定。請到「設定 → 伺服器切換服務」重新安裝",
+            "The system did not allow the helper to run; the sudo rule may have been removed. No settings were changed. Reinstall it in “Settings → Server switching service”.",
+            "系统没有允许运行小工具，可能是 sudo 规则被移除了。没有更改任何设置。请到“设置 → 服务器切换服务”重新安装",
+            "補助ツールの実行がシステムに許可されませんでした。sudo のルールが削除された可能性があります。設定は変更していません。「設定 → サーバー切り替えサービス」で再インストールしてください",
+        ],
+    ),
+    (
+        "helper.no_reply",
+        [
+            "小工具沒有回報結果，或版本不符，因此無法確認是否完成。請查看目前的伺服器；仍有問題時請到「設定 → 伺服器切換服務」更新小工具",
+            "The helper did not report a result, or its version does not match, so the outcome is unknown. Check the current server; if the problem persists, update the helper in “Settings → Server switching service”.",
+            "小工具没有报告结果，或版本不符，因此无法确认是否完成。请查看当前的服务器；仍有问题时请到“设置 → 服务器切换服务”更新小工具",
+            "補助ツールから結果が返らなかったか、バージョンが一致しないため、完了したか確認できません。現在のサーバーを確認し、問題が続く場合は「設定 → サーバー切り替えサービス」で補助ツールを更新してください",
+        ],
+    ),
+    (
+        "helper.timeout",
+        [
+            "小工具沒有在時限內完成，可能仍在執行，無法確認結果。請稍後查看目前的伺服器",
+            "The helper did not finish in time and may still be running, so the outcome is unknown. Check the current server in a moment.",
+            "小工具没有在时限内完成，可能仍在运行，无法确认结果。请稍后查看当前的服务器",
+            "補助ツールが時間内に完了しませんでした。まだ実行中の可能性があり、結果を確認できません。しばらくしてから現在のサーバーを確認してください",
+        ],
+    ),
+    (
+        "helper.tampered",
+        [
+            "授權期間，要安裝的小工具內容被改變了，因此拒絕安裝。請確認這台電腦沒有惡意程式後再試一次",
+            "The helper was modified while waiting for authorization, so it was not installed. Make sure this computer is free of malware and try again.",
+            "授权期间，要安装的小工具内容被改变了，因此拒绝安装。请确认这台电脑没有恶意程序后再试一次",
+            "認証を待つ間に補助ツールの内容が変更されたため、インストールを中止しました。このコンピューターにマルウェアがないことを確認してから再度お試しください",
+        ],
+    ),
+    (
+        "helper.unsafe_folder",
+        [
+            "系統資料夾或已安裝的小工具可以被一般使用者更改，因此沒有執行：{err}",
+            "A system folder or the installed helper can be modified by regular users, so nothing was run: {err}",
+            "系统文件夹或已安装的小工具可以被普通用户更改，因此没有运行：{err}",
+            "システムフォルダーまたはインストール済みの補助ツールを一般ユーザーが変更できるため、実行しませんでした：{err}",
+        ],
+    ),
+    (
+        "helper.uninstall_busy",
+        [
+            "執行小工具的權限已經收回，但還有一個切換正在進行，其餘檔案尚未清除。請稍後再解除安裝一次",
+            "The permission to run the helper has been revoked, but a switch is still running and the remaining files were not removed. Uninstall again in a moment.",
+            "运行小工具的权限已经收回，但还有一个切换正在进行，其余文件尚未清除。请稍后再卸载一次",
+            "補助ツールを実行する権限は取り消しましたが、切り替えが進行中のため残りのファイルは削除されていません。しばらくしてからもう一度アンインストールしてください",
+        ],
+    ),
+    (
+        "helper.rejected",
+        [
+            "小工具拒絕了這個要求（{code}）。請到「設定 → 伺服器切換服務」更新小工具後再試一次",
+            "The helper rejected the request ({code}). Update it in “Settings → Server switching service” and try again.",
+            "小工具拒绝了这个请求（{code}）。请到“设置 → 服务器切换服务”更新小工具后再试一次",
+            "補助ツールが要求を拒否しました（{code}）。「設定 → サーバー切り替えサービス」で補助ツールを更新してから再度お試しください",
+        ],
+    ),
+    ("helper.busy", ["另一個切換或安裝正在進行，請稍候再試一次", "Another switch or installation is in progress. Try again in a moment.", "另一个切换或安装正在进行，请稍候再试一次", "別の切り替えまたはインストールが進行中です。しばらくしてから再度お試しください"]),
+    (
+        "helper.not_installed",
+        [
+            "伺服器切換服務沒有安裝或不完整。請到「設定 → 伺服器切換服務」安裝",
+            "The server switching service is not installed or is incomplete. Install it in “Settings → Server switching service”.",
+            "服务器切换服务没有安装或不完整。请到“设置 → 服务器切换服务”安装",
+            "サーバー切り替えサービスがインストールされていないか、不完全です。「設定 → サーバー切り替えサービス」でインストールしてください",
+        ],
+    ),
+    (
+        "helper.list_invalid",
+        [
+            "核准清單損毀或權限不安全，因此拒絕切換。請到「設定 → 伺服器切換服務」重新安裝，再重新核准伺服器",
+            "The approved list is damaged or its permissions are unsafe, so the helper refused to switch. Reinstall it in “Settings → Server switching service”, then approve your servers again.",
+            "批准列表损坏或权限不安全，因此拒绝切换。请到“设置 → 服务器切换服务”重新安装，再重新批准服务器",
+            "承認リストが壊れているか、権限が安全でないため、切り替えを拒否しました。「設定 → サーバー切り替えサービス」で再インストールし、サーバーを承認し直してください",
+        ],
+    ),
+    (
+        "helper.other_user",
+        [
+            "這台 Mac 的伺服器切換服務是替另一個使用者帳號安裝的。要改由目前的帳號使用，請到「設定 → 伺服器切換服務」重新安裝（會重設核准清單）",
+            "The server switching service on this Mac was installed for another user account. To use it from this account, reinstall it in “Settings → Server switching service” (this resets the approved list).",
+            "这台 Mac 的服务器切换服务是为另一个用户账号安装的。要改由当前的账号使用，请到“设置 → 服务器切换服务”重新安装（会重置批准列表）",
+            "この Mac のサーバー切り替えサービスは、別のユーザーアカウント用にインストールされています。現在のアカウントで使うには「設定 → サーバー切り替えサービス」で再インストールしてください（承認リストはリセットされます）",
+        ],
+    ),
+    (
+        "helper.not_approved",
+        [
+            "這個伺服器還沒有核准，或核准之後又改過內容。請到「設定 → 伺服器切換服務」勾選後套用",
+            "This server has not been approved for switching, or it was edited after approval. Select it in “Settings → Server switching service” and apply.",
+            "这个服务器还没有批准，或批准之后又改过内容。请到“设置 → 服务器切换服务”勾选后应用",
+            "このサーバーは切り替えが承認されていないか、承認後に内容が変更されています。「設定 → サーバー切り替えサービス」で選択して適用してください",
+        ],
+    ),
+    ("helper.list_full", ["核准清單已滿（最多 {max} 個），請先取消不需要的伺服器", "The approved list is full (at most {max}). Remove servers you no longer need first.", "批准列表已满（最多 {max} 个），请先取消不需要的服务器", "承認リストがいっぱいです（最大 {max} 件）。不要なサーバーを先に解除してください"]),
+    ("helper.service_missing", ["找不到 RustDesk 的系統服務定義，或它的權限不安全。請在 RustDesk 重新安裝服務", "The RustDesk system service definition is missing or its permissions are unsafe. Reinstall the service from RustDesk.", "找不到 RustDesk 的系统服务定义，或它的权限不安全。请在 RustDesk 重新安装服务", "RustDesk のシステムサービスの定義が見つからないか、権限が安全ではありません。RustDesk からサービスを再インストールしてください"]),
+    (
+        "helper.service_stopped",
+        [
+            "RustDesk 服務沒有在執行，因此無法切換。可能是管理員刻意停止的，或先前沒能重新啟動，本程式不會自行啟動它",
+            "The RustDesk service is not running, so the server cannot be switched. An administrator may have stopped it on purpose, or it failed to restart earlier; this app does not start it on its own.",
+            "RustDesk 服务没有在运行，因此无法切换。可能是管理员刻意停止的，或先前没能重新启动，本程序不会自行启动它",
+            "RustDesk サービスが実行されていないため、切り替えできません。管理者が意図的に停止したか、以前に再起動できなかった可能性があります。このアプリが自動で起動することはありません",
+        ],
+    ),
+    (
+        "helper.app_signature_invalid",
+        [
+            "「應用程式」資料夾裡的 RustDesk 沒有簽章、被修改過，或不存在。重新啟動服務等於以 root 執行它，因此拒絕。請從 RustDesk 官方網站重新安裝",
+            "The RustDesk in the Applications folder is unsigned, has been modified, or is missing. Restarting the service would run it as root, so this was refused. Reinstall RustDesk from its official website.",
+            "“应用程序”文件夹里的 RustDesk 没有签名、被修改过，或不存在。重新启动服务等于以 root 运行它，因此拒绝。请从 RustDesk 官方网站重新安装",
+            "「アプリケーション」フォルダーの RustDesk に署名がないか、改変されているか、存在しません。サービスの再起動は root での実行を意味するため、拒否しました。RustDesk の公式サイトから再インストールしてください",
+        ],
+    ),
+    (
+        "helper.app_not_official",
+        [
+            "這個 RustDesk 不是官方簽署的版本（例如自行編譯或客製版）。重新啟動服務等於以 root 執行它，因此伺服器切換服務只支援官方版本。請直接在 RustDesk 的設定中修改伺服器",
+            "This RustDesk is not signed by the official team (for example a self-built or custom build). Restarting the service would run it as root, so the server switching service only supports the official version. Change the server in RustDesk's own settings.",
+            "这个 RustDesk 不是官方签署的版本（例如自行编译或定制版）。重新启动服务等于以 root 运行它，因此服务器切换服务只支持官方版本。请直接在 RustDesk 的设置中修改服务器",
+            "この RustDesk は公式に署名されたものではありません（自分でビルドしたものやカスタム版など）。サービスの再起動は root での実行を意味するため、サーバー切り替えサービスは公式版のみに対応しています。RustDesk 自体の設定でサーバーを変更してください",
+        ],
+    ),
+    ("helper.app_check_failed", ["無法檢查 RustDesk 的簽章，不能確認它是不是官方版本，因此拒絕。請稍後再試一次", "The signature of RustDesk could not be checked, so it is not known whether it is the official version. The request was refused; try again later.", "无法检查 RustDesk 的签名，不能确认它是不是官方版本，因此拒绝。请稍后再试一次", "RustDesk の署名を確認できず、公式版か判断できないため拒否しました。しばらくしてから再度お試しください"]),
+    ("helper.launchd_query", ["無法查詢 RustDesk 服務的狀態。請確認已登入這台 Mac 的桌面，再試一次", "The state of the RustDesk service could not be queried. Make sure you are logged in to the desktop of this Mac and try again.", "无法查询 RustDesk 服务的状态。请确认已登录这台 Mac 的桌面，再试一次", "RustDesk サービスの状態を確認できませんでした。この Mac のデスクトップにログインしていることを確認してから再度お試しください"]),
+    ("helper.config", ["RustDesk 服務的設定檔無法讀取，或內容不是可以安全修改的格式", "The configuration file of the RustDesk service cannot be read, or its contents cannot be edited safely", "RustDesk 服务的配置文件无法读取，或内容不是可以安全修改的格式", "RustDesk サービスの設定ファイルを読み取れないか、安全に編集できない形式です"]),
+    ("helper.stop_failed", ["RustDesk 沒有在時限內停止，已取消切換", "RustDesk did not stop in time, so the switch was cancelled", "RustDesk 没有在时限内停止，已取消切换", "RustDesk が時間内に停止しなかったため、切り替えを中止しました"]),
+    ("helper.backup_failed", ["無法備份 RustDesk 服務的設定檔，已取消切換", "The configuration of the RustDesk service could not be backed up, so the switch was cancelled", "无法备份 RustDesk 服务的配置文件，已取消切换", "RustDesk サービスの設定ファイルをバックアップできないため、切り替えを中止しました"]),
+    ("helper.write_failed", ["無法寫入檔案，變更沒有完成", "A file could not be written, so the change was not completed", "无法写入文件，更改没有完成", "ファイルに書き込めなかったため、変更は完了していません"]),
+    ("helper.start_failed", ["RustDesk 服務沒能重新啟動", "The RustDesk service could not be restarted", "RustDesk 服务没能重新启动", "RustDesk サービスを再起動できませんでした"]),
+    ("helper.verify_failed", ["重新啟動之後，RustDesk 服務的設定不是要切換的伺服器，因此視為失敗", "After the restart, the RustDesk service did not have the requested server, so the switch was treated as failed", "重新启动之后，RustDesk 服务的设置不是要切换的服务器，因此视为失败", "再起動後の RustDesk サービスの設定が指定したサーバーと異なるため、失敗として扱いました"]),
+    ("helper.staged_invalid", ["這份 App 附帶的小工具無法使用，請重新安裝 rdswitch", "The helper included in this app cannot be used. Reinstall rdswitch.", "这份 App 附带的小工具无法使用，请重新安装 rdswitch", "このアプリに含まれる補助ツールを使用できません。rdswitch を再インストールしてください"]),
+    ("helper.sudoers_rejected", ["系統不接受這條 sudo 規則，因此沒有加入。這台電腦原本的 sudo 設定沒有改變", "The system rejected the sudo rule, so it was not added. The existing sudo settings were not changed.", "系统不接受这条 sudo 规则，因此没有加入。这台电脑原本的 sudo 设置没有改变", "システムが sudo のルールを受け付けなかったため、追加していません。既存の sudo の設定は変更されていません"]),
+    ("helper.install_failed", ["安裝沒有完成。請再試一次；仍失敗時按「解除安裝」清除", "The installation was not completed. Try again; if it still fails, use “Uninstall” to clean up.", "安装没有完成。请再试一次；仍失败时按“卸载”清除", "インストールが完了しませんでした。もう一度お試しください。それでも失敗する場合は「アンインストール」で削除してください"]),
+    ("helper.uninstall_failed", ["解除安裝沒有全部完成，請再執行一次。仍失敗時請依 README 的步驟手動移除", "The helper was not fully uninstalled. Try again; if it still fails, follow the manual steps in the README.", "卸载没有全部完成，请再运行一次。仍失败时请按 README 的步骤手动移除", "アンインストールが完了しませんでした。もう一度お試しください。それでも失敗する場合は README の手順に従って手動で削除してください"]),
+    ("helper.isolate_failed", ["小工具無法開始執行", "The helper could not start its work", "小工具无法开始运行", "補助ツールが処理を開始できませんでした"]),
+    ("helper.interrupted", ["小工具執行途中意外中斷，無法確認結果", "The helper stopped unexpectedly, so the outcome is unknown", "小工具运行途中意外中断，无法确认结果", "補助ツールが途中で予期せず終了したため、結果を確認できません"]),
+    ("helper.state_untouched", ["沒有變更任何設定，RustDesk 服務維持原狀。", "No settings were changed and the RustDesk service was left as it was.", "没有更改任何设置，RustDesk 服务维持原状。", "設定は変更されておらず、RustDesk サービスは元の状態のままです。"]),
+    ("helper.state_restored", ["設定與切換之前相同。", "The settings are the same as before the switch.", "设置与切换之前相同。", "設定は切り替え前と同じです。"]),
+    ("helper.state_unknown", ["無法確認設定是否已還原，請查看目前的伺服器，必要時再切換一次。", "It could not be confirmed that the settings were restored. Check the current server and switch again if needed.", "无法确认设置是否已还原，请查看当前的服务器，必要时再切换一次。", "設定が元に戻ったか確認できませんでした。現在のサーバーを確認し、必要であればもう一度切り替えてください。"]),
+    ("helper.services_running", ["RustDesk 服務正在執行。", "The RustDesk service is running.", "RustDesk 服务正在运行。", "RustDesk サービスは実行中です。"]),
+    ("helper.services_unconfirmed", ["無法確認 RustDesk 服務是否在執行，遠端連線可能中斷。", "It could not be confirmed that the RustDesk service is running, so remote access may be down.", "无法确认 RustDesk 服务是否在运行，远程连接可能中断。", "RustDesk サービスが実行中か確認できません。リモート接続ができない可能性があります。"]),
+    (
+        "helper.reload",
+        [
+            "請重新開機；或在「終端機」依序執行以下兩行，手動載入服務（已經載入的那一行會顯示錯誤，可以略過）：\nsudo launchctl bootstrap system {service}\nlaunchctl bootstrap gui/{uid} {agent}",
+            "Restart the Mac, or load the service by running these two lines in Terminal (a line whose service is already loaded shows an error you can ignore):\nsudo launchctl bootstrap system {service}\nlaunchctl bootstrap gui/{uid} {agent}",
+            "请重新启动电脑；或在“终端”依次运行以下两行，手动加载服务（已经加载的那一行会显示错误，可以忽略）：\nsudo launchctl bootstrap system {service}\nlaunchctl bootstrap gui/{uid} {agent}",
+            "Mac を再起動するか、「ターミナル」で次の 2 行を順に実行してサービスを読み込んでください（読み込み済みの行はエラーになりますが、無視してかまいません）：\nsudo launchctl bootstrap system {service}\nlaunchctl bootstrap gui/{uid} {agent}",
         ],
     ),
     (

@@ -7,11 +7,12 @@
 //!   資料夾另以 `platform::securefs` 檢查並在執行期間保持開啟。
 //! - 同時登入多人時，全機的 rdswitch 共用同一組日誌，以資料夾內的鎖檔互斥（見 `sink`）。
 
-mod config;
+// `config` 與 `sink` 也給 macOS 的 root 小工具使用（src/machelper/auditfile.rs）
+pub(crate) mod config;
 mod hidden;
 mod record;
 mod retention;
-mod sink;
+pub(crate) mod sink;
 
 pub use hidden::{message as hide_message, secret};
 #[cfg(test)]

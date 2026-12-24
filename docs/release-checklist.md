@@ -284,12 +284,12 @@ README 註明尚未在實體機器上測試。
 
 ### 17. macOS
 
-README 註明尚未在實體 Mac 上測試。
+README 註明：除了伺服器切換服務的安裝與切換，尚未在實體 Mac 上測試。
 
 1. 由 `.dmg` 安裝並啟動。預期出現 Gatekeeper 警告（未公證），允許後可開啟。
 2. 無服務的 RustDesk：啟動 RustDesk 後切換。預期第一次出現 Apple 事件的授權視窗（含用途說明），同意後 RustDesk 結束並重新開啟，設定已更新。
 3. 重設授權（`tccutil reset AppleEvents dev.rdswitch.app`）後再切換並拒絕授權。預期顯示錯誤，設定檔沒有被改寫。
-4. 已安裝服務的 RustDesk：切換。預期顯示暫不支援的說明，不要求管理員密碼。
+4. 已安裝服務的 RustDesk：照 [macos-helper-test.md](macos-helper-test.md) 測試伺服器切換服務。第一次開啟時預期自動顯示一次安裝畫面；按「稍後」之後切換，預期顯示要先安裝伺服器切換服務，不要求管理員密碼。
 5. 開啟「開機自動啟動」後登出再登入。預期程式自動啟動。
 6. 照第 16 節步驟 7 驗證「立即更新」，打包目標改為 `--bundles app`，安裝方式改為把產出的 `rdswitch.app` 放進「應用程式」。
 

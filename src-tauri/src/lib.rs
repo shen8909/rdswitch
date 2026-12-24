@@ -11,7 +11,14 @@ mod elevate;
 mod gate;
 mod i18n;
 mod logging;
+// macOS root 小工具的核心，由 helper/main.rs 使用（docs/adr/0001）；主程式只用到型別與查詢的部分。
+// 所有平台都編譯，讓三個平台的 CI 都會檢查與測試
+#[allow(dead_code)]
+mod machelper;
 mod parse;
+// macOS 伺服器切換服務的介面端。除了 `system` 都不分平台，實際只有 macOS 能使用
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+mod passwordless;
 mod platform;
 mod probe;
 mod profiles;
@@ -527,8 +534,10 @@ struct State {
     elevated: bool,
     /// RustDesk 已安裝為系統服務：切換需要系統管理員/root，且目前無法取得（請以提升權限重新啟動）。
     needs_admin: bool,
-    /// RustDesk 已安裝為系統服務，但這個平台不支援切換（macOS）；提升權限也無效。
+    /// RustDesk 已安裝為系統服務，但這個平台不支援切換（macOS）；提升權限也無效，要先安裝伺服器切換服務。
     service_unsupported: bool,
+    /// macOS 的伺服器切換服務已開啟而且可以使用。
+    passwordless: bool,
     /// 執行本程式的帳號不是（或無法確認是）登入者時，已翻譯的說明；前端據此顯示警告。
     account_warning: Option<String>,
     /// 因為上述原因停用切換，以及停用「開啟」開機自動啟動（仍可關閉）。
@@ -614,12 +623,17 @@ fn get_state(app: AppHandle) -> Result<State, String> {
     let elevated = platform::elevation().allows_admin_operations();
     let service = platform::service_installed();
     let restricted = Restrictions::of(observed.account.issue(), || service);
-    let warn = ServiceWarning::of(
-        service,
-        platform::service_switch_supported(),
-        elevated,
-        platform::can_elevate_on_demand(),
-    );
+    let passwordless = passwordless::ready();
+    let warn = if passwordless {
+        ServiceWarning::None
+    } else {
+        ServiceWarning::of(
+            service,
+            platform::service_switch_supported(),
+            elevated,
+            platform::can_elevate_on_demand(),
+        )
+    };
     let (profiles, favorites_error) = build_profile_views(
         profiles::load_favorites(),
         profiles::all().inspect_err(|e| logging::error("command", e))?,
@@ -630,6 +644,7 @@ fn get_state(app: AppHandle) -> Result<State, String> {
         elevated,
         needs_admin: warn == ServiceWarning::NeedsAdmin,
         service_unsupported: warn == ServiceWarning::Unsupported,
+        passwordless,
         account_warning: restricted.warning,
         switch_blocked: restricted.switch,
         autostart_blocked: restricted.autostart,
@@ -729,9 +744,7 @@ fn set_language(app: AppHandle, lang: String) -> Result<(), String> {
     }
     OPERATIONS.run_local(|| {
         logging::audited("settings.language", &lang, || {
-            settings::save(&settings::Settings {
-                language: lang.clone(),
-            })
+            settings::update(|s| s.language = lang.clone())
         })
     })?;
     i18n::set(i18n::resolve(&lang));
@@ -820,7 +833,13 @@ pub fn run() {
             check_update,
             install_update,
             parse_text,
-            set_autostart
+            set_autostart,
+            passwordless::commands::get_passwordless,
+            passwordless::commands::install_passwordless,
+            passwordless::commands::uninstall_passwordless,
+            passwordless::commands::change_approvals,
+            passwordless::commands::set_passwordless,
+            passwordless::commands::offer_passwordless
         ])
         .on_window_event(|window, event| {
             // 關閉視窗 = 縮到系統匣；只有選單的「結束」才會真正離開

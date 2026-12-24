@@ -7,6 +7,7 @@
 //! 不能「先檢查權限，可寫才交給外掛」：檢查之後權限或旗標可以再被改掉，外掛就會走回它的授權步驟。
 
 use super::bounded;
+use super::macauth;
 use super::rootstep::{self, Fingerprint, RootStepError};
 use crate::elevate::{sh_quote, valid_abs_path, SAFE_PATH};
 use crate::trust::{self, NodeFacts};
@@ -14,7 +15,7 @@ use std::fs;
 use std::io::{self, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::time::Duration;
 
 /// root 的家目錄：只有 root 可讀寫，且與 /Applications 在同一個磁碟卷宗，能以改名的方式搬移。
@@ -23,19 +24,10 @@ pub const ROOT_WORK: &str = "/private/var/root";
 const ADMIN_GID: u32 = 80;
 const SH: &str = "/bin/sh";
 const LOCALE: &str = "en_US.UTF-8";
-/// osascript 回報「使用者取消」的錯誤編號。
-const USER_CANCELED: i32 = -128;
 /// 以使用者身分解壓的時限；正常只要幾秒。
 const UNPACK_LIMIT: Duration = Duration::from_secs(120);
 /// 比對版本的時限。
 const COMPARE_LIMIT: Duration = Duration::from_secs(15);
-
-/// 以參數傳入指令與提示文字，不把它們拼進 AppleScript。
-const APPLESCRIPT: [&str; 3] = [
-    "on run argv",
-    "do shell script (item 1 of argv) with prompt (item 2 of argv) with administrator privileges",
-    "end run",
-];
 
 /// 以使用者身分解壓的腳本。參數：`$1` 更新壓縮檔、`$2` 已建立的空資料夾。
 ///
@@ -361,18 +353,9 @@ pub fn install_as_root(
         });
     }
     let command = shell_command(&root_script(), ROOT_WORK, package, expected, bundle)?;
-    let out = Command::new("/usr/bin/osascript")
-        .env_clear()
-        .env("PATH", SAFE_PATH)
-        .env("LC_ALL", LOCALE)
-        .current_dir("/")
-        .args(APPLESCRIPT.iter().flat_map(|line| ["-e", line]))
-        .args([&command, prompt])
-        .stdin(Stdio::null())
-        .output()
+    let done = macauth::run(&command, prompt)
         .map_err(|e| MacUpdateError::RootStep(RootStepError::Start(e)))?;
-    let number = error_number(&String::from_utf8_lossy(&out.stderr));
-    rootstep::check(&out, number, number == Some(USER_CANCELED)).map_err(MacUpdateError::RootStep)
+    rootstep::check(&done.output, done.code, done.cancelled).map_err(MacUpdateError::RootStep)
 }
 
 fn check_location(
@@ -414,12 +397,6 @@ fn shell_command(
         expected.len,
         text(bundle)?,
     ))
-}
-
-/// osascript 的錯誤訊息以 `(編號)` 結尾；`do shell script` 的編號就是指令的結束碼。
-fn error_number(stderr: &str) -> Option<i32> {
-    let (_, tail) = stderr.trim_end().strip_suffix(')')?.rsplit_once('(')?;
-    tail.parse().ok()
 }
 
 #[cfg(test)]
@@ -1051,34 +1028,5 @@ mod tests {
         ] {
             assert!(bundle_of(Path::new(bad)).is_err(), "{bad}");
         }
-    }
-
-    #[test]
-    fn osascript_errors_are_told_apart() {
-        let n = |s: &str| error_number(s);
-        assert_eq!(
-            n("0:97: execution error: User canceled. (-128)\n"),
-            Some(USER_CANCELED)
-        );
-        assert_eq!(
-            n("0:97: execution error: rdswitch: checksum mismatch (65)\n"),
-            Some(rootstep::TAMPERED_EXIT)
-        );
-        assert_eq!(n("execution error (x)"), None);
-        assert_eq!(n(""), None);
-    }
-
-    /// AppleScript 語法正確（只編譯、不執行，不會跳出授權視窗）。
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn the_applescript_compiles() {
-        let s = Sandbox::new();
-        let out = Command::new("/usr/bin/osacompile")
-            .arg("-o")
-            .arg(s.path("t.scpt"))
-            .args(APPLESCRIPT.iter().flat_map(|line| ["-e", line]))
-            .output()
-            .unwrap();
-        assert!(out.status.success(), "{out:?}");
     }
 }

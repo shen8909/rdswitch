@@ -264,7 +264,7 @@ body:has(> #toast:not([hidden])) #groups { padding-bottom: 9rem; }
   position: fixed; left: 50%; bottom: 20px; transform: translateX(-50%); z-index: 30;
   width: max-content; max-width: min(560px, calc(100vw - 24px)); padding: 10px 18px; border-radius: 10px;
   background: var(--toast-bg); color: var(--toast-fg); box-shadow: var(--shadow); font-size: 14px;
-  max-height: 50vh; overflow: auto; overflow-wrap: anywhere;
+  max-height: 50vh; overflow: auto; overflow-wrap: anywhere; white-space: pre-line;
 }
 .toast.err { background: var(--toast-err-bg); color: var(--toast-err-fg); }
 
@@ -283,8 +283,49 @@ dialog h2 { font-size: 17px; margin: 0 0 4px; overflow-wrap: anywhere; }
 }
 .field input::placeholder, .field textarea::placeholder { color: var(--mute); opacity: 1; }
 .hint { font-size: 12px; color: var(--mute); margin: 10px 0 0; }
-.err { color: var(--danger); font-size: 13px; margin: 10px 0 0; overflow-wrap: anywhere; }
+.err { color: var(--danger); font-size: 13px; margin: 10px 0 0; overflow-wrap: anywhere; white-space: pre-line; }
 .dlg-actions { display: flex; justify-content: flex-end; flex-wrap: wrap; gap: 8px; margin-top: 18px; }
+
+/* ---- 伺服器切換服務（macOS）---- */
+/* scroll-padding：用鍵盤移動焦點時，不讓焦點停在底部固定區塊的後面 */
+dialog.wide { width: min(560px, calc(100vw - 24px)); scroll-padding-bottom: 9rem; }
+#pwl-title:focus { outline: none; } /* 只是讓螢幕閱讀器從標題開始讀，不是可操作的元件 */
+.pwl-status { margin: 0; color: var(--mute); }
+.note { margin: 10px 0 0; font-size: 13px; font-weight: 600; overflow-wrap: anywhere; }
+.about { margin-top: 10px; font-size: 13px; }
+.about summary { cursor: pointer; min-height: 44px; padding: 12px 0; font-size: 15px; font-weight: 600; }
+.about h3 { font-size: 13px; margin: 14px 0 4px; }
+.about summary + h3 { margin-top: 0; }
+.about ul { margin: 0; padding-left: 1.4em; }
+.about li + li { margin-top: 4px; }
+.check-group { min-width: 0; margin: 12px 0 0; padding: 0; border: 0; }
+.check-group legend { padding: 0; font-weight: 600; }
+.check-group .hint { margin-top: 2px; }
+.check-list { list-style: none; margin: 8px 0 0; padding: 0; background: var(--bg); border: 1px solid var(--line); border-radius: 12px; }
+.check-list li + li { border-top: 1px solid var(--line); }
+.check { display: flex; align-items: center; gap: 12px; min-height: 44px; padding: 8px 14px; }
+.check input { flex: none; width: 20px; height: 20px; margin: 0; accent-color: var(--acc); }
+.check-list .asked { background: var(--hover); border-radius: 11px; }
+.check-name { min-width: 0; font-weight: 600; overflow-wrap: anywhere; }
+.warn-badge { display: inline-block; background: var(--warn-bg); color: var(--warn-fg); border-color: var(--warn-line); }
+/* 與名稱對齊：核取方塊 20 + 間距 12 + 內距 14 */
+.check-fields { margin: 0; padding: 0 10px 10px 46px; font-size: 13px; color: var(--mute); overflow-wrap: anywhere; }
+.check-fields div { display: flex; flex-wrap: wrap; gap: 0 10px; padding: 2px 0; } /* 寬度不夠時，內容換到標籤下方 */
+.check-fields dt { flex: 0 0 7em; }
+.check-fields dd { flex: 1 1 12rem; min-width: 0; margin: 0; font-family: ui-monospace, "Cascadia Mono", Consolas, monospace; color: var(--fg); }
+.check-fields .changed { margin: 2px -8px; padding: 4px 8px; border-radius: 6px; background: var(--warn-bg); color: var(--warn-fg); }
+.check-fields .changed dd { color: inherit; font-weight: 600; }
+.was { display: block; font-weight: 400; }
+/* 清單很長時，結果與動作按鈕固定在對話框底部 */
+.stick {
+  position: sticky; bottom: -20px; margin: 18px -22px -20px; padding: 12px 22px 20px;
+  background: var(--card); border-top: 1px solid var(--line);
+}
+.stick > p { margin: 0 0 12px; max-height: 30vh; overflow: auto; }
+.stick > p:empty { margin: 0; }
+.stick .dlg-actions { margin-top: 0; }
+.stick .danger { margin-right: auto; }
+.btn.danger:enabled { color: var(--danger); }
 
 /* ---- 響應式 ---- */
 /* 窄視窗：狀態標籤掉到名稱下方，其餘欄位維持同一列 */
@@ -303,6 +344,7 @@ dialog h2 { font-size: 17px; margin: 0 0 4px; overflow-wrap: anywhere; }
   h1 { font-size: 15px; }
   .btn { padding: 5px 10px; }
   dialog { padding: 16px; }
+  .stick { bottom: -16px; margin: 16px -16px -16px; padding: 10px 16px 16px; }
   .dlg-actions .btn { flex: 1 1 auto; }
   .setting { padding: 10px 12px; gap: 10px; }
 }
