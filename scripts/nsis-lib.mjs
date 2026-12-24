@@ -64,7 +64,29 @@ export function checkInstallerScript(text) {
     problems.push("範本直接呼叫 RunMainBinary，不經過被取代的完成頁");
   }
 
-  return [...problems, ...checkWebview2(lines, page[0] ?? Infinity)];
+  return [...problems, ...checkClosing(lines, install, uninstall), ...checkWebview2(lines, page[0] ?? Infinity)];
+}
+
+// 掛鉤要先取得操作鎖，範本才可以強制關閉執行中的程式，否則會中斷別人的切換
+function checkClosing(lines, install, uninstall) {
+  const problems = [];
+  const closing = /^!insertmacro\s+CheckIfAppIsRunning\b|RmShutdown|KillProcess/;
+  const sections = [
+    ["Section Install", install ?? [], "!insertmacro NSIS_HOOK_PREINSTALL"],
+    ["Section Uninstall", uninstall ?? [], "!insertmacro NSIS_HOOK_PREUNINSTALL"],
+  ];
+  for (const [name, body, hook] of sections) {
+    const hooked = body.indexOf(hook);
+    const closes = body.findIndex((line) => closing.test(line));
+    if (hooked === -1 || closes === -1 || closes < hooked) {
+      problems.push(`${name} 必須先插入 ${hook.split(" ")[1]}，才以 CheckIfAppIsRunning 關閉執行中的程式`);
+    }
+  }
+  const known = sections.reduce((sum, [, body]) => sum + indexesOf(body, closing).length, 0);
+  if (indexesOf(lines, closing).length !== known) {
+    problems.push("範本在兩個區段以外關閉執行中的程式，不受操作鎖保護");
+  }
+  return problems;
 }
 
 // 掛鉤停用範本的 Section WebView2（以「自己的下一個區段」定位），改由受保護的位置安裝
@@ -91,6 +113,26 @@ function checkWebview2(lines, finishPage) {
     problems.push("範本在 Section WebView2 以外使用 $TEMP，要確認是否會以系統管理員權限執行其中的檔案");
   }
 
+  return problems;
+}
+
+const RELEASE = "!insertmacro RDSWITCH_RELEASE_LOCK";
+const closeMacro = (text) => block(statements(text), /^!macro\s+CheckIfAppIsRunning\b/, "!macroend") ?? [];
+
+/**
+ * 檢查 close-running-app.nsh 的覆寫：除了釋放操作鎖，內容要與範本的 utils.nsh 相同，
+ * 而且每次中止之前都已釋放。回傳問題清單。
+ */
+export function checkCloseMacro(override, template) {
+  const own = closeMacro(override);
+  const original = closeMacro(template);
+  const problems = [];
+  if (original.length === 0 || own.filter((line) => line !== RELEASE).join("\n") !== original.join("\n")) {
+    problems.push("範本的 CheckIfAppIsRunning 內容已改變，close-running-app.nsh 的覆寫要同步更新");
+  }
+  if (own.some((line, i) => /\bAbort\b/.test(line) && own[i - 1] !== RELEASE)) {
+    problems.push("close-running-app.nsh 有 Abort 之前沒有釋放操作鎖");
+  }
   return problems;
 }
 

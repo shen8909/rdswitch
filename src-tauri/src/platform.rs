@@ -188,11 +188,37 @@ pub fn hold_operation_lock() -> Result<OperationLock, String> {
         return Ok(None);
     }
     let strict = elevation().requires_strict_checks();
+    let (path, held) = lock_operations(strict, OTHERS_LIMIT);
+    operation_lock_result(held, &path, strict, |m| crate::logging::warn("platform", m))
+}
+
+/// 同 `hold_operation_lock`，但不等待：供可以延後的工作使用。其他行程正持有是正常情況，不留警告。
+pub fn try_operation_lock() -> Option<OperationLock> {
+    // 測試不可寫進真實的系統資料夾
+    if cfg!(test) {
+        return Some(None);
+    }
+    let strict = elevation().requires_strict_checks();
+    let (path, held) = lock_operations(strict, Duration::ZERO);
+    if matches!(held, Err(filelock::LockError::Busy)) {
+        return None;
+    }
+    operation_lock_result(held, &path, strict, |m| crate::logging::warn("platform", m)).ok()
+}
+
+/// 開啟並取得操作鎖，最多等 `limit`；路徑見 `open_operation_lock`。
+fn lock_operations(
+    strict: bool,
+    limit: Duration,
+) -> (
+    PathBuf,
+    Result<filelock::Held<filelock::FileLock>, filelock::LockError>,
+) {
     let (path, lock) = open_operation_lock(strict);
     let held = lock
         .map_err(filelock::LockError::from)
-        .and_then(|lock| filelock::hold(lock, OTHERS_LIMIT));
-    operation_lock_result(held, &path, strict, |m| crate::logging::warn("platform", m))
+        .and_then(|lock| filelock::hold(lock, limit));
+    (path, held)
 }
 
 /// 取得自己的設定檔（profile、最愛、語言）的鎖：同一個帳號可能同時有兩個工作階段，
@@ -216,6 +242,11 @@ pub fn hold_preferences_lock() -> OperationLock {
         .ok()
 }
 
+/// Windows 的鎖檔所在資料夾，位於 `<Windows>\Logs`。安裝與解除安裝程式也使用同一個鎖
+/// （windows/operation-lock.nsh），並在解除安裝後移除它。
+#[cfg(windows)]
+const OPERATION_LOCK_DIR: &str = "rdswitch-lock";
+
 /// 開啟操作鎖；路徑供錯誤訊息使用，是可以放心刪除重建的那一個。
 fn open_operation_lock(strict: bool) -> (PathBuf, std::io::Result<filelock::FileLock>) {
     if !strict {
@@ -225,8 +256,7 @@ fn open_operation_lock(strict: bool) -> (PathBuf, std::io::Result<filelock::File
     }
     #[cfg(windows)]
     {
-        // 解除安裝時由 windows/hooks.nsh 移除，路徑要一致
-        let dir = windows_dir().join("Logs").join("rdswitch-lock");
+        let dir = windows_dir().join("Logs").join(OPERATION_LOCK_DIR);
         let lock = filelock::open_shared(&dir);
         (dir, lock)
     }
@@ -249,7 +279,7 @@ pub fn operation_lock_error(path: &str, reason: &str) -> String {
     trf("err.operation_lock", &[("path", path), ("err", reason)])
 }
 
-/// 不能取得鎖時一定留下紀錄：操作在開始之前就被拒絕，不會有操作紀錄。
+/// 不能取得鎖時一定留下原因與位置；操作紀錄只記得到被拒絕，由呼叫端寫（見 `Gate::run`）。
 fn operation_lock_result<T>(
     lock: Result<T, filelock::LockError>,
     path: &std::path::Path,
@@ -1354,14 +1384,16 @@ fn foreign_command(status: Result<TaskStatus, String>) -> Option<String> {
     }
 }
 
+/// 工作定義檔的大小上限。本程式的只有數 KB；超過的部分不讀，避免異常的大檔耗盡記憶體。
+#[cfg(windows)]
+const MAX_TASK_BYTES: u64 = 1024 * 1024;
+
 /// 已登錄的工作定義；不存在時為 `Ok(None)`，存在但讀不到或格式不符時為 `Err`。
 /// 直接讀工作排程器儲存的檔案：`schtasks /Query /XML` 的輸出會轉成主控台字碼頁，
 /// 路徑中該字碼頁沒有的字元會遺失，無法正確比對。
 #[cfg(windows)]
 fn registered_task_xml() -> Result<Option<String>, String> {
     use std::io::Read;
-    /// 本程式的工作定義只有數 KB；超過上限的部分不讀，避免異常的大檔耗盡記憶體。
-    const MAX_TASK_BYTES: u64 = 1024 * 1024;
     let path = known_folder(&FOLDERID_SYSTEM)?
         .join("Tasks")
         .join(TASK_NAME);
@@ -1743,15 +1775,13 @@ pub fn install_app_update(archive: &[u8], download_page: &str) -> Result<(), Str
     })
 }
 
-/// 安裝與清除不可同時進行（清除會刪掉剛寫好、還沒啟動的安裝檔）。
-#[cfg(windows)]
-static UPDATE_STAGING: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
 /// 啟動已驗證簽章的更新安裝檔。成功後呼叫端必須立刻結束本程式，安裝程式才能替換檔案。
+///
+/// 安裝檔的位置全機共用：這裡與 `clean_update_staging` 都要在持有操作鎖時呼叫
+/// （`gate::OPERATIONS`），否則清除會刪掉另一個工作階段剛寫好、還沒啟動的安裝檔。
 #[cfg(windows)]
 pub fn launch_update_installer(installer: &[u8], start_minimized: bool) -> Result<(), String> {
     use winupdate::{installer_command, temp_inside, Location, OriginalTemp, Stage, StageError};
-    let _guard = UPDATE_STAGING.lock().unwrap_or_else(|e| e.into_inner());
     let original_temp = OriginalTemp::read(&|name| env::var_os(name))
         .map_err(|name| trf("err.update_invalid_temp", &[("name", name)]))?;
     let unsafe_staging =
@@ -1777,10 +1807,9 @@ pub fn launch_update_installer(installer: &[u8], start_minimized: bool) -> Resul
 }
 
 /// 移除上次更新留下的安裝檔。安裝程式重新啟動本程式時可能還沒結束，刪不掉就留待下次；
-/// 本程式的 TEMP、TMP 若仍在裡面（安裝掛鉤沒有還原），也留待下次。
+/// 本程式的 TEMP、TMP 若仍在裡面（安裝掛鉤沒有還原），也留待下次。要在持有操作鎖時呼叫。
 #[cfg(windows)]
 pub fn clean_update_staging() -> Result<(), String> {
-    let _guard = UPDATE_STAGING.lock().unwrap_or_else(|e| e.into_inner());
     let program_files = known_folder(&FOLDERID_PROGRAM_FILES)?;
     // 沒有東西可清就不檢查位置：否則位置不符合要求時每次都失敗，會被當成安裝程式還在執行
     if !winupdate::has_leftovers(&program_files).map_err(|e| e.to_string())? {
@@ -1804,6 +1833,27 @@ mod autostart_tests {
     fn current_account_is_domain_backslash_user() {
         let a = current_account().unwrap();
         assert!(crate::autostart::validate_account(&a).is_some(), "{a}");
+    }
+
+    /// 安裝程式與本程式要鎖到同一個檔案。
+    #[test]
+    fn the_installer_uses_the_same_lock() {
+        let lock = include_str!("../windows/operation-lock.nsh");
+        let dir = format!(r#"!define RDSWITCH_LOCK_DIR "$WINDIR\Logs\{OPERATION_LOCK_DIR}""#);
+        assert!(lock.contains(&dir));
+        let name = format!(
+            r#"!define RDSWITCH_LOCK_NAME "{}""#,
+            filelock::OPERATION_LOCK
+        );
+        assert!(lock.contains(&name));
+    }
+
+    #[test]
+    fn the_uninstaller_removes_the_same_task() {
+        let task = include_str!("../windows/autostart-task.nsh");
+        assert!(task.contains(&format!(r#"!define RDSWITCH_TASK_NAME "{TASK_NAME}""#)));
+        let limit = format!("!define RDSWITCH_MAX_TASK_BYTES {MAX_TASK_BYTES}\n");
+        assert!(task.replace("\r\n", "\n").contains(&limit));
     }
 
     #[test]
