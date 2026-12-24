@@ -28,6 +28,9 @@
     "active": true,
     "targets": ["nsis", "dmg", "app", "deb", "rpm", "appimage"],
     "windows": {
+      "webviewInstallMode": {
+        "type": "embedBootstrapper"
+      },
       "nsis": {
         "installMode": "perMachine",
         "installerHooks": "./windows/hooks.nsh"
