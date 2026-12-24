@@ -118,7 +118,7 @@ Windows 上切換免安裝／無服務的 RustDesk 時，本程式會以**桌面
 
 - 沒有遙測、分析或帳號。
 - Profile（含公鑰）以純文字存放在程式的資料夾（macOS／Linux 的檔案權限為 `0600`），不會離開你的電腦。
-- 唯一的網路流量：對*你設定的伺服器*做 TCP／UDP 狀態檢查，以及——若已設定更新——向發佈來源檢查更新。
+- 本程式唯一的網路流量：對*你設定的伺服器*做 TCP／UDP 狀態檢查，以及——若已設定更新——向發佈來源檢查與下載更新。Windows 上若需要安裝或更新 WebView2，安裝程式另外會連到微軟。
 
 ## macOS 伺服器切換服務
 
@@ -231,7 +231,7 @@ RDS_E2E_PROFILE=<已存在的 profile 名稱> cargo test --manifest-path src-tau
 5. 執行 `src-tauri/target/release/bundle/nsis/` 裡的安裝檔（會覆蓋已安裝的 rdswitch；profile 會保留）。啟動幾秒後，橫幅應顯示 `0.3.0-rc.1`。按「立即更新」，確認程式重新啟動、版本號已更新、profile 仍在。
 6. 更新後的預發行版會改回使用正式的更新清單，正式版 `0.3.0` 發佈後會自動收到。測完用 `git worktree remove ../rdswitch-old` 移除測試資料夾。
 
-Linux 與 macOS 的步驟見 [docs/release-checklist.md](docs/release-checklist.md) 第 5、6 節。
+Linux 與 macOS 的步驟見 [docs/release-checklist.md](docs/release-checklist.md) 第 16、17 節。
 
 **簽章測試。** `src-tauri/tests/updater_e2e.rs` 會讓真正的更新外掛對著本機的假發佈來源運作，全程不安裝任何東西。它檢查：真實的更新能下載並逐位元組驗證通過；檔案被竄改、金鑰不符、假造較高的版本號都會被拒絕；以及 `requireSignedVersion` 防的是什麼。一般的 `cargo test`（含 CI）就會用記憶體中臨時產生的金鑰執行。要改用真實簽章過的安裝檔，請一起設定下列三個環境變數：
 
@@ -255,7 +255,19 @@ src/                  前端（純 HTML/CSS/JS，無打包器）：頂部工具�
   passwordless.js     macOS 伺服器切換服務的對話框（渲染與事件）
 src-tauri/src/
   platform.rs         平台適配層：路徑、權限、RustDesk 路徑與服務偵測、--option、
-                      開機啟動、系統語言（唯一判斷作業系統的地方）
+  platform/           開機啟動、系統語言、檔案信任檢查與更新安裝（各作業系統的實作）
+  switch.rs           切換一組選項：記下原值、寫入、讀回驗證、失敗還原
+  elevate.rs          Linux 提權指令的組裝與結果解析
+  trust.rs            要交給 root 執行的程式是否可信
+  account.rs          登入帳號與執行帳號不同時要停用的功能
+  autostart.rs        Windows 開機排程的安全檢查
+  gate.rs             變更設定的操作一次只進行一個
+  updater.rs          應用程式內更新（紀錄在 updater/）
+  logging.rs          應用程式日誌與操作紀錄（實作在 logging/）
+  backup.rs           RustDesk 設定備份與清理
+  atomicfile.rs       原子寫入
+  validate.rs         欄位格式驗證
+  cache.rs            短時間內共用查詢結果
   tomledit.rs         只改 RustDesk2.toml 的 [options]，其餘內容原樣保留
   parse.rs            「貼上設定文字」的解析（設定字串 / JSON / 標籤文字）
   probe.rs            伺服器狀態：TCP 連線 + UDP 協定探測（名稱解析有逾時保護）
