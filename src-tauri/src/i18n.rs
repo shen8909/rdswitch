@@ -116,6 +116,8 @@ const TABLE: &[(&str, [&str; 4])] = &[
     ("tray.default_item", ["{name}（官方預設）", "{name} (RustDesk default)", "{name}（官方默认）", "{name}（公式デフォルト）"]),
     ("tray.official", ["官方預設", "RustDesk default", "官方默认", "公式デフォルト"]),
     ("tray.custom", ["自訂設定", "Custom settings", "自定义设置", "カスタム設定"]),
+    ("tray.unknown", ["無法得知", "Unknown", "无法得知", "不明"]),
+    ("tray.switch_blocked", ["切換已停用，原因請見主視窗", "Switching is turned off (see the main window)", "切换已停用，原因请见主窗口", "切り替えは無効です（理由はウィンドウに表示）"]),
     ("tray.more", ["其他", "More", "其他", "その他"]),
     ("tray.autostart", ["開機自動啟動", "Start at login", "开机自动启动", "ログイン時に起動"]),
     ("autostart.unknown_command", ["（無法讀取排程的內容）", "(the task could not be read)", "（无法读取计划任务的内容）", "（タスクの内容を読み取れません）"]),
@@ -287,6 +289,24 @@ const TABLE: &[(&str, [&str; 4])] = &[
             "RustDesk is installed as a system service. Switching servers requires administrator/root privileges; please restart this app elevated.",
             "RustDesk 已安装为系统服务，切换服务器需要管理员/root 权限，请以提升权限重新启动本程序",
             "RustDesk はシステムサービスとしてインストールされています。サーバーの切り替えには管理者/root 権限が必要です。権限を昇格してこのアプリを再起動してください",
+        ],
+    ),
+    (
+        "err.service_stopped",
+        [
+            "RustDesk 已安裝為系統服務，但服務目前沒有執行，這時切換不會生效。請先啟動 RustDesk 服務再試一次（Windows：在「服務」中啟動 RustDesk Service；Linux：執行 sudo systemctl start rustdesk）",
+            "RustDesk is installed as a system service, but the service is not running, so switching would have no effect. Start the RustDesk service and try again (Windows: start “RustDesk Service” in the Services app; Linux: run sudo systemctl start rustdesk).",
+            "RustDesk 已安装为系统服务，但服务当前没有运行，此时切换不会生效。请先启动 RustDesk 服务再试一次（Windows：在“服务”中启动 RustDesk Service；Linux：运行 sudo systemctl start rustdesk）",
+            "RustDesk はシステムサービスとしてインストールされていますが、サービスが実行されていないため、切り替えても反映されません。RustDesk サービスを開始してから再度お試しください（Windows：「サービス」で RustDesk Service を開始、Linux：sudo systemctl start rustdesk を実行）",
+        ],
+    ),
+    (
+        "err.service_unknown",
+        [
+            "無法確認 RustDesk 的系統服務是否正在執行，因此無法切換：{err}。請確認 RustDesk 服務已啟動再試一次（Windows：「服務」中的 RustDesk Service；Linux：systemctl status rustdesk）",
+            "Could not confirm that the RustDesk system service is running, so the server cannot be switched: {err}. Make sure the RustDesk service is started and try again (Windows: “RustDesk Service” in the Services app; Linux: systemctl status rustdesk).",
+            "无法确认 RustDesk 的系统服务是否正在运行，因此无法切换：{err}。请确认 RustDesk 服务已启动再试一次（Windows：“服务”中的 RustDesk Service；Linux：systemctl status rustdesk）",
+            "RustDesk のシステムサービスが実行中かどうかを確認できないため、切り替えできません：{err}。RustDesk サービスが開始されていることを確認してから再度お試しください（Windows：「サービス」の RustDesk Service、Linux：systemctl status rustdesk）",
         ],
     ),
     (
@@ -478,6 +498,61 @@ const TABLE: &[(&str, [&str; 4])] = &[
         "err.option_failed",
         ["rustdesk --option {key} 失敗（{status}）", "rustdesk --option {key} failed ({status})", "rustdesk --option {key} 失败（{status}）", "rustdesk --option {key} が失敗しました（{status}）"],
     ),
+    // 以下兩個是 {reason} 的內容，接在後面四個訊息的開頭，因此結尾不加標點
+    (
+        "account.other",
+        [
+            "登入 Windows 的帳號與執行 rdswitch 的系統管理員帳號不同",
+            "The account signed in to Windows is not the administrator account running rdswitch",
+            "登录 Windows 的账户与运行 rdswitch 的管理员账户不同",
+            "Windows にサインインしているアカウントと、rdswitch を実行している管理者アカウントが異なります",
+        ],
+    ),
+    (
+        "account.unknown",
+        [
+            "無法確認登入 Windows 的帳號與執行 rdswitch 的帳號是否相同",
+            "It could not be confirmed that rdswitch is running under the account signed in to Windows",
+            "无法确认登录 Windows 的账户与运行 rdswitch 的账户是否相同",
+            "Windows にサインインしているアカウントと、rdswitch を実行しているアカウントが同じかどうかを確認できません",
+        ],
+    ),
+    (
+        "warn.account_switch",
+        [
+            "{reason}。為避免改到另一個帳號的設定，已停用切換伺服器與「開機自動啟動」。請直接在 RustDesk 的設定中修改伺服器，或將 RustDesk 安裝為系統服務後再用本程式切換。",
+            "{reason}. To avoid changing another account's settings, switching servers and “Start at login” are turned off. Change the server in RustDesk's own settings, or install RustDesk as a system service and then switch with this app.",
+            "{reason}。为避免改到另一个账户的设置，已停用切换服务器与“开机自动启动”。请直接在 RustDesk 的设置中修改服务器，或将 RustDesk 安装为系统服务后再用本程序切换。",
+            "{reason}。別のアカウントの設定を変更しないように、サーバーの切り替えと「ログイン時に起動」を無効にしました。RustDesk の設定でサーバーを直接変更するか、RustDesk をシステムサービスとしてインストールしてから、このアプリで切り替えてください。",
+        ],
+    ),
+    (
+        "warn.account_autostart",
+        [
+            "{reason}。已停用「開機自動啟動」，以免排程綁定到另一個帳號。切換伺服器不受影響。",
+            "{reason}. “Start at login” is turned off so that the startup task is not tied to another account. Switching servers is not affected.",
+            "{reason}。已停用“开机自动启动”，以免计划任务绑定到另一个账户。切换服务器不受影响。",
+            "{reason}。スタートアップタスクが別のアカウントに関連付けられないように、「ログイン時に起動」を無効にしました。サーバーの切り替えには影響しません。",
+        ],
+    ),
+    (
+        "err.account_switch",
+        [
+            "{reason}，已取消切換，沒有變更任何設定。請直接在 RustDesk 的設定中修改伺服器，或將 RustDesk 安裝為系統服務後再切換",
+            "{reason}, so the switch was cancelled and nothing was changed. Change the server in RustDesk's own settings, or install RustDesk as a system service and try again.",
+            "{reason}，已取消切换，没有更改任何设置。请直接在 RustDesk 的设置中修改服务器，或将 RustDesk 安装为系统服务后再切换",
+            "{reason}。切り替えを中止し、設定は変更していません。RustDesk の設定でサーバーを直接変更するか、RustDesk をシステムサービスとしてインストールしてから再度お試しください",
+        ],
+    ),
+    (
+        "err.account_autostart",
+        [
+            "{reason}，沒有建立開機排程，以免它綁定到另一個帳號",
+            "{reason}, so the startup task was not created; it could be tied to another account.",
+            "{reason}，没有创建开机计划任务，以免它绑定到另一个账户",
+            "{reason}。別のアカウントに関連付けられないように、スタートアップタスクは作成しませんでした",
+        ],
+    ),
     (
         "err.autostart_no_user",
         [
@@ -625,6 +700,14 @@ mod tests {
             "err.unelevated_failed",
             "err.untrusted_exe",
             "err.unprotected_exe",
+            "account.other",
+            "account.unknown",
+            "warn.account_switch",
+            "warn.account_autostart",
+            "err.account_switch",
+            "err.account_autostart",
+            "tray.switch_blocked",
+            "tray.unknown",
             "err.elevate_timeout",
             "err.elevate_unknown",
             "err.update_auth_timeout",
