@@ -1,6 +1,6 @@
 //! 呼叫者輸入的解析：參數、stdin、呼叫者 uid。全部不可信，只接受白名單格式。
 //!
-//! 不變條件：沒有任何參數就只能是「切換」。sudoers 規則只允許不帶參數的呼叫，所以免密碼的
+//! 不變條件：沒有任何參數就只能是「切換」。sudoers 規則只允許不帶參數的呼叫，所以不詢問密碼的
 //! 路徑到不了其他指令；其他指令也不可以改由 stdin 或環境變數觸發。
 
 use super::fault::{Code, Fault};
@@ -46,9 +46,9 @@ impl fmt::Display for Uid {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Command {
-    /// 唯一不帶參數的指令，也是唯一能免密碼執行的指令。
+    /// 唯一不帶參數的指令，也是唯一不詢問密碼就能執行的指令。
     Switch,
-    /// 安裝小工具，並核准這位使用者免密碼切換。
+    /// 安裝小工具，並允許這位使用者切換而不詢問密碼。
     Install(Uid),
     /// 把 stdin 的伺服器設定加入核准清單。
     Approve,
@@ -156,7 +156,7 @@ mod tests {
         }
     }
 
-    /// 免密碼規則只涵蓋「不帶參數」，所以沒有參數時只能是切換，其他指令都必須帶參數。
+    /// sudoers 規則只涵蓋「不帶參數」，所以沒有參數時只能是切換，其他指令都必須帶參數。
     #[test]
     fn only_switch_is_reachable_without_arguments() {
         assert_eq!(parse_args(&[]).unwrap(), Command::Switch);

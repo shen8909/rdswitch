@@ -29,7 +29,7 @@ The `.sig` files are update signatures used by the in-app updater; you do not ne
 - **Languages**: English, 繁體中文, 简体中文, 日本語 — follows the system language by default and can be changed in Settings. Adding another language is a matter of adding one dictionary per side (see [Architecture](#architecture)).
 - **Responsive layout** and a light/dark theme that follows the system.
 - **Start at login** (optional).
-- **Password-free switching on macOS** (optional) when RustDesk is installed as a system service, see [below](#password-free-switching-on-macos).
+- **Server switching service on macOS** (optional) when RustDesk is installed as a system service, see [below](#server-switching-service-on-macos).
 - **In-app updates** (optional, see [Updates](#updates)).
 
 Tray menu (right-click; left-click opens the window):
@@ -53,7 +53,7 @@ If RustDesk is installed as a **system service**, the running service keeps its 
 
 | RustDesk installation | What the app does | Privileges |
 |---|---|---|
-| Installed as a system service | Calls `rustdesk --option <key> <value>` so the running service is notified, then reads the value back to verify | Administrator / root. Windows: the app is launched as administrator. Linux: a system password dialog (`pkexec`) appears at switch time, once per switch. **macOS: works differently**, see [Password-free switching on macOS](#password-free-switching-on-macos) |
+| Installed as a system service | Calls `rustdesk --option <key> <value>` so the running service is notified, then reads the value back to verify | Administrator / root. Windows: the app is launched as administrator. Linux: a system password dialog (`pkexec`) appears at switch time, once per switch. **macOS: works differently**, see [Server switching service on macOS](#server-switching-service-on-macos) |
 | Portable / no service | Closes the RustDesk GUI → backs up → atomically rewrites `RustDesk2.toml` → restarts the GUI | Normal user |
 
 When RustDesk is installed as a system service, the service must be **running**. If it is stopped, `rustdesk --option` does not fail: it writes to the settings of whoever runs it and reads the same value back, so the switch would look successful without reaching the service. The app therefore checks the service first and refuses to switch, without changing anything, when it is not running or its state cannot be determined; the window then shows the current server as unknown. Start the service and try again (Windows: "RustDesk Service" in the Services app; Linux: `sudo systemctl start rustdesk`). On Linux the check is repeated after you enter the password, before every write.
@@ -120,7 +120,7 @@ The app can check for a newer version and install it in place — no need to dow
 - Profiles (including public keys) are stored in plain text in the app data folder (permissions `0600` on macOS/Linux). They never leave your computer.
 - The only network traffic is: the TCP/UDP status probes to *the servers you configured*, and — if the updater is configured — the update check against the release feed.
 
-## Password-free switching on macOS
+## Server switching service on macOS
 
 Only for macOS, only when RustDesk is installed as a system service, and off by default. Turn it on in *Settings → Password-free switching*. The design and its trade-offs are in [ADR 0001](docs/adr/0001-macos-passwordless-helper.md) (in Chinese).
 
@@ -249,8 +249,8 @@ cargo test --manifest-path src-tauri/Cargo.toml --test updater_e2e -- --nocaptur
 ```
 src/                  Front end (plain HTML/CSS/JS, no bundler): top bar + status bar + list
   i18n.js             Front-end dictionaries (UI text)
-  passwordless-vm.js  macOS password-free switching: view model (state and actions)
-  passwordless.js     macOS password-free switching: dialog (rendering and events)
+  passwordless-vm.js  macOS server switching service: view model (state and actions)
+  passwordless.js     macOS server switching service: dialog (rendering and events)
 src-tauri/src/
   platform.rs         Platform adapter: paths, privileges, RustDesk lookup & service detection,
                       --option, start-at-login, system language (the only place that checks the OS)
@@ -259,8 +259,8 @@ src-tauri/src/
   probe.rs            Server status: TCP connect + UDP protocol probe (DNS lookups are time-boxed)
   profiles.rs         Profiles and favorites: storage, Default protection, applying a profile
   i18n.rs             Back-end dictionaries (tray menu, error messages)
-  settings.rs         User settings (language, password-free switching)
-  passwordless/       macOS password-free switching: installing, approving and calling the helper
+  settings.rs         User settings (language, server switching service)
+  passwordless/       macOS server switching service: installing, approving and calling the helper
   machelper/          Core of the macOS root helper (also compiled into the helper itself)
   lib.rs              Tray menu, Tauri commands, single instance, close-to-tray
 src-tauri/helper/                  Entry point of the macOS root helper (bundled only on macOS)

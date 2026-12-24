@@ -286,7 +286,7 @@ dialog h2 { font-size: 17px; margin: 0 0 4px; overflow-wrap: anywhere; }
 .err { color: var(--danger); font-size: 13px; margin: 10px 0 0; overflow-wrap: anywhere; white-space: pre-line; }
 .dlg-actions { display: flex; justify-content: flex-end; flex-wrap: wrap; gap: 8px; margin-top: 18px; }
 
-/* ---- 免密碼切換（macOS）---- */
+/* ---- 伺服器切換服務（macOS）---- */
 /* scroll-padding：用鍵盤移動焦點時，不讓焦點停在底部固定區塊的後面 */
 dialog.wide { width: min(560px, calc(100vw - 24px)); scroll-padding-bottom: 9rem; }
 #pwl-title:focus { outline: none; } /* 只是讓螢幕閱讀器從標題開始讀，不是可操作的元件 */

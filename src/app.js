@@ -537,7 +537,7 @@ $("lang").addEventListener("change", async (e) => {
   load(); // 取得新的有效語言並重新套用整個畫面
 });
 
-// ---------- 免密碼切換（macOS）----------
+// ---------- 伺服器切換服務（macOS）----------
 const passwordless = createPasswordlessView(
   {
     view: () => invoke("get_passwordless"),

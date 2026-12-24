@@ -16,7 +16,7 @@ mod logging;
 #[allow(dead_code)]
 mod machelper;
 mod parse;
-// 免密碼切換的介面端。除了 `system` 都不分平台，實際只有 macOS 能使用
+// macOS 伺服器切換服務的介面端。除了 `system` 都不分平台，實際只有 macOS 能使用
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod passwordless;
 mod platform;
@@ -534,9 +534,9 @@ struct State {
     elevated: bool,
     /// RustDesk 已安裝為系統服務：切換需要系統管理員/root，且目前無法取得（請以提升權限重新啟動）。
     needs_admin: bool,
-    /// RustDesk 已安裝為系統服務，但這個平台不支援切換（macOS）；提升權限也無效，要先設定免密碼切換。
+    /// RustDesk 已安裝為系統服務，但這個平台不支援切換（macOS）；提升權限也無效，要先安裝伺服器切換服務。
     service_unsupported: bool,
-    /// macOS 的免密碼切換已開啟而且可以使用。
+    /// macOS 的伺服器切換服務已開啟而且可以使用。
     passwordless: bool,
     /// 執行本程式的帳號不是（或無法確認是）登入者時，已翻譯的說明；前端據此顯示警告。
     account_warning: Option<String>,

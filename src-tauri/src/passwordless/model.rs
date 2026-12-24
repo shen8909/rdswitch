@@ -1,4 +1,4 @@
-//! 免密碼切換的狀態與核准清單的檢視（純函式）。
+//! 伺服器切換服務的狀態與核准清單的檢視（純函式）。
 
 use crate::machelper::approved::ApprovedList;
 use crate::machelper::fault::Code;
@@ -26,7 +26,7 @@ pub enum Helper {
     Absent,
     /// 存在，而且只有 root 能更改。
     Protected,
-    /// 存在，但一般使用者可能可以更改，或無法確認。免密碼規則還在時，等於任何人都能取得 root，
+    /// 存在，但一般使用者可能可以更改，或無法確認。sudoers 規則還在時，等於任何人都能取得 root，
     /// 所以不可當成可以使用。
     Unsafe,
 }
@@ -116,7 +116,7 @@ fn similar(server: &Server, approved: &[Server]) -> Option<Fields> {
 }
 
 /// 已儲存的伺服器（內容相同的合併成一列），後面接著已核准但沒有對應 profile 的項目：
-/// 那些仍然可以免密碼切換，所以一定要列出來讓使用者能取消。
+/// 那些仍然可以切換，所以一定要列出來讓使用者能取消。
 pub fn entries(profiles: &[Profile], approved: Option<&ApprovedList>) -> Vec<Entry> {
     let official = Server::official_default();
     let approved = approved.map(ApprovedList::servers).unwrap_or_default();

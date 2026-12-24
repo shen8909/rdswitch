@@ -1,9 +1,9 @@
 //! 需要管理員授權的操作：安裝、核准、移除、解除安裝。
 //!
-//! 這些指令都帶參數，免密碼規則（只允許不帶參數）到不了這裡。
+//! 這些指令都帶參數，sudoers 規則（只允許不帶參數）到不了這裡。
 //!
 //! 順序：安裝時 sudoers 規則最後才寫入，解除安裝時最先刪除。中途失敗最多留下沒有人能
-//! 免密碼執行的檔案，不會出現「規則存在、但小工具或清單還沒準備好」的狀態。
+//! 不詢問密碼就能執行的檔案，不會出現「規則存在、但小工具或清單還沒準備好」的狀態。
 
 use super::approved::{self, ApprovedList};
 use super::fault::{Code, Fault};
@@ -35,7 +35,7 @@ pub enum ListOutcome {
     Reset,
 }
 
-/// 免密碼規則。結尾的 `""` 代表不可帶任何參數；`#<uid>` 直接指定使用者，不受改名影響；
+/// sudoers 規則。結尾的 `""` 代表不可帶任何參數；`#<uid>` 直接指定使用者，不受改名影響；
 /// `NOSETENV` 讓呼叫者即使在其他設定放寬時也不能指定環境變數。
 pub fn sudoers_rule(uid: Uid) -> String {
     format!(
@@ -52,7 +52,7 @@ pub struct Admin<'a> {
 }
 
 impl Admin<'_> {
-    /// 安裝或升級，並允許 `uid` 免密碼切換。
+    /// 安裝或升級，並允許 `uid` 切換而不詢問密碼。
     pub fn install(&self, uid: Uid) -> Result<ListOutcome, Fault> {
         let step = |what| Fault::io(Code::InstallFailed, what);
         let helper = self
@@ -141,7 +141,7 @@ impl Admin<'_> {
                 .map_err(|e| failed(paths::SUDOERS, e))
         };
         // 不等鎖就先刪規則：否則呼叫者只要不斷切換，就能一直佔住鎖而無法解除安裝。
-        // 刪不掉就什麼都不動：免密碼規則還在時，它指向的路徑不可空出來。
+        // 刪不掉就什麼都不動：sudoers 規則還在時，它指向的路徑不可空出來。
         revoke()?;
 
         let mut first = None;

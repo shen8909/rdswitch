@@ -29,7 +29,7 @@
 - **多國語言**：English、繁體中文、简体中文、日本語；預設跟隨系統語言，可在設定中更改。新增語言只需在兩邊各補一份字典（見[架構](#架構)）。
 - **響應式版面**，亮色／暗色主題跟隨系統。
 - **開機自動啟動**（選用）。
-- **macOS 免密碼切換**（選用）：RustDesk 安裝為系統服務時使用，見[下方說明](#macos-免密碼切換)。
+- **macOS 伺服器切換服務**（選用）：RustDesk 安裝為系統服務時使用，見[下方說明](#macos-伺服器切換服務)。
 - **應用程式內更新**（選用，見[更新](#更新)）。
 
 系統匣選單（右鍵開選單；左鍵開主視窗）：
@@ -53,7 +53,7 @@ RustDesk 若已安裝為**系統服務**，執行中的服務行程把設定放�
 
 | RustDesk 安裝型態 | 做法 | 需要權限 |
 |---|---|---|
-| 已安裝為系統服務 | 以 `rustdesk --option <key> <value>` 通知執行中的服務，並讀回驗證 | 系統管理員／root。Windows：以管理員身分啟動本程式。Linux：切換時跳出系統密碼視窗（`pkexec`），每次切換只問一次。**macOS：作法不同**，見 [macOS 免密碼切換](#macos-免密碼切換) |
+| 已安裝為系統服務 | 以 `rustdesk --option <key> <value>` 通知執行中的服務，並讀回驗證 | 系統管理員／root。Windows：以管理員身分啟動本程式。Linux：切換時跳出系統密碼視窗（`pkexec`），每次切換只問一次。**macOS：作法不同**，見 [macOS 伺服器切換服務](#macos-伺服器切換服務) |
 | 免安裝／無服務 | 關閉 GUI → 備份 → 原子寫入 `RustDesk2.toml` → 重啟 GUI | 一般使用者 |
 
 RustDesk 安裝為系統服務時，服務必須**正在執行**才能切換。服務停止時 `rustdesk --option` 不會失敗，而是寫進執行者自己的設定，再從同一處讀回相同的值，看起來成功，服務卻沒有收到。因此本程式會先確認服務的狀態，沒有執行或無法確認時拒絕切換，不做任何變更，主視窗的目前伺服器會顯示「無法得知」。請啟動服務後再試一次（Windows：「服務」中的 RustDesk Service；Linux：`sudo systemctl start rustdesk`）。Linux 在輸入密碼之後，每次寫入前還會再確認一次。
@@ -120,7 +120,7 @@ Windows 上切換免安裝／無服務的 RustDesk 時，本程式會以**桌面
 - Profile（含公鑰）以純文字存放在程式的資料夾（macOS／Linux 的檔案權限為 `0600`），不會離開你的電腦。
 - 唯一的網路流量：對*你設定的伺服器*做 TCP／UDP 狀態檢查，以及——若已設定更新——向發佈來源檢查更新。
 
-## macOS 免密碼切換
+## macOS 伺服器切換服務
 
 只用於 macOS，而且 RustDesk 安裝為系統服務時才需要；預設關閉，在「設定 → 免密碼切換」開啟。設計與取捨見 [ADR 0001](docs/adr/0001-macos-passwordless-helper.md)。
 
@@ -249,8 +249,8 @@ cargo test --manifest-path src-tauri/Cargo.toml --test updater_e2e -- --nocaptur
 ```
 src/                  前端（純 HTML/CSS/JS，無打包器）：頂部工具列 + 狀態列 + 清單
   i18n.js             前端字典（介面文字）
-  passwordless-vm.js  macOS 免密碼切換的 ViewModel（狀態與動作）
-  passwordless.js     macOS 免密碼切換的對話框（渲染與事件）
+  passwordless-vm.js  macOS 伺服器切換服務的 ViewModel（狀態與動作）
+  passwordless.js     macOS 伺服器切換服務的對話框（渲染與事件）
 src-tauri/src/
   platform.rs         平台適配層：路徑、權限、RustDesk 路徑與服務偵測、--option、
                       開機啟動、系統語言（唯一判斷作業系統的地方）
@@ -259,8 +259,8 @@ src-tauri/src/
   probe.rs            伺服器狀態：TCP 連線 + UDP 協定探測（名稱解析有逾時保護）
   profiles.rs         profile 與最愛：儲存、Default 保護、套用
   i18n.rs             後端字典（系統匣選單、錯誤訊息）
-  settings.rs         使用者設定（語言、免密碼切換）
-  passwordless/       macOS 免密碼切換：安裝、核准與呼叫小工具
+  settings.rs         使用者設定（語言、伺服器切換服務）
+  passwordless/       macOS 伺服器切換服務：安裝、核准與呼叫小工具
   machelper/          macOS root 小工具的核心（也編譯進小工具本身）
   lib.rs              系統匣選單、Tauri 命令、單一執行個體、關閉視窗縮到系統匣
 src-tauri/helper/                  macOS root 小工具的進入點（只有 macOS 會打包）

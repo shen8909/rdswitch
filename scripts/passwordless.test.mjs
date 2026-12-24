@@ -1,4 +1,4 @@
-// 免密碼切換（macOS）的前端測試（不引入任何相依）。
+// 伺服器切換服務（macOS）的前端測試（不引入任何相依）。
 //
 //   node --test scripts/passwordless.test.mjs
 //

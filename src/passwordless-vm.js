@@ -1,4 +1,4 @@
-// 免密碼切換（macOS）的 ViewModel：狀態、衍生資料與動作。
+// 伺服器切換服務（macOS）的 ViewModel：狀態、衍生資料與動作。
 // 不碰 DOM，也沒有顯示文字；畫面（passwordless.js）依這裡的代號查翻譯。
 //
 //   api：後端命令 { view, install, uninstall, change, enable }，都回傳 Promise

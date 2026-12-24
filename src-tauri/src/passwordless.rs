@@ -1,4 +1,4 @@
-//! macOS 免密碼切換的介面端：安裝與管理 root 小工具，以及切換時呼叫它（docs/adr/0001）。
+//! macOS 伺服器切換服務的介面端：安裝與管理 root 小工具，以及切換時呼叫它（docs/adr/0001）。
 //!
 //! 這裡的程式都以一般使用者身分執行，不可信也不需要被信任：能不能切換由 root 小工具依它自己的
 //! 核准清單決定，這裡的檢查只是為了先說明原因、少問一次密碼。
@@ -58,7 +58,7 @@ fn with_system<T>(_: impl FnOnce(&Passwordless) -> Result<T, String>) -> Result<
     Err(crate::i18n::tr("helper.unsupported"))
 }
 
-/// 使用者是否開啟了免密碼切換（不代表小工具可以使用，見 `ready`）。
+/// 使用者是否開啟了伺服器切換服務（不代表小工具可以使用，見 `ready`）。
 pub fn enabled() -> bool {
     cfg!(target_os = "macos") && SavedPreference.enabled()
 }

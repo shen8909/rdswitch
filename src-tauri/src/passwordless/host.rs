@@ -53,7 +53,7 @@ pub enum AdminError {
 
 /// 請 root 小工具做事。
 pub trait Privileged {
-    /// 免密碼切換到核准清單內的伺服器。結束碼不可靠（sudo 本身失敗也是 1），以輸出為準。
+    /// 切換到核准清單內的伺服器，不詢問密碼。結束碼不可靠（sudo 本身失敗也是 1），以輸出為準。
     fn switch(&self, id: &ServerId) -> Result<Ran, SwitchError>;
     /// 要求一次管理員授權，依序執行 `operations`；某一項失敗就不再繼續。
     /// 回傳每一項的輸出，各占一行。`helper` 是要由 root 先安置並核對的小工具；
@@ -66,8 +66,9 @@ pub trait Privileged {
     ) -> Result<String, AdminError>;
 }
 
-/// 「使用免密碼切換」的開關。
+/// 使用者的選擇。
 pub trait Preference {
+    /// 是否使用伺服器切換服務。
     fn enabled(&self) -> bool;
     fn set_enabled(&self, on: bool) -> Result<(), String>;
 }

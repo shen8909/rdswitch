@@ -1,4 +1,4 @@
-// 免密碼切換（macOS）的對話框：只負責渲染與綁定事件，狀態與動作在 passwordless-vm.js。
+// 伺服器切換服務（macOS）的對話框：只負責渲染與綁定事件，狀態與動作在 passwordless-vm.js。
 // 由 app.js 建立，並沿用它的 DOM 小工具（$、esc、setHtml、setText、restoreFocus）。
 //
 //   api：交給 ViewModel 的後端命令

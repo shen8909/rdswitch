@@ -126,7 +126,7 @@ struct AuditLine<'a> {
     phase: &'static str,
     action: Option<&'static str>,
     uid: Option<u32>,
-    /// 安裝時獲准免密碼切換的使用者（不一定是執行安裝的人）。
+    /// 安裝時獲准切換而不詢問密碼的使用者（不一定是執行安裝的人）。
     #[serde(skip_serializing_if = "Option::is_none")]
     granted_uid: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]

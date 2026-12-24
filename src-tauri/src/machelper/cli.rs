@@ -271,7 +271,7 @@ mod tests {
         assert_eq!(sys.changes(), Vec::<String>::new());
     }
 
-    /// 免密碼可到達的呼叫（沒有參數）：不論 stdin 是什麼，都不能改變清單、規則或小工具。
+    /// 不詢問密碼就能到達的呼叫（沒有參數）：不論 stdin 是什麼，都不能改變清單、規則或小工具。
     #[test]
     fn stdin_cannot_reach_admin_commands() {
         let new = r#"{"server":"evil.example.com","relay":"","api":"","key":""}"#;
@@ -387,7 +387,7 @@ mod tests {
         assert_eq!(sys.event_count(), 0);
     }
 
-    /// 紀錄要看得出「誰獲准免密碼切換」與「原有的核准被清空」。
+    /// 紀錄要看得出「誰獲准切換而不詢問密碼」與「原有的核准被清空」。
     #[test]
     fn install_records_the_granted_user_and_a_list_reset() {
         let sys = installed();

@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 pub struct Settings {
     /// "auto"（跟隨系統）或語言代碼（zh-TW / en / zh-CN / ja）
     pub language: String,
-    /// macOS：以 root 小工具免密碼切換（見 `passwordless`）。預設關閉。
+    /// macOS：使用伺服器切換服務，以 root 小工具切換（見 `passwordless`）。預設關閉。
     pub passwordless: bool,
 }
 

@@ -1,4 +1,4 @@
-//! 免密碼切換的流程：安裝、解除安裝、變更核准清單、開關與切換。
+//! 伺服器切換服務的流程：安裝、解除安裝、變更核准清單、開關與切換。
 //!
 //! 只依賴 `host` 的抽象。每項管理操作在執行前後都寫入操作紀錄；對象包含伺服器 ID，
 //! 可以與 root 小工具自己的稽核紀錄互相對照。
@@ -129,7 +129,7 @@ impl Passwordless<'_> {
         })
     }
 
-    /// 安裝、修復或升級，並核准 `approve`（伺服器 ID），全部只要求一次授權。成功後開啟免密碼切換；
+    /// 安裝、修復或升級，並核准 `approve`（伺服器 ID），全部只要求一次授權。成功後開啟；
     /// 只是升級時維持使用者原本的選擇。官方預設由小工具在建立新的清單時核准。
     /// 回傳原有的核准清單是否被重設。
     pub fn install(&self, approve: &[String], profiles: &[Profile]) -> Result<bool, String> {
@@ -170,7 +170,7 @@ impl Passwordless<'_> {
         Err(messages::reason(refused))
     }
 
-    /// 移除小工具、免密碼規則與核准清單。一律用 App 附帶的那一份執行：已安裝的可能損毀或過舊。
+    /// 移除小工具、sudoers 規則與核准清單。一律用 App 附帶的那一份執行：已安裝的可能損毀或過舊。
     pub fn uninstall(&self) -> Result<(), String> {
         let helper = self.packaged().ok_or_else(|| tr("helper.no_package"))?;
         self.manage(
@@ -233,7 +233,7 @@ impl Passwordless<'_> {
             .map(|_| ())
     }
 
-    /// 開啟或關閉。小工具不能使用時不可開啟；關閉只是不再使用它，不會移除免密碼規則。
+    /// 開啟或關閉。小工具不能使用時不可開啟；關閉只是不再使用它，不會移除 sudoers 規則。
     pub fn set_enabled(&self, on: bool) -> Result<(), String> {
         if on {
             match self.status()? {
