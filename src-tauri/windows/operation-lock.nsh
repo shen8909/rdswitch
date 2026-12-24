@@ -35,7 +35,7 @@ Var RdswitchLock
 
 ; 取得鎖。資料夾與鎖檔不存在時建立，否則別的 rdswitch 可能剛好在這之後建立它並開始切換。
 ; 開不了鎖檔時照常繼續：本程式在同樣的情況會拒絕操作，不會有切換被中斷；擋下來反而無法以重新安裝修復。
-; 一直等不到時由使用者決定；不等就中止，此時還沒有任何變更。
+; 一直等不到時由使用者決定；選擇不等時設定錯誤旗標且不持有鎖，由呼叫端中止，此時還沒有任何變更。
 !macro RDSWITCH_HOLD_LOCK DIR DIR_SDDL FILE_SDDL
   Push $R5
   Push $R6
@@ -79,7 +79,8 @@ Var RdswitchLock
         ; 安裝程式介面只有英文；/S 無人值守時不顯示，直接中止
         ${If} ${Cmd} `MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "${PRODUCTNAME} is still changing the RustDesk settings, possibly for another user who is signed in to this computer. Closing it now could leave the settings half changed.$\n$\nChoose Retry to keep waiting, or Cancel to stop without changing anything." /SD IDCANCEL IDCANCEL`
           System::Call 'kernel32::CloseHandle(p R9)'
-          Abort "Stopped: ${PRODUCTNAME} is still changing the RustDesk settings. Nothing was changed."
+          StrCpy $R9 ""
+          ${ExitDo}
         ${EndIf}
       ${EndIf}
       Sleep 100
@@ -87,12 +88,19 @@ Var RdswitchLock
     StrCpy $RdswitchLock $R9
   ${EndIf}
 
+  ClearErrors
+  ${If} $R9 == ""
+    SetErrors
+  ${EndIf}
   Pop $R9
   Pop $R8
   Pop $R7
   Pop $R6
   Pop $R5
 !macroend
+
+; 選擇不等之後，中止時顯示在詳細資料的說明。
+!define RDSWITCH_LOCK_REFUSED "Stopped: ${PRODUCTNAME} is still changing the RustDesk settings. Nothing was changed."
 
 ; 釋放鎖；沒有持有時不做任何事。以 Abort 中止之前也要釋放：安裝程式的視窗會留著，
 ; 使用者關掉它之前行程不會結束，所有工作階段都不能切換。

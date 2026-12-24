@@ -157,19 +157,13 @@
 !include "${__FILEDIR__}\close-running-app.nsh"
 !include "${__FILEDIR__}\autostart-task.nsh"
 
-; 在範本關閉執行中的 rdswitch 之前。
-!macro NSIS_HOOK_PREINSTALL
-  !insertmacro RDSWITCH_HOLD_LOCK "${RDSWITCH_LOCK_DIR}" "${RDSWITCH_LOCK_DIR_SDDL}" "${RDSWITCH_LOCK_FILE_SDDL}"
-!macroend
-
-!macro NSIS_HOOK_POSTINSTALL
-  ; 檔案都已就位。要在重新啟動本程式之前釋放，也不可在使用者停留於完成頁時一直佔住
-  !insertmacro RDSWITCH_RELEASE_LOCK
+; 由應用程式內更新啟動（有 /R）時，還原環境並重新啟動本程式，之後 $CMDLINE 是空字串；否則只還原環境。
+; 條件與範本的 .onInstSuccess 相同；一般模式由完成頁決定要不要啟動。
+!macro RDSWITCH_RESTART_APP
   Push $R8
   Push $R9
   !insertmacro RDSWITCH_RESTORE_ENV TEMP
   !insertmacro RDSWITCH_RESTORE_ENV TMP
-  ; 條件與範本的 .onInstSuccess 相同；一般模式由完成頁決定要不要啟動
   ${If} $PassiveMode = 1
   ${OrIf} ${Silent}
     ${GetOptions} $CMDLINE "/R" $R9
@@ -184,9 +178,32 @@
   Pop $R8
 !macroend
 
+; 在範本關閉執行中的 rdswitch 之前。等不到鎖而取消更新時，原本的版本已經為了更新而結束，
+; 檔案也還沒有變更，所以把它重新啟動，並結束安裝程式。
+!macro NSIS_HOOK_PREINSTALL
+  !insertmacro RDSWITCH_HOLD_LOCK "${RDSWITCH_LOCK_DIR}" "${RDSWITCH_LOCK_DIR_SDDL}" "${RDSWITCH_LOCK_FILE_SDDL}"
+  ${If} ${Errors}
+    !insertmacro RDSWITCH_RESTART_APP
+    ${If} $CMDLINE == ""
+      SetErrorLevel 2
+      Quit
+    ${EndIf}
+    Abort "${RDSWITCH_LOCK_REFUSED}"
+  ${EndIf}
+!macroend
+
+!macro NSIS_HOOK_POSTINSTALL
+  ; 檔案都已就位。要在重新啟動本程式之前釋放，也不可在使用者停留於完成頁時一直佔住
+  !insertmacro RDSWITCH_RELEASE_LOCK
+  !insertmacro RDSWITCH_RESTART_APP
+!macroend
+
 ; 在範本關閉執行中的 rdswitch、刪除執行檔之前。
 !macro NSIS_HOOK_PREUNINSTALL
   !insertmacro RDSWITCH_HOLD_LOCK "${RDSWITCH_LOCK_DIR}" "${RDSWITCH_LOCK_DIR_SDDL}" "${RDSWITCH_LOCK_FILE_SDDL}"
+  ${If} ${Errors}
+    Abort "${RDSWITCH_LOCK_REFUSED}"
+  ${EndIf}
   !insertmacro RDSWITCH_RESOLVE_EXE "$INSTDIR\${MAINBINARYNAME}.exe"
 !macroend
 

@@ -933,14 +933,23 @@ mod tests {
             .map(str::trim)
             .filter(|l| !l.is_empty() && !l.starts_with(';'))
             .collect();
-        let hook = code
-            .iter()
-            .position(|l| *l == "!macro NSIS_HOOK_POSTINSTALL")
-            .expect("缺少安裝後的掛鉤");
+        let body = |name: &str| {
+            let mut rest = code.iter().skip_while(|l| **l != format!("!macro {name}"));
+            assert!(rest.next().is_some(), "缺少 {name}");
+            rest.take_while(|l| **l != "!macroend")
+                .copied()
+                .collect::<Vec<_>>()
+        };
+        // 安裝完成，以及等不到操作鎖而取消更新時，都會重新啟動本程式
+        for hook in ["NSIS_HOOK_POSTINSTALL", "NSIS_HOOK_PREINSTALL"] {
+            let restarts = body(hook).contains(&"!insertmacro RDSWITCH_RESTART_APP");
+            assert!(restarts, "{hook} 沒有重新啟動");
+        }
+        let restart = body("RDSWITCH_RESTART_APP");
         for (name, restore) in TEMP_VARS {
             assert_eq!(restore, format!("RDSWITCH_RESTORE_{name}"));
             let call = format!("!insertmacro RDSWITCH_RESTORE_ENV {name}");
-            assert!(code[hook..].contains(&call.as_str()), "沒有還原 {name}");
+            assert!(restart.contains(&call.as_str()), "沒有還原 {name}");
         }
         assert!(code.contains(&r#"ReadEnvStr $R9 "RDSWITCH_RESTORE_${NAME}""#));
         // 使用者可控制的原值不可展開到呼叫字串裡
