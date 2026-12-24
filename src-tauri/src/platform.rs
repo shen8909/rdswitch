@@ -20,13 +20,16 @@ use std::time::{Duration, Instant};
 
 use service::ServiceState;
 
-mod bounded;
+pub(crate) mod bounded;
 // 除了讀取 /proc 的部分，所有平台都編譯以便測試；實際只在 Linux 使用
 #[cfg_attr(any(windows, target_os = "macos"), allow(dead_code))]
 mod linuxgui;
 #[cfg(all(unix, not(target_os = "macos")))]
 mod linuxupdate;
-// Linux 也編譯它來測試由 root 執行的腳本；實際只在 macOS 使用
+// Linux 也編譯以下兩個來測試；實際只在 macOS 使用
+#[cfg(any(target_os = "macos", all(test, unix)))]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) mod macauth;
 #[cfg(any(target_os = "macos", all(test, unix)))]
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod macupdate;
