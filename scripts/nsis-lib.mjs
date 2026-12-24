@@ -64,6 +64,33 @@ export function checkInstallerScript(text) {
     problems.push("範本直接呼叫 RunMainBinary，不經過被取代的完成頁");
   }
 
+  return [...problems, ...checkWebview2(lines, page[0] ?? Infinity)];
+}
+
+// 掛鉤停用範本的 Section WebView2（以「自己的下一個區段」定位），改由受保護的位置安裝
+function checkWebview2(lines, finishPage) {
+  const problems = [];
+
+  if (!lines.includes('!define INSTALLWEBVIEW2MODE "embedBootstrapper"')) {
+    problems.push("webviewInstallMode 不是 embedBootstrapper：會以明文 HTTP 下載 WebView2 安裝程式並以系統管理員權限執行");
+  }
+
+  const sections = indexesOf(lines, /^Section(Group)?\b/);
+  const webview2 = lines.indexOf("Section WebView2");
+  if (webview2 === -1 || sections[0] !== webview2 || webview2 < finishPage) {
+    problems.push("Section WebView2 必須是範本的第一個區段且在完成頁之後，否則掛鉤無法停用它");
+  }
+
+  if (!lines.includes("Var UpdateMode")) {
+    problems.push("範本沒有宣告 UpdateMode 變數，掛鉤無法判斷更新");
+  }
+
+  const body = block(lines, /^Section WebView2$/, "SectionEnd") ?? [];
+  const temp = /\$\{?TEMP\b/;
+  if (indexesOf(lines, temp).length !== indexesOf(body, temp).length) {
+    problems.push("範本在 Section WebView2 以外使用 $TEMP，要確認是否會以系統管理員權限執行其中的檔案");
+  }
+
   return problems;
 }
 
