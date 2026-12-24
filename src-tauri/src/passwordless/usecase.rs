@@ -10,6 +10,7 @@ use super::reply::{self, Reply};
 use super::script::Operation;
 use crate::i18n::tr;
 use crate::logging::{self, AuditLog, Outcome};
+use crate::machelper::approved::ApprovedList;
 use crate::machelper::fault::Code;
 use crate::machelper::ports::{AppTrust, Pause};
 use crate::machelper::request::Uid;
@@ -61,6 +62,19 @@ pub enum Request<'a> {
 impl Passwordless<'_> {
     fn user(&self) -> Result<Uid, String> {
         self.facts.user().ok_or_else(|| tr("helper.user"))
+    }
+
+    /// 替 `user` 安裝的核准清單。別的帳號的清單不可使用，也不可更改：畫面沒有顯示它的內容。
+    fn own_list(&self, user: Uid) -> Result<ApprovedList, String> {
+        let list = self.facts.approved().map_err(|f| {
+            logging::warn(MODULE, &format!("無法使用核准清單：{}", f.detail));
+            messages::reason(f.code)
+        })?;
+        if list.uid() == user {
+            Ok(list)
+        } else {
+            Err(messages::reason(Code::CallerMismatch))
+        }
     }
 
     fn parts(&self) -> Parts {
@@ -199,10 +213,7 @@ impl Passwordless<'_> {
         profiles: &[Profile],
     ) -> Result<(), String> {
         let stale = || tr("helper.stale_list");
-        let list = self
-            .facts
-            .approved()
-            .map_err(|f| messages::reason(f.code))?;
+        let list = self.own_list(self.user()?)?;
         // 先取消再核准：清單接近上限時才放得下
         let mut operations = revoke
             .iter()
@@ -296,14 +307,7 @@ impl Passwordless<'_> {
         let user = self.user()?;
         let not_approved = || messages::reason(Code::NotApproved);
         let id = model::server_of(p).ok_or_else(not_approved)?.id();
-        let list = self.facts.approved().map_err(|f| {
-            logging::warn(MODULE, &format!("無法使用核准清單：{}", f.detail));
-            messages::reason(f.code)
-        })?;
-        if list.uid() != user {
-            return Err(messages::reason(Code::CallerMismatch));
-        }
-        if list.find(&id).is_none() {
+        if self.own_list(user)?.find(&id).is_none() {
             return Err(not_approved());
         }
         let ran = self.root.switch(&id).map_err(|e| {
@@ -378,7 +382,6 @@ mod tests {
     use super::super::script::{TAMPERED_EXIT, UNSAFE_EXIT};
     use super::*;
     use crate::logging::Actor;
-    use crate::machelper::approved::ApprovedList;
     use crate::machelper::fault::Fault;
     use crate::machelper::server::Server;
     use crate::machelper::testkit::{server, uid};
@@ -790,6 +793,45 @@ mod tests {
             ]
         );
         assert!(!m.managed.borrow()[0].1, "使用已安裝的小工具");
+    }
+
+    /// 別的帳號的清單、讀不到的清單都不可更改，也不要求授權；取消那份清單的項目也一樣。
+    #[test]
+    fn a_list_that_is_not_ours_cannot_be_changed() {
+        let old = || installed(&["old.example.com"]);
+        for (m, want) in [
+            (
+                Mac {
+                    user: Uid::new(502),
+                    ..old()
+                },
+                messages::reason(Code::CallerMismatch),
+            ),
+            (
+                Mac {
+                    user: None,
+                    ..old()
+                },
+                tr("helper.user"),
+            ),
+            (
+                Mac {
+                    list: Err(Code::ListInvalid),
+                    ..old()
+                },
+                messages::reason(Code::ListInvalid),
+            ),
+        ] {
+            for (approve, revoke) in [
+                (vec![id("a.example.com")], vec![]),
+                (vec![], vec![id("old.example.com")]),
+            ] {
+                let result = m.app().change_approvals(&approve, &revoke, &profiles());
+                assert_eq!(result, Err(want.clone()));
+            }
+            assert_eq!(m.operations(), []);
+            assert_eq!(m.audit(), Vec::<String>::new());
+        }
     }
 
     /// 等不到其他行程而沒有執行時，也要看得出是誰想做什麼；沒有核對過的內容不可寫進紀錄。
