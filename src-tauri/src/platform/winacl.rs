@@ -38,6 +38,9 @@ const DELETE: u32 = 0x0001_0000;
 pub struct OthersMay(u32);
 
 impl OthersMay {
+    /// 完全沒有權限，連讀取也不行。
+    pub const NOTHING: Self = Self(0);
+
     /// 只能讀取與執行。
     pub const READ: Self = Self(READ_ONLY_MASK);
 
@@ -148,7 +151,16 @@ pub fn verify(file: &File, others: OthersMay) -> Result<(), AclError> {
 
 /// 擁有者與所有可寫入者都必須是系統管理員層級，否則回傳 PermissionDenied。
 pub fn verify_admin_only(file: &File) -> io::Result<()> {
-    verify(file, OthersMay::READ).map_err(|e| match e {
+    verify_restricted(file, OthersMay::READ)
+}
+
+/// 同 `verify_admin_only`，其他主體連讀取也不允許。
+pub fn verify_admin_private(file: &File) -> io::Result<()> {
+    verify_restricted(file, OthersMay::NOTHING)
+}
+
+fn verify_restricted(file: &File, others: OthersMay) -> io::Result<()> {
+    verify(file, others).map_err(|e| match e {
         AclError::Query(e) => e,
         AclError::Violation(v) => io::Error::new(
             io::ErrorKind::PermissionDenied,
@@ -210,8 +222,8 @@ extern "system" {
     fn LocalFree(mem: *mut c_void) -> *mut c_void;
 }
 
-/// 由系統以 LocalAlloc 配置、要求呼叫端以 LocalFree 釋放的記憶體；丟棄時釋放。
-pub struct Local(pub *mut c_void);
+/// 由系統以 LocalAlloc 配置的記憶體；丟棄時釋放。
+struct Local(*mut c_void);
 
 impl Drop for Local {
     fn drop(&mut self) {
@@ -411,6 +423,16 @@ mod tests {
             0x1000_0000,
         ] {
             assert_eq!(bit & READ_ONLY_MASK, 0, "{bit:#010x}");
+        }
+    }
+
+    #[test]
+    fn private_objects_do_not_even_allow_reading() {
+        let private = admin_owned(vec![allow(ADMINS, FULL), allow("S-1-5-18", FULL)]);
+        assert_eq!(check(&private, OthersMay::NOTHING), Ok(()));
+        for bit in (0..32).map(|n| 1u32 << n) {
+            let s = admin_owned(vec![allow(ADMINS, FULL), allow(USERS, bit)]);
+            assert!(check(&s, OthersMay::NOTHING).is_err(), "{bit:#010x}");
         }
     }
 

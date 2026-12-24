@@ -15,26 +15,14 @@
 //! `%APPDATA%`，畫面（src/app.js）不使用 localStorage 等瀏覽器的儲存空間。
 
 use super::winaccount::{CurrentSession, Sid};
-use super::winacl::Local;
+use super::winadminfile;
 use super::winexetrust::{self, TrustedFolder, Untrusted};
 use crate::account::AccountSource;
-use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
-use std::ptr::{null_mut, NonNull};
 use std::{fmt, io, thread};
-use windows_sys::Win32::Security::Authorization::{
-    ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
-};
-use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
-use windows_sys::Win32::Storage::FileSystem::CreateDirectoryW;
 
 /// 所有帳號共用的上層資料夾；windows/hooks.nsh 以相同的名稱移除它。
 pub const FOLDER_NAME: &str = "rdswitch-webview-data";
-
-/// 擁有者是 Administrators。
-const OWNER: &str = "O:BA";
-/// SYSTEM 與 Administrators 有完整權限，裡面的項目也一樣；其他人沒有任何權限，也不繼承上層的設定。
-const DACL: &str = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)";
 
 /// 沒有可以使用的資料夾的原因。
 #[derive(Debug)]
@@ -65,7 +53,7 @@ pub fn for_current_account() -> Result<PathBuf, Unusable> {
     let account = CurrentSession
         .process()
         .map_err(|e| unknown(parent.join(FOLDER_NAME), e))?;
-    prepare(&parent, &account, &create_admin_only, &|folder| {
+    prepare(&parent, &account, &winadminfile::create_dir, &|folder| {
         winexetrust::retry_while_in_use(
             &|| winexetrust::verify_closed_folder(folder),
             &thread::sleep,
@@ -73,7 +61,7 @@ pub fn for_current_account() -> Result<PathBuf, Unusable> {
     })
 }
 
-/// `create`：建立資料夾，已經存在時回傳 `AlreadyExists`。`verify`：確認它與每一層上層資料夾。
+/// `create`：建立資料夾，已經存在時不更動。`verify`：確認它與每一層上層資料夾。
 /// 兩者由外部注入，讓流程可以在一般權限下測試。
 fn prepare(
     parent: &Path,
@@ -82,62 +70,13 @@ fn prepare(
     verify: &dyn Fn(&Path) -> Result<TrustedFolder, Untrusted>,
 ) -> Result<PathBuf, Unusable> {
     let ensure = |path: PathBuf| match create(&path) {
-        Err(error) if error.kind() != io::ErrorKind::AlreadyExists => {
-            Err(Unusable::Create { path, error })
-        }
-        _ => verify(&path).map_err(Unusable::Untrusted),
+        Err(error) => Err(Unusable::Create { path, error }),
+        Ok(()) => verify(&path).map_err(Unusable::Untrusted),
     };
     // 確認並持有上層之後，才在裡面建立下一層
     let shared = ensure(parent.join(FOLDER_NAME))?;
     let own = ensure(shared.path().join(account.to_string()))?;
     Ok(own.path().to_path_buf())
-}
-
-fn create_admin_only(path: &Path) -> io::Result<()> {
-    create_dir(path, &format!("{OWNER}{DACL}"))
-}
-
-/// 建立一層資料夾，建立的同時套用 `sddl` 指定的擁有者與權限。
-fn create_dir(path: &Path, sddl: &str) -> io::Result<()> {
-    let path = nul_terminated(path.as_os_str().encode_wide())?;
-    let sddl = nul_terminated(sddl.encode_utf16())?;
-    let mut descriptor = null_mut();
-    // SAFETY: sddl 以 NUL 結尾；descriptor 是有效的輸出指標；不需要長度，該參數可以是 null。
-    let ok = unsafe {
-        ConvertStringSecurityDescriptorToSecurityDescriptorW(
-            sddl.as_ptr(),
-            SDDL_REVISION_1,
-            &mut descriptor,
-            null_mut(),
-        )
-    };
-    if ok == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // null 會讓資料夾改用繼承的權限，不可繼續
-    let descriptor = NonNull::new(descriptor).ok_or(io::ErrorKind::InvalidData)?;
-    // 文件要求以 LocalFree 釋放；在建立資料夾之後才釋放
-    let _descriptor = Local(descriptor.as_ptr());
-    let attributes = SECURITY_ATTRIBUTES {
-        nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
-        lpSecurityDescriptor: descriptor.as_ptr(),
-        bInheritHandle: 0,
-    };
-    // SAFETY: path 以 NUL 結尾；attributes 與它指向的安全性描述元在呼叫期間都有效。
-    if unsafe { CreateDirectoryW(path.as_ptr(), &attributes) } == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
-}
-
-/// 內容含有 NUL 時拒絕，否則系統只會看到前半段。
-fn nul_terminated(text: impl Iterator<Item = u16>) -> io::Result<Vec<u16>> {
-    let mut wide: Vec<u16> = text.collect();
-    if wide.contains(&0) {
-        return Err(io::ErrorKind::InvalidInput.into());
-    }
-    wide.push(0);
-    Ok(wide)
 }
 
 #[cfg(test)]
@@ -181,6 +120,9 @@ mod tests {
                 &parent,
                 &account(),
                 &|path| {
+                    if path.exists() {
+                        return Ok(());
+                    }
                     fs::create_dir(path)?;
                     created.borrow_mut().push(path.to_path_buf());
                     Ok(())
@@ -231,7 +173,7 @@ mod tests {
         let e = prepare(
             &parent,
             &account(),
-            &create_admin_only,
+            &winadminfile::create_dir,
             &winexetrust::verify_closed_folder,
         )
         .unwrap_err();
@@ -246,30 +188,6 @@ mod tests {
             ),
             "{e:?}"
         );
-    }
-
-    /// 權限在建立時就生效：建立它的帳號，以一般權限也不能讀取。
-    #[test]
-    fn the_permissions_apply_from_the_moment_of_creation() {
-        let (_dir, parent) = parent();
-        let folder = parent.join("restricted");
-        create_dir(&folder, DACL).unwrap();
-        let elevated = crate::platform::elevation().allows_admin_operations();
-        assert_eq!(fs::read_dir(&folder).is_ok(), elevated);
-        assert_eq!(fs::write(folder.join("x"), b"x").is_ok(), elevated);
-        let again = create_dir(&folder, DACL).unwrap_err();
-        assert_eq!(again.kind(), io::ErrorKind::AlreadyExists);
-        assert!(create_dir(&parent.join("bad"), "D:P(not sddl)").is_err());
-        assert!(!parent.join("bad").exists());
-        // 擁有者可以改回繼承的權限；不改回來就無法清除這個資料夾
-        icacls(&folder, &["/reset"]);
-        fs::read_dir(&folder).unwrap();
-    }
-
-    #[test]
-    fn text_with_a_nul_is_refused() {
-        assert_eq!(nul_terminated([65, 66].into_iter()).unwrap(), [65, 66, 0]);
-        assert!(nul_terminated([65, 0, 66].into_iter()).is_err());
     }
 
     /// 正式的建立方式與檢查，位置換成 Program Files 底下的測試資料夾：兩層都只有系統管理員能存取，
@@ -296,7 +214,7 @@ mod tests {
             prepare(
                 &parent,
                 &account(),
-                &create_admin_only,
+                &winadminfile::create_dir,
                 &winexetrust::verify_closed_folder,
             )
         };
