@@ -14,7 +14,7 @@
 | 系統 | 檔案 | 備註 |
 |---|---|---|
 | Windows | `rdswitch_<版本>_x64-setup.exe` | 安裝到 `Program Files`，所有使用者共用（安裝時需要系統管理員權限）。未做程式碼簽署，SmartScreen 會出現警告。 |
-| macOS | `rdswitch_<版本>_universal.dmg` | Intel 與 Apple 晶片通用。未經公證，Gatekeeper 會出現警告。尚未在實體 Mac 上測試。 |
+| macOS | `rdswitch_<版本>_universal.dmg` | Intel 與 Apple 晶片通用。未經公證，Gatekeeper 會出現警告。只在一台 Apple 晶片的 Mac 測試過部分功能，見[已知限制](#已知限制)。 |
 | Linux | `.deb`（Debian/Ubuntu）、`.rpm`（Fedora/RHEL）、`.AppImage`（其他） | 尚未在實體機器上測試。 |
 
 `.sig` 檔是應用程式內更新使用的簽章，不需要下載。

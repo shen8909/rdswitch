@@ -14,7 +14,7 @@ Get the latest build from the [Releases](https://github.com/shen8909/rdswitch/re
 | System | File | Notes |
 |---|---|---|
 | Windows | `rdswitch_<version>_x64-setup.exe` | Installs for all users under `Program Files` (asks for administrator). Not code-signed, so SmartScreen will warn. |
-| macOS | `rdswitch_<version>_universal.dmg` | Intel and Apple silicon. Not notarized, so Gatekeeper will warn. Not tested on a real Mac. |
+| macOS | `rdswitch_<version>_universal.dmg` | Intel and Apple silicon. Not notarized, so Gatekeeper will warn. Only partly tested, on one Apple silicon Mac; see [Known limitations](#known-limitations). |
 | Linux | `.deb` (Debian/Ubuntu), `.rpm` (Fedora/RHEL), `.AppImage` (others) | Not tested on a real machine. |
 
 The `.sig` files are update signatures used by the in-app updater; you do not need them.
