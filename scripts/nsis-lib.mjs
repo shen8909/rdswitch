@@ -76,16 +76,30 @@ function checkWebview2(lines, finishPage) {
     problems.push("Section WebView2 必須是範本的第一個區段且在完成頁之後，否則掛鉤無法停用它");
   }
 
-  if (!lines.includes("Var UpdateMode")) {
-    problems.push("範本沒有宣告 UpdateMode 變數，掛鉤無法判斷更新");
-  }
-
   const body = block(lines, /^Section WebView2$/, "SectionEnd") ?? [];
   const temp = /\$\{?TEMP\b/;
   if (indexesOf(lines, temp).length !== indexesOf(body, temp).length) {
     problems.push("範本在 Section WebView2 以外使用 $TEMP，要確認是否會以系統管理員權限執行其中的檔案");
   }
 
+  return problems;
+}
+
+/** 檢查 hooks.nsh 與程式啟動時的要求一致（src-tauri/src/platform/winwebview.rs）；回傳問題清單。 */
+export function checkHooks(text) {
+  const lines = statements(text);
+  const problems = [];
+
+  if (lines.some((line) => /\b(HKCU|HKEY_CURRENT_USER|SHCTX|SHELL_CONTEXT)\b/.test(line))) {
+    problems.push("hooks.nsh 讀取了使用者的登錄：個人版 WebView2 不可沿用，程式會拒絕啟動");
+  }
+  const webview2 = block(lines, /^!macro\s+RDSWITCH_SECTION_WEBVIEW2$/, "!macroend") ?? [];
+  if (!webview2.includes('Abort "$(webview2AbortError)"')) {
+    problems.push("hooks.nsh 裝不起全機版 WebView2 時沒有中止安裝");
+  }
+  if (webview2.some((line) => line.includes("$UpdateMode"))) {
+    problems.push("hooks.nsh 在更新時的處理不同：更新後的程式同樣需要全機版 WebView2");
+  }
   return problems;
 }
 

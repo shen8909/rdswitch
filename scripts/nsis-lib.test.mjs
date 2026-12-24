@@ -1,13 +1,13 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { test } from "node:test";
-import { checkFinishPageMacro, checkInstallerScript } from "./nsis-lib.mjs";
+import { checkFinishPageMacro, checkHooks, checkInstallerScript } from "./nsis-lib.mjs";
 
 // 照 Tauri 2.12.6 產生的 installer.nsi 節錄
 const template = String.raw`!include MUI2.nsh
 !include "D:\repo\src-tauri\windows\hooks.nsh"
 !define INSTALLWEBVIEW2MODE "embedBootstrapper"
 Var PassiveMode
-Var UpdateMode
 !define MUI_FINISHPAGE_RUN_FUNCTION RunMainBinary
 !insertmacro MUI_PAGE_FINISH
 Function RunMainBinary
@@ -60,8 +60,18 @@ test("WebView2 安裝程式不是內嵌的：失敗", () => {
   failsWith(template.replace("embedBootstrapper", "downloadBootstrapper"), /明文 HTTP/);
 });
 
-test("UpdateMode 改名：失敗", () => {
-  failsWith(template.replace("Var UpdateMode", "Var Updating"), /UpdateMode/);
+test("hooks.nsh 不沿用個人版 WebView2，裝不起全機版就中止", () => {
+  const hooks = readFileSync(new URL("../src-tauri/windows/hooks.nsh", import.meta.url), "utf8");
+  assert.deepEqual(checkHooks(hooks), []);
+
+  const fails = (text, pattern) => {
+    assert.notEqual(text, hooks); // 確認真的有改到
+    assert.match(checkHooks(text).join("\n"), pattern);
+  };
+  fails(hooks.replace("ReadRegStr $R9 HKLM", "ReadRegStr $R9 HKCU"), /使用者的登錄/);
+  fails(hooks.replace('Abort "$(webview2AbortError)"', "Nop"), /沒有中止/);
+  const missing = '${If} $R9 == ""\n      DetailPrint';
+  fails(hooks.replaceAll("\r\n", "\n").replace(missing, () => missing.replace("\n", "\n    ${AndIf} $UpdateMode <> 1\n")), /更新時/);
 });
 
 test("WebView2 區段不是第一個，或排在完成頁之前：失敗", () => {

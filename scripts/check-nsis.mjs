@@ -9,7 +9,7 @@
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { checkFinishPageMacro, checkInstallerScript } from "./nsis-lib.mjs";
+import { checkFinishPageMacro, checkHooks, checkInstallerScript } from "./nsis-lib.mjs";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 const script = process.argv[2] ?? join(root, "src-tauri/target/debug/nsis/x64/installer.nsi");
@@ -25,6 +25,7 @@ const finishPage = join(localAppData, "tauri/NSIS/Contrib/Modern UI 2/Pages/Fini
 const problems = [
   ...checkInstallerScript(readFileSync(script, "utf8")),
   ...checkFinishPageMacro(readFileSync(finishPage, "utf8")),
+  ...checkHooks(readFileSync(join(root, "src-tauri/windows/hooks.nsh"), "utf8")),
 ];
 
 if (problems.length > 0) {

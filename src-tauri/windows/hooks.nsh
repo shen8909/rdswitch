@@ -52,21 +52,17 @@
   ${EndIf}
 !macroend
 
-; 讀取一處登錄的 WebView2 版本到 $R9；沒有安裝時是空字串。
+; 讀取全機版 WebView2 的版本到 $R9，位置與範本的 Section WebView2 相同；沒有安裝時是空字串。
 ; 依微軟文件，值不存在、是空字串或 0.0.0.0 都代表沒有安裝（範本只判斷空字串）。
-!macro RDSWITCH_READ_WEBVIEW2_AT ROOT SOFTWARE
-  ReadRegStr $R9 ${ROOT} "${SOFTWARE}\Microsoft\EdgeUpdate\Clients\${WEBVIEW2APPGUID}" "pv"
-  ${If} $R9 == "0.0.0.0"
-    StrCpy $R9 ""
-  ${EndIf}
-!macroend
-
-; 讀取全機版 WebView2 的版本到 $R9，位置與範本的 Section WebView2 相同。
+; 不讀取個人版（HKCU）：本程式拒絕使用它（見 src/platform/winwebview.rs），裝了也無法啟動。
 !macro RDSWITCH_READ_WEBVIEW2
   ${If} ${RunningX64}
-    !insertmacro RDSWITCH_READ_WEBVIEW2_AT HKLM "SOFTWARE\WOW6432Node"
+    ReadRegStr $R9 HKLM "SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\${WEBVIEW2APPGUID}" "pv"
   ${Else}
-    !insertmacro RDSWITCH_READ_WEBVIEW2_AT HKLM "SOFTWARE"
+    ReadRegStr $R9 HKLM "SOFTWARE\Microsoft\EdgeUpdate\Clients\${WEBVIEW2APPGUID}" "pv"
+  ${EndIf}
+  ${If} $R9 == "0.0.0.0"
+    StrCpy $R9 ""
   ${EndIf}
 !macroend
 
@@ -80,7 +76,9 @@
 ;
 ; 範本的區段一律停用，不能靠「已安裝就會略過」：個人版的登錄（HKCU）由使用者控制，
 ; 可以在兩次讀取之間改掉，讓這裡略過、範本卻執行 %TEMP% 的檔案。
-; 個人版因此只用來決定裝不起全機版時要不要繼續（例如離線的電腦），不會用來略過安裝。
+;
+; 裝不起全機版時中止安裝，否則裝好的程式會拒絕啟動。更新時也一樣（範本在更新時不安裝 WebView2）：
+; 只有個人版的電腦仍可使用舊版，換成新版反而無法啟動。這個區段在複製檔案之前，中止時舊版維持原狀。
 !macro RDSWITCH_SECTION_WEBVIEW2
   Section "-RdswitchWebView2" RdswitchSectionWebView2
     Push $1
@@ -96,9 +94,7 @@
     SectionSetFlags $R8 0
 
     !insertmacro RDSWITCH_READ_WEBVIEW2
-    ; 更新時不安裝，與範本相同
     ${If} $R9 == ""
-    ${AndIf} $UpdateMode <> 1
       DetailPrint "$(installingWebview2)"
       CreateDirectory "$PROGRAMFILES64\rdswitch-webview2"
       File "/oname=$PROGRAMFILES64\rdswitch-webview2\MicrosoftEdgeWebview2Setup.exe" "${WEBVIEW2BOOTSTRAPPERPATH}"
@@ -117,11 +113,9 @@
         DetailPrint "$(webview2InstallSuccess)"
       ${Else}
         DetailPrint "$(webview2InstallError)"
-        !insertmacro RDSWITCH_READ_WEBVIEW2_AT HKCU "SOFTWARE"
-        ${If} $R9 == ""
-          Abort "$(webview2AbortError)"
-        ${EndIf}
-        DetailPrint "Using the WebView2 installed for the current user"
+        ; 安裝程式介面只有英文；/S 無人值守時不顯示。網址與 winwebview.rs 相同
+        MessageBox MB_OK|MB_ICONSTOP "${PRODUCTNAME} was not installed because Microsoft Edge WebView2 could not be installed for all users (exit code: $1). A copy installed only for your account cannot be used. If ${PRODUCTNAME} is already on this computer, it was left as it is.$\n$\nCheck the internet connection and run this installer again. If it still fails, download WebView2 from the address below, right-click the file and choose $\"Run as administrator$\", then run this installer again.$\n$\nhttps://developer.microsoft.com/microsoft-edge/webview2/consumer/" /SD IDOK
+        Abort "$(webview2AbortError)"
       ${EndIf}
     ${EndIf}
 
