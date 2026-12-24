@@ -46,6 +46,8 @@ mod windll;
 #[cfg(windows)]
 mod winexetrust;
 #[cfg(windows)]
+mod winimpersonate;
+#[cfg(windows)]
 mod wininstall;
 #[cfg(windows)]
 mod winlaunch;
@@ -1601,6 +1603,28 @@ fn system_command(tool: SystemTool) -> Result<Command, String> {
 /// 改寫的環境變數；使用者自己的資料夾則仍由使用者決定。取不到或為空字串回傳錯誤，不退回環境變數。
 #[cfg(windows)]
 fn known_folder(id: &Guid) -> Result<PathBuf, String> {
+    query_known_folder(id, 0, std::ptr::null_mut())
+}
+
+/// 權杖所屬使用者的資料夾。位置由該使用者決定，可能指向任何地方，因此只查詢、不確認是否存在，
+/// 避免以本程式的權限存取它。
+#[cfg(windows)]
+fn known_folder_of(
+    id: &Guid,
+    token: &std::os::windows::io::OwnedHandle,
+) -> Result<PathBuf, String> {
+    use std::os::windows::io::AsRawHandle;
+    const KF_FLAG_DONT_VERIFY: u32 = 0x4000;
+    query_known_folder(id, KF_FLAG_DONT_VERIFY, token.as_raw_handle())
+}
+
+/// `token` 是 null（執行本程式的使用者）或有效的權杖。
+#[cfg(windows)]
+fn query_known_folder(
+    id: &Guid,
+    flags: u32,
+    token: std::os::windows::io::RawHandle,
+) -> Result<PathBuf, String> {
     use std::ffi::c_void;
     use std::os::windows::ffi::OsStringExt;
     #[link(name = "shell32")]
@@ -1619,8 +1643,9 @@ fn known_folder(id: &Guid) -> Result<PathBuf, String> {
     const MAX_PATH_CHARS: usize = 32_768;
 
     let mut p: *mut u16 = std::ptr::null_mut();
-    // SAFETY: id 指向有效的 GUID；成功或失敗都必須以 CoTaskMemFree 釋放 p（文件要求）。
-    let hr = unsafe { SHGetKnownFolderPath(id, 0, std::ptr::null_mut(), &mut p) };
+    // SAFETY: id 指向有效的 GUID；token 由兩個呼叫端保證是 null 或呼叫期間有效的權杖；
+    // 成功或失敗都必須以 CoTaskMemFree 釋放 p（文件要求）。
+    let hr = unsafe { SHGetKnownFolderPath(id, flags, token, &mut p) };
     let path = if hr >= 0 && !p.is_null() {
         // SAFETY: 成功時 p 是以 NUL 結尾的 UTF-16 字串；以 MAX_PATH_CHARS 為上限避免越界。
         let len = (0..MAX_PATH_CHARS)

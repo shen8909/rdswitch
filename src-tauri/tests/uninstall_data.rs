@@ -4,10 +4,14 @@
 
 use std::path::Path;
 use std::process::{Child, Command};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use std::{env, fs, process, thread};
 
 const LIMIT: Duration = Duration::from_secs(60);
+
+/// 每次執行都會移除共用的資料夾，會移除資料的測試一次只做一個。
+static REAL_FOLDERS: Mutex<()> = Mutex::new(());
 
 /// 逾時或測試失敗時也要結束，不留下執行中的程式。
 struct Running(Child);
@@ -51,6 +55,7 @@ fn unknown_options_are_refused_without_starting_the_app() {
     ignore = "需要系統管理員權限，而且會移除這台電腦上本程式的 WebView2 資料；CI 會執行"
 )]
 fn the_shared_folder_is_removed_without_following_junctions() {
+    let _one_at_a_time = REAL_FOLDERS.lock().unwrap();
     let data = Path::new(&env::var_os("ProgramFiles").unwrap()).join("rdswitch-webview-data");
     let victim = env::temp_dir().join(format!("rdswitch-uninstall-test-{}", process::id()));
     let account = data.join("S-1-5-21-1");
@@ -73,4 +78,28 @@ fn the_shared_folder_is_removed_without_following_junctions() {
 
     // 已經沒有資料夾時也算完成
     assert_eq!(exit_code(&["--remove-data"]), Some(0));
+}
+
+/// GitHub 的 Windows 執行環境停用了 UAC，沒有較低的權限可用：使用者的資料夾必須保留並回報未完成，
+/// 不可改以系統管理員權限刪除。
+#[test]
+#[cfg_attr(
+    not(ci),
+    ignore = "會在使用者的 AppData 建立資料夾，並移除這台電腦上本程式的 WebView2 資料；CI 會執行"
+)]
+fn folders_of_the_user_are_kept_when_no_lower_rights_are_available() {
+    let _one_at_a_time = REAL_FOLDERS.lock().unwrap();
+    let folders = ["APPDATA", "LOCALAPPDATA"]
+        .map(|name| Path::new(&env::var_os(name).unwrap()).join("dev.rdswitch.app"));
+    for folder in &folders {
+        // 已經存在時失敗，不動到原有的資料
+        fs::create_dir(folder).unwrap();
+        fs::write(folder.join("keep.txt"), "keep").unwrap();
+    }
+
+    assert_eq!(exit_code(&["--remove-data", "--app-data"]), Some(1));
+    for folder in &folders {
+        assert!(folder.join("keep.txt").is_file(), "{}", folder.display());
+        fs::remove_dir_all(folder).unwrap();
+    }
 }

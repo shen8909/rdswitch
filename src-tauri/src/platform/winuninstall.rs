@@ -2,19 +2,25 @@
 //!
 //! 由解除安裝程式（windows/remove-data.nsh）以系統管理員權限執行 `rdswitch.exe --remove-data`，只做這件事就
 //! 結束，不啟動畫面。不交給 NSIS 刪除：它的 `RMDir /r` 不檢查連結（Source/exehead/util.c 的 myDelete），
-//! 會進入 junction 並刪除它指向的內容，而這些資料夾的內容可能由一般權限的程式更改：
-//! - 0.2.0 與更早版本使用的 `%LOCALAPPDATA%\dev.rdswitch.app` 本來就屬於使用者；
-//! - `Program Files\rdswitch-webview-data` 只有系統管理員能存取，但使用者以檔案總管開啟並按「繼續」時，
-//!   Windows 會加入他自己的權限。
+//! 會進入 junction 並刪除它指向的內容。
 //!
 //! 標準函式庫的 `remove_dir_all` 由上層的 handle 逐層開啟項目，而且開啟的是連結本身，所以只移除連結，
-//! 不會進入它的目標；也沒有「檢查之後才被換成連結」的空窗。
+//! 不會進入它的目標。但這只保護傳入路徑的最後一段與它的內容；更上層的資料夾仍照一般方式解析，會經過連結。
+//! 因此依「誰能更改上層」使用不同的權限：
+//! - `Program Files\rdswitch-webview-data`：上層只有系統管理員能更改，以系統管理員權限移除。資料夾本身也只有
+//!   系統管理員能存取，但使用者以檔案總管開啟並按「繼續」時，Windows 會加入他自己的權限，所以內容仍不可信。
+//! - 使用者自己的 `dev.rdswitch.app`（0.2.0 與更早版本使用）：位置由使用者的登錄決定，上層也都能更改，
+//!   可以指向任何資料夾。以桌面使用者的一般權限移除（見 `winimpersonate`），取不到時不移除。
 
+use super::winimpersonate::DesktopUser;
 use super::winwebdata;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use std::{fs, io, thread};
+use windows_sys::Win32::Foundation::{
+    ERROR_DIR_NOT_EMPTY, ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATION,
+};
 
 /// 與 windows/remove-data.nsh 的約定。
 const REMOVE_DATA: &str = "--remove-data";
@@ -36,7 +42,7 @@ const INVALID: i32 = 2;
 enum Scope {
     /// 所有帳號共用的 WebView2 使用者資料夾。
     Shared,
-    /// 另外包含執行解除安裝的帳號自己的資料夾。
+    /// 另外包含桌面使用者自己的資料夾。
     SharedAndOwn,
 }
 
@@ -47,28 +53,63 @@ pub fn run(args: impl Iterator<Item = OsString>) -> Option<i32> {
         crate::logging::error("uninstall", "移除資料的參數不正確，沒有移除任何資料");
         return Some(INVALID);
     };
-    let folders = match folders(scope, &location) {
-        Ok(folders) => folders,
+    let mut done = remove_shared();
+    if scope == Scope::SharedAndOwn {
+        done &= remove_own();
+    }
+    Some(if done { DONE } else { INCOMPLETE })
+}
+
+fn remove_shared() -> bool {
+    let folder = super::known_folder(&super::FOLDERID_PROGRAM_FILES)
+        .map(|path| path.join(winwebdata::FOLDER_NAME));
+    remove_each([folder], &|folder| remove(folder, &thread::sleep))
+}
+
+/// 桌面使用者的資料夾。以另一個管理員帳號通過 UAC 時，移除的仍是桌面使用者的；那個管理員自己的
+/// 資料夾沒有對應的一般權限可用，所以保留，只有曾以該帳號執行 0.2.0 或更早的版本才會有。
+fn remove_own() -> bool {
+    let user = match DesktopUser::current() {
+        Ok(user) => user,
         Err(e) => {
-            crate::logging::error("uninstall", &format!("找不到要移除的資料夾：{e}"));
-            return Some(INCOMPLETE);
+            let message =
+                format!("沒有桌面使用者的一般權限可用，不移除使用者的 {IDENTIFIER} 資料夾：{e:?}");
+            crate::logging::error("uninstall", &message);
+            return false;
         }
     };
-    let mut code = DONE;
+    let folders = [
+        &super::FOLDERID_ROAMING_APP_DATA,
+        &super::FOLDERID_LOCAL_APP_DATA,
+    ]
+    .map(|id| super::known_folder_of(id, user.token()).map(|path| path.join(IDENTIFIER)));
+    remove_each(folders, &|folder| {
+        user.run(|| remove(folder, &thread::sleep))?
+    })
+}
+
+/// 逐一移除並記錄結果；其中一個找不到位置或移除失敗時，仍處理其他的。全部完成才回傳 `true`。
+fn remove_each(
+    folders: impl IntoIterator<Item = Result<PathBuf, String>>,
+    remove: &dyn Fn(&Path) -> io::Result<()>,
+) -> bool {
+    let mut done = true;
     for folder in folders {
-        match remove(&folder, &thread::sleep) {
-            Ok(()) => {
-                let message = format!("已移除資料夾 {}", folder.display());
-                crate::logging::info("uninstall", &message);
-            }
-            Err(e) => {
-                let message = format!("無法移除資料夾 {}：{e}", folder.display());
+        let result = match &folder {
+            Ok(folder) => remove(folder)
+                .map(|()| format!("已移除資料夾 {}", folder.display()))
+                .map_err(|e| format!("無法移除資料夾 {}：{e}", folder.display())),
+            Err(e) => Err(format!("找不到要移除的資料夾：{e}")),
+        };
+        match result {
+            Ok(message) => crate::logging::info("uninstall", &message),
+            Err(message) => {
                 crate::logging::error("uninstall", &message);
-                code = INCOMPLETE;
+                done = false;
             }
         }
     }
-    Some(code)
+    done
 }
 
 /// 外層的 `None`：不是移除資料的命令。內層的 `None`：參數不認得，不可猜測後就刪除。
@@ -84,45 +125,13 @@ fn parse(args: &[OsString]) -> Option<Option<Scope>> {
     })
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Place {
-    ProgramFiles,
-    Roaming,
-    Local,
-}
-
-/// Roaming 與 Local 的位置由使用者的登錄決定，可以指向別處；名稱是固定的，最多只會移除另一個同名的資料夾。
-fn location(place: Place) -> Result<PathBuf, String> {
-    super::known_folder(match place {
-        Place::ProgramFiles => &super::FOLDERID_PROGRAM_FILES,
-        Place::Roaming => &super::FOLDERID_ROAMING_APP_DATA,
-        Place::Local => &super::FOLDERID_LOCAL_APP_DATA,
-    })
-}
-
-/// 要移除的資料夾。只有這幾個固定的位置，不接受由命令列指定的路徑。
-fn folders(
-    scope: Scope,
-    location: &dyn Fn(Place) -> Result<PathBuf, String>,
-) -> Result<Vec<PathBuf>, String> {
-    let shared = location(Place::ProgramFiles)?.join(winwebdata::FOLDER_NAME);
-    Ok(match scope {
-        Scope::Shared => vec![shared],
-        Scope::SharedAndOwn => vec![
-            shared,
-            location(Place::Roaming)?.join(IDENTIFIER),
-            location(Place::Local)?.join(IDENTIFIER),
-        ],
-    })
-}
-
-/// 移除資料夾與裡面的一切，不進入連結；本來就不存在也算完成。
+/// 移除資料夾與裡面的一切，不進入連結；本來就不存在也算完成。只有使用中才重試。
 fn remove(folder: &Path, sleep: &dyn Fn(Duration)) -> io::Result<()> {
     let mut attempt = 1;
     loop {
         match fs::remove_dir_all(folder) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
-            Err(_) if attempt < ATTEMPTS => {
+            Err(e) if in_use(&e) && attempt < ATTEMPTS => {
                 attempt += 1;
                 sleep(INTERVAL);
             }
@@ -131,8 +140,21 @@ fn remove(folder: &Path, sleep: &dyn Fn(Duration)) -> io::Result<()> {
     }
 }
 
+/// 有程式還開著裡面的檔案。資料夾「不是空的」是因為已刪除的項目要等最後一個代碼關閉才會消失。
+fn in_use(e: &io::Error) -> bool {
+    const CODES: [u32; 3] = [
+        ERROR_SHARING_VIOLATION,
+        ERROR_LOCK_VIOLATION,
+        ERROR_DIR_NOT_EMPTY,
+    ];
+    e.raw_os_error()
+        .is_some_and(|code| CODES.contains(&code.cast_unsigned()))
+}
+
 #[cfg(test)]
 mod tests {
+    use super::super::winimpersonate::test_support::lowered;
+    use super::super::{known_folder_of, FOLDERID_LOCAL_APP_DATA, FOLDERID_ROAMING_APP_DATA};
     use super::*;
     use std::cell::{Cell, RefCell};
     use std::os::windows::fs::OpenOptionsExt;
@@ -152,7 +174,7 @@ mod tests {
     }
 
     fn must_not_wait(_: Duration) {
-        panic!("removed at the first attempt");
+        panic!("must finish at the first attempt");
     }
 
     #[test]
@@ -174,32 +196,94 @@ mod tests {
         }
     }
 
+    /// 一個找不到位置或移除不了，其他的仍要處理，而且結果不可算是完成。
     #[test]
-    fn own_folders_are_removed_only_when_asked() {
-        let place = |place| Ok(PathBuf::from(format!(r"X:\{place:?}")));
-        let shared = Path::new(r"X:\ProgramFiles").join(winwebdata::FOLDER_NAME);
-        assert_eq!(folders(Scope::Shared, &place).unwrap(), [shared.as_path()]);
-        assert_eq!(
-            folders(Scope::SharedAndOwn, &place).unwrap(),
-            [
-                shared,
-                r"X:\Roaming\dev.rdswitch.app".into(),
-                r"X:\Local\dev.rdswitch.app".into()
-            ]
-        );
-        assert!(folders(Scope::Shared, &|_| Err("unknown".into())).is_err());
+    fn one_failure_does_not_stop_the_others() {
+        let (good, busy) = (PathBuf::from(r"X:\good"), PathBuf::from(r"X:\busy"));
+        let tried = RefCell::new(Vec::new());
+        let remove = |folder: &Path| {
+            tried.borrow_mut().push(folder.to_path_buf());
+            if folder == busy {
+                Err(io::ErrorKind::PermissionDenied.into())
+            } else {
+                Ok(())
+            }
+        };
+        let unknown = || Err("unknown".to_string());
+        assert!(!remove_each([unknown(), Ok(good.clone())], &remove));
+        assert!(!remove_each([Ok(busy.clone()), Ok(good.clone())], &remove));
+        assert_eq!(*tried.borrow(), [good.clone(), busy.clone(), good.clone()]);
+        assert!(remove_each([Ok(good)], &remove));
     }
 
-    /// 只查詢位置，不移除。
+    /// 只查詢位置，不移除。權杖決定是誰的資料夾，這裡是測試行程自己的帳號。
     #[test]
-    fn the_real_locations_can_be_found() {
-        for place in [Place::ProgramFiles, Place::Roaming, Place::Local] {
-            let path = location(place).unwrap();
-            assert!(path.is_absolute(), "{}", path.display());
+    fn the_real_folders_of_the_user_can_be_found() {
+        let user = lowered();
+        for (id, name) in [
+            (&FOLDERID_ROAMING_APP_DATA, "APPDATA"),
+            (&FOLDERID_LOCAL_APP_DATA, "LOCALAPPDATA"),
+        ] {
+            let found = known_folder_of(id, user.token()).unwrap();
+            assert_eq!(found.as_os_str(), std::env::var_os(name).unwrap(), "{name}");
         }
-        let same =
-            |place, name| location(place).unwrap() == Path::new(&std::env::var_os(name).unwrap());
-        assert!(same(Place::Roaming, "APPDATA") && same(Place::Local, "LOCALAPPDATA"));
+    }
+
+    /// 上層被換成連結時，`remove_dir_all` 會照樣經過它（對照組），所以要以使用者自己的權限移除：
+    /// 指向他不能更改的位置時會失敗，內容不變。
+    #[test]
+    fn a_redirected_parent_gives_nothing_beyond_the_rights_of_the_user() {
+        let base = tempfile::tempdir().unwrap();
+        let (real, link) = (base.path().join("real"), base.path().join("link"));
+        let keep = real.join(IDENTIFIER).join("keep.txt");
+        fs::create_dir_all(keep.parent().unwrap()).unwrap();
+        fs::write(&keep, "keep").unwrap();
+        junction(&link, &real);
+        let redirected = link.join(IDENTIFIER);
+
+        let refused = lowered()
+            .run(|| remove(&redirected, &must_not_wait))
+            .unwrap();
+        assert_eq!(refused.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        assert!(keep.is_file());
+
+        remove(&redirected, &must_not_wait).unwrap();
+        assert!(!keep.exists());
+    }
+
+    /// 真正的降權。需要在「以系統管理員身分執行」的終端機、且有已登入的桌面與啟用 UAC 時手動執行：
+    /// `cargo test --lib elevated_removal_uses_the_rights_of_the_desktop_user -- --ignored --nocapture`
+    /// 只在 Program Files 與暫存資料夾建立並移除自己的測試資料夾。
+    #[test]
+    #[ignore = "需要系統管理員權限與已登入的桌面"]
+    fn elevated_removal_uses_the_rights_of_the_desktop_user() {
+        let program_files =
+            super::super::known_folder(&super::super::FOLDERID_PROGRAM_FILES).unwrap();
+        let protected = tempfile::tempdir_in(program_files).unwrap();
+        let base = tempfile::tempdir().unwrap();
+        let (keep, own) = (
+            protected.path().join(IDENTIFIER).join("keep.txt"),
+            base.path().join("own"),
+        );
+        fs::create_dir(keep.parent().unwrap()).unwrap();
+        fs::write(&keep, "keep").unwrap();
+        junction(&base.path().join("link"), protected.path());
+        let user = DesktopUser::current().unwrap();
+
+        let redirected = base.path().join("link").join(IDENTIFIER);
+        let refused = user.run(|| remove(&redirected, &must_not_wait)).unwrap();
+        assert_eq!(refused.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        assert!(keep.is_file());
+
+        // 使用者自己建立的資料夾則可以移除
+        user.run(|| {
+            fs::create_dir(&own)?;
+            fs::write(own.join("cache"), "x")?;
+            remove(&own, &must_not_wait)
+        })
+        .unwrap()
+        .unwrap();
+        assert!(!own.exists());
     }
 
     /// 資料夾裡的 junction 只移除連結；NSIS 的 `RMDir /r` 會刪掉 victim 的內容。
@@ -272,6 +356,30 @@ mod tests {
         .unwrap();
         assert_eq!(waits.get(), 3);
         assert!(!data.exists());
+    }
+
+    /// 重試只為了等其他程式關閉檔案；沒有權限等其他錯誤再試也一樣，每次卻都會重新開啟路徑。
+    #[test]
+    fn only_errors_from_a_folder_in_use_are_retried() {
+        use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_DIRECTORY};
+        let error = |code: u32| io::Error::from_raw_os_error(code.cast_signed());
+        for code in [
+            ERROR_SHARING_VIOLATION,
+            ERROR_LOCK_VIOLATION,
+            ERROR_DIR_NOT_EMPTY,
+        ] {
+            assert!(in_use(&error(code)), "{code}");
+        }
+        for code in [ERROR_ACCESS_DENIED, ERROR_DIRECTORY] {
+            assert!(!in_use(&error(code)), "{code}");
+        }
+        assert!(!in_use(&io::ErrorKind::ResourceBusy.into()));
+
+        let base = tempfile::tempdir().unwrap();
+        let file = base.path().join("not-a-folder");
+        fs::write(&file, "x").unwrap();
+        assert!(remove(&file, &must_not_wait).is_err());
+        assert!(file.is_file());
     }
 
     #[test]

@@ -236,6 +236,18 @@ CI 以系統管理員權限驗證 WebView2 的位置、使用者資料夾的權�
    mklink /J "%LOCALAPPDATA%\dev.rdswitch.app\link" C:\Users\Public\rdswitch-keep
    ```
 
+9. 只在可還原的虛擬機做。重新安裝新版，在系統管理員的命令提示字元建立一般權限不能更改的資料夾，再以一般權限的命令提示字元把 `%LOCALAPPDATA%` 指向它，然後解除安裝並勾選刪除應用程式資料：
+
+   ```bat
+   rem 系統管理員
+   mkdir "C:\Program Files\rdswitch-keep\dev.rdswitch.app"
+   echo keep> "C:\Program Files\rdswitch-keep\dev.rdswitch.app\keep.txt"
+   rem 一般權限
+   reg add "HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders" /v "Local AppData" /t REG_EXPAND_SZ /d "C:\Program Files\rdswitch-keep" /f
+   ```
+
+   測完還原虛擬機。停用 UAC 並重新開機後，不更改登錄再做一次。
+
 預期：
 
 - 步驟 1 至 3：畫面正常。`app_*.log` 有「使用 WebView2」、`Program Files (x86)` 下的位置，與 `rdswitch-webview-data` 下以帳號 SID 命名的資料夾；該資料夾有 `EBWebView`，`%LOCALAPPDATA%\dev.rdswitch.app` 沒有新增或變更的檔案。步驟 2 另有兩筆忽略環境變數的警告，而且 9222 埠沒有開啟（`netstat -ano | findstr 9222`）。
@@ -243,6 +255,7 @@ CI 以系統管理員權限驗證 WebView2 的位置、使用者資料夾的權�
 - 步驟 6：檔案總管沒有權限開啟（不要按「繼續」，否則會加入自己的權限）；再次啟動時叫出既有的視窗，沒有錯誤訊息。
 - 步驟 7：先說明 `rdswitch-webview-data` 可以由非系統管理員更改並結束；刪除後正常啟動，profile 與設定都還在。
 - 步驟 8：重新安裝後正常啟動；解除安裝時詢問是否結束程式，之後沒有錯誤訊息；`rdswitch-webview-data` 與 `%LOCALAPPDATA%\dev.rdswitch.app` 消失，`C:\Users\Public\rdswitch-keep\keep.txt` 還在（測完刪除），`%APPDATA%\rdswitch` 的 profile 也還在。
+- 步驟 9：解除安裝完成，並說明有些資料無法移除；`keep.txt` 還在，日誌有 `uninstall` 錯誤。停用 UAC 時同樣有說明，`%LOCALAPPDATA%\dev.rdswitch.app` 保留。
 
 ## 收尾
 
