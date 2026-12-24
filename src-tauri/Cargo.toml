@@ -1,6 +1,6 @@
 [package]
 name = "rdswitch"
-version = "0.2.0"
+version = "0.3.0-rc.1"
 description = "System-tray app for switching RustDesk servers"
 license = "MIT"
 edition = "2021"
