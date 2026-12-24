@@ -89,9 +89,12 @@ pub enum AclError {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AceKind {
+    /// 包含條件式：不判斷條件，當成一律成立。這是它最多能給的權限，不會低估。
+    /// 正常的安裝也會有：與 Microsoft Store 應用程式共用的檔案，會帶有只給那個應用程式讀取的條件式項目。
     Allow,
+    /// 包含條件式；不論條件是否成立都不會增加權限。
     Deny,
-    /// 條件式、物件等其他種類：不解讀。
+    /// 物件等其他種類：不解讀。
     Other,
 }
 
@@ -159,6 +162,8 @@ const OWNER_SECURITY_INFORMATION: u32 = 0x1;
 const DACL_SECURITY_INFORMATION: u32 = 0x4;
 const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
 const ACCESS_DENIED_ACE_TYPE: u8 = 1;
+const ACCESS_ALLOWED_CALLBACK_ACE_TYPE: u8 = 9;
+const ACCESS_DENIED_CALLBACK_ACE_TYPE: u8 = 10;
 const INHERIT_ONLY_ACE: u8 = 0x8;
 /// SID 字串的長度上限（規格上最長約 184 字元）。
 const MAX_SID_CHARS: usize = 256;
@@ -173,7 +178,8 @@ struct Acl {
     sbz2: u16,
 }
 
-/// ACCESS_ALLOWED_ACE 與 ACCESS_DENIED_ACE 的共同配置；SID 從 `sid_start` 開始。
+/// ACCESS_ALLOWED_ACE、ACCESS_DENIED_ACE 與兩者的條件式（CALLBACK）版本的共同配置；
+/// SID 從 `sid_start` 開始，條件式的條件接在 SID 之後（不讀取）。
 #[repr(C)]
 struct AccessAce {
     kind: u8,
@@ -270,15 +276,15 @@ unsafe fn read_aces(acl: *const Acl) -> io::Result<Vec<Ace>> {
             // SAFETY: GetAce 成功時 raw 指向 ACE；所有種類都以 kind、flags 開頭。
             let (kind, flags) = unsafe { ((*ace).kind, (*ace).flags) };
             let kind = match kind {
-                ACCESS_ALLOWED_ACE_TYPE => AceKind::Allow,
-                ACCESS_DENIED_ACE_TYPE => AceKind::Deny,
+                ACCESS_ALLOWED_ACE_TYPE | ACCESS_ALLOWED_CALLBACK_ACE_TYPE => AceKind::Allow,
+                ACCESS_DENIED_ACE_TYPE | ACCESS_DENIED_CALLBACK_ACE_TYPE => AceKind::Deny,
                 _ => AceKind::Other,
             };
             // 其他種類的欄位配置不同，不讀取遮罩與 SID
             let (mask, sid) = if kind == AceKind::Other {
                 (0, String::new())
             } else {
-                // SAFETY: 這兩種 ACE 的配置就是 AccessAce，SID 緊接在遮罩之後，由系統保證有效。
+                // SAFETY: 這四種 ACE 的配置就是 AccessAce，SID 緊接在遮罩之後，由系統保證有效。
                 unsafe {
                     let sid = std::ptr::addr_of_mut!((*ace).sid_start);
                     ((*ace).mask, sid_string(sid.cast())?)
@@ -464,6 +470,70 @@ mod tests {
         assert_eq!(accepted(MODIFY), [false, false, true]);
         assert_eq!(accepted(READ_EXECUTE), [true, true, true]);
         assert_eq!(accepted(READ_EXECUTE | DELETE), [false, false, true]);
+    }
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            text: *const u16,
+            revision: u32,
+            descriptor: *mut *mut c_void,
+            size: *mut u32,
+        ) -> i32;
+        fn GetSecurityDescriptorDacl(
+            descriptor: *mut c_void,
+            present: *mut i32,
+            dacl: *mut *mut Acl,
+            defaulted: *mut i32,
+        ) -> i32;
+    }
+
+    /// 由系統把 SDDL 轉成真正的 ACL，再以正式的程式讀出；不更改任何檔案。
+    fn aces_from_sddl(sddl: &str) -> Vec<Ace> {
+        let text: Vec<u16> = sddl.encode_utf16().chain([0]).collect();
+        let mut descriptor = null_mut();
+        // SAFETY: text 以 NUL 結尾；descriptor 是有效的輸出指標，不需要長度時傳 null（文件允許）。
+        let converted = unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                text.as_ptr(),
+                1, // SDDL_REVISION_1
+                &mut descriptor,
+                null_mut(),
+            )
+        };
+        assert_ne!(converted, 0, "{sddl}: {}", io::Error::last_os_error());
+        let _descriptor = Local(descriptor); // 文件要求以 LocalFree 釋放
+        let (mut present, mut defaulted) = (0, 0);
+        let mut dacl: *mut Acl = null_mut();
+        // SAFETY: descriptor 有效；三個輸出指標都有效。
+        let read = unsafe {
+            GetSecurityDescriptorDacl(descriptor, &mut present, &mut dacl, &mut defaulted)
+        };
+        assert!(read != 0 && present != 0 && !dacl.is_null(), "{sddl}");
+        // SAFETY: dacl 指向 _descriptor 內的有效 ACL，在它釋放之前讀完。
+        unsafe { read_aces(dacl) }.unwrap()
+    }
+
+    /// 條件不影響判斷：只能讀取的接受（取自 WebView2 正常安裝的 telclient.dll），能寫入的拒絕。
+    #[test]
+    fn conditional_entries_count_as_if_the_condition_were_met() {
+        const CONDITION: &str = r#"(WIN://SYSAPPID Contains "Example_8wekyb3d8bbwe")"#;
+        let verdict = |kind: &str, mask: u32| {
+            let aces = aces_from_sddl(&format!("D:({kind};;{mask:#x};;;BU;{CONDITION})"));
+            assert_eq!((aces[0].mask, aces[0].sid.as_str()), (mask, USERS));
+            check(&admin_owned(aces), OthersMay::READ)
+        };
+        assert_eq!(verdict("XA", READ_EXECUTE), Ok(()));
+        let sid = USERS.to_owned();
+        assert_eq!(
+            verdict("XA", FULL),
+            Err(Violation::Writable { sid, mask: FULL })
+        );
+        assert_eq!(verdict("XD", FULL), Ok(()));
+        // 物件種類的配置不同，仍然不解讀
+        let object = "D:(OA;;CR;ab721a53-1e2f-11d0-9819-00aa0040529b;;BU)";
+        let result = check(&admin_owned(aces_from_sddl(object)), OthersMay::READ);
+        assert_eq!(result, Err(Violation::UnknownEntry));
     }
 
     fn open(p: &Path) -> File {
