@@ -165,7 +165,13 @@ pub fn install(
         .open(&package)?
         .write_all(archive)?;
     let staged = dir.join("new.app");
-    extract(&package, &staged, UNPACK_LIMIT)?;
+    extract(&package, &staged, UNPACK_LIMIT).map_err(|e| match e.kind() {
+        // 解開的內容不是 App：原文只寫入日誌
+        io::ErrorKind::InvalidData => {
+            MacUpdateError::RootStep(rootstep::unverifiable(&e.to_string()))
+        }
+        _ => e.into(),
+    })?;
     // 直接替換的路徑只有這一次比對；需要授權時 root 會在安裝前再比對一次
     ensure_newer(&staged, bundle)?;
     match replace(bundle, &staged, &SYSTEM_MOVES) {
@@ -993,11 +999,19 @@ mod tests {
     #[test]
     fn a_broken_archive_leaves_the_app_alone() {
         let s = Sandbox::new();
-        for bad in [&b"not a gzip"[..], &targz(&[])] {
-            let r = install(&s.app(), bad, &s.path("temp"), &never_as_root);
-            assert!(matches!(r, Err(MacUpdateError::Io(_))), "{r:?}");
-            s.assert_untouched();
-        }
+        let r = install(&s.app(), b"not a gzip", &s.path("temp"), &never_as_root);
+        assert!(matches!(r, Err(MacUpdateError::Io(_))), "{r:?}");
+        s.assert_untouched();
+        // 解得開但內容不是 App：回報翻譯過的說明
+        let r = install(&s.app(), &targz(&[]), &s.path("temp"), &never_as_root);
+        assert!(
+            matches!(
+                r,
+                Err(MacUpdateError::RootStep(RootStepError::Unverifiable))
+            ),
+            "{r:?}"
+        );
+        s.assert_untouched();
     }
 
     #[test]
