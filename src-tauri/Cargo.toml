@@ -18,7 +18,7 @@ name = "rdswitch"
 path = "src/main.rs"
 test = false
 
-# macOS 免密碼切換的 root 小工具（docs/adr/0001）。需要 `--features macos-helper` 才會建置，
+# macOS 伺服器切換服務的 root 小工具（docs/adr/0001）。需要 `--features macos-helper` 才會建置，
 # 由 tauri.macos.conf.json 開啟，所以只有 macOS 的 App 會附帶。邏輯在 src/machelper，由 lib 的測試涵蓋。
 [[bin]]
 name = "rdswitch-helper"
