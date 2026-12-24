@@ -40,13 +40,17 @@ function createPasswordlessView(api, notify) {
     }
   }
 
-  function messageText(s) {
+  // 名稱可以含有改變文字方向的字元；隔離起來，才不會把旁邊的字也重新排列
+  const nameHtml = (name) => `<bdi>${esc(name)}</bdi>`;
+
+  function messageHtml(s) {
     if (s.busy === "enable") return "";
-    if (s.busy) return t("pwl.waiting");
-    if (s.done) return doneText(s);
+    if (s.busy) return esc(t("pwl.waiting"));
+    if (s.done) return esc(doneText(s));
     const asked = (s.rows || []).find((r) => r.asked);
     if (!asked) return "";
-    return asked.changed ? t("pwl.asked_changed", { name: s.asked }) : t("pwl.asked", { name: s.asked });
+    const text = asked.changed ? t("pwl.asked_changed") : t("pwl.asked");
+    return esc(text).replace("{name}", () => nameHtml(s.asked));
   }
 
   function installText(s) {
@@ -68,13 +72,13 @@ function createPasswordlessView(api, notify) {
 
   // 四個欄位都要完整列出：核准的是全部內容，只看位址無法察覺中繼、API 或公鑰被改過
   function rowHtml(r) {
-    const name = r.names.length ? r.names.join(" / ") : t("pwl.orphan");
+    const name = r.names.length ? r.names.map(nameHtml).join(" / ") : esc(t("pwl.orphan"));
     const details = `pwl-d-${esc(r.id)}`;
     const fields = r.official
       ? `<p class="check-fields" id="${details}">${esc(t("row.official"))}</p>`
       : `<dl class="check-fields" id="${details}">${r.fields.map(fieldHtml).join("")}</dl>`;
     return `<li${r.asked ? ' class="asked"' : ""}><label class="check"><input type="checkbox" data-id="${esc(r.id)}" aria-describedby="${details}">
-      <span class="check-name">${esc(name)}${badgeHtml(r)}</span></label>${fields}</li>`;
+      <span class="check-name">${name}${badgeHtml(r)}</span></label>${fields}</li>`;
   }
 
   function renderRows(s) {
@@ -99,7 +103,7 @@ function createPasswordlessView(api, notify) {
     if (s.busy !== "enable") $("pwl-enable").checked = !!s.enabled;
     $("pwl-enable").disabled = !s.canToggle;
     renderRows(s);
-    setText($("pwl-message"), messageText(s)); // 沒有內容時仍保留元素，螢幕閱讀器才會播報之後的變化
+    setHtml($("pwl-message"), messageHtml(s)); // 沒有內容時仍保留元素，螢幕閱讀器才會播報之後的變化
     setText($("pwl-err"), s.error); // 後端字串只用 textContent，不當 HTML
     $("pwl-err").hidden = !s.error;
     $("pwl-install").hidden = !s.install;

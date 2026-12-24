@@ -275,7 +275,7 @@ test("已核准的直接切換；還沒核准的先開啟對話框，不送出�
   await app.use("b");
   assert.deepEqual(app.sent(), []);
   assert.equal(app.$("pwl").open, true);
-  assert.match(app.$("pwl-message").textContent, /「b」的設定還沒有核准/);
+  assert.match(app.$("pwl-message").innerHTML, /「<bdi>b<\/bdi>」的設定還沒有核准.*不是你自己新增或修改的，請勿核准/);
   const box = app.$("pwl-list").querySelectorAll("input").find((b) => b.dataset.id === "b0");
   assert.equal(box.checked, false, "要由使用者核對後自己勾選");
   assert.equal(app.$("pwl-apply").disabled, true);
@@ -293,22 +293,29 @@ test("內容被改過的伺服器：列出全部欄位、原本的值，並提�
   const app = await boot(installed({ servers: [approved(DEFAULT), approved(A), TAMPERED] }));
   await app.use("b");
   assert.deepEqual(app.sent(), []);
-  assert.match(app.$("pwl-message").textContent, /「b」的設定與已核准的不同.*確定是你自己改的/);
+  assert.match(app.$("pwl-message").innerHTML, /「<bdi>b<\/bdi>」的設定與已核准的不同.*確定是你自己改的/);
   const row = app.$("pwl-list").innerHTML.split("<li").find((li) => li.includes("e0"));
   assert.equal(row.match(/<dt>/g).length, 4);
   assert.equal(row.match(/class="changed"/g).length, 2);
   for (const text of ["與已核准的不同", "b.example.com", "relay.evil.example", "已核准的是 （空白）", "NEWKEY", "已核准的是 OLDKEY"]) assert.ok(row.includes(text), text);
 });
 
-test("名稱與內容以純文字顯示", async () => {
-  const evil = { ...B, names: ['<img src=x onerror="1">'], fields: fields("<b>"), similar: fields("<i>") };
+test("名稱與內容以純文字顯示，名稱各自隔離文字方向", async () => {
+  const name = '<img src=x onerror="1">$&{name}\u202e';
+  const evil = { ...B, names: [name, "b"], fields: fields("<b>"), similar: fields("<i>") };
   const app = await boot(installed({ servers: [evil] }));
   app.$("open-pwl").onclick();
   await settle();
   const html = app.$("pwl-list").innerHTML;
-  assert.ok(html.includes("&lt;img src=x onerror=&quot;1&quot;&gt;") && html.includes("&lt;b&gt;"));
+  const shown = "<bdi>&lt;img src=x onerror=&quot;1&quot;&gt;$&amp;{name}\u202e</bdi>";
+  assert.ok(html.includes(`${shown} / <bdi>b</bdi>`) && html.includes("&lt;b&gt;"));
   assert.ok(html.includes("&lt;i&gt;"));
   assert.ok(!html.includes("<img") && !html.includes("<b>") && !html.includes("<i>"));
+
+  const asked = await boot(installed({ servers: [evil] }), { profiles: [{ name, server: "b", active: false }] });
+  await asked.use(name);
+  const message = asked.$("pwl-message").innerHTML;
+  assert.ok(message.includes(`「${shown}」`) && !message.includes("<img"), message);
 });
 
 test("等待授權時關閉對話框，結果改用提示訊息顯示", async () => {
@@ -318,7 +325,7 @@ test("等待授權時關閉對話框，結果改用提示訊息顯示", async ()
   await settle();
   await app.click("pwl-uninstall");
   assert.equal(app.$("pwl-uninstall").disabled, true);
-  assert.match(app.$("pwl-message").textContent, /管理員密碼/);
+  assert.match(app.$("pwl-message").innerHTML, /管理員密碼/);
   app.$("pwl").close();
   finish("解除安裝沒有完成");
   await settle();
