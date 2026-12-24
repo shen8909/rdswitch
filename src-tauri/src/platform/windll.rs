@@ -54,7 +54,9 @@ mod tests {
     #[test]
     fn a_dll_next_to_the_app_is_not_loaded_by_name() {
         let system = crate::platform::known_folder(&crate::platform::FOLDERID_SYSTEM).unwrap();
-        let name = format!("rdswitch-planted-{}.dll", std::process::id());
+        // 副檔名故意不用 .dll：依檔名搜尋的順序相同，但同時進行的測試檢查這個資料夾時
+        // （見 winexetrust.rs，所有 .dll 都會開啟檢查）不會碰到這個正在建立或移除的檔案。
+        let name = format!("rdswitch-planted-{}.planted", std::process::id());
         let planted = Planted(std::env::current_exe().unwrap().with_file_name(&name));
         fs::copy(system.join("version.dll"), &planted.0).unwrap();
 
