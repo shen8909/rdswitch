@@ -11,9 +11,9 @@
 use super::winlaunch::{self, LaunchError};
 use super::{winproc, winreg};
 use crate::account::{AccountSource, Desktop};
-use std::io;
 use std::os::windows::io::{AsRawHandle, OwnedHandle};
 use std::ptr::{null, null_mut};
+use std::{fmt, io};
 use windows_sys::Win32::Security::{
     GetTokenInformation, LookupAccountNameW, SidTypeUser, TokenElevationTypeDefault, TokenUser,
     SECURITY_MAX_SID_SIZE, TOKEN_USER,
@@ -39,6 +39,21 @@ impl Sid {
         // 版本與數量各 1 位元組、識別碼授權單位 6 位元組，之後每個子授權單位 4 位元組
         let length = 8 + 4 * usize::from(count);
         bytes.get(..length).map(|sid| Self(sid.to_vec()))
+    }
+}
+
+/// 一般的文字格式，例如 `S-1-5-21-1-2-3-1001`；只有英數字與 `-`，可以當成資料夾名稱。
+impl fmt::Display for Sid {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // `parse` 已確認長度：版本、數量、6 位元組的授權單位（大端序），之後每 4 位元組一個子授權單位
+        let authority = self.0[2..8]
+            .iter()
+            .fold(0u64, |value, &byte| value << 8 | u64::from(byte));
+        write!(f, "S-{}-{authority}", self.0[0])?;
+        for part in self.0[8..].as_chunks().0 {
+            write!(f, "-{}", u32::from_le_bytes(*part))?;
+        }
+        Ok(())
     }
 }
 
@@ -228,6 +243,15 @@ mod tests {
         let mut other = sid.clone();
         other[24] ^= 1; // 只有最後的帳號編號不同
         assert_ne!(Sid::parse(&other), Sid::parse(&sid));
+    }
+
+    #[test]
+    fn sid_has_the_usual_text_form() {
+        assert_eq!(Sid(person()).to_string(), "S-1-5-21-1-2-3-1001");
+        let system = Sid::parse(&[1, 1, 0, 0, 0, 0, 0, 5, 18, 0, 0, 0]).unwrap();
+        assert_eq!(system.to_string(), "S-1-5-18");
+        let largest = Sid::parse(&[1, 1, 0, 0, 0, 0, 1, 0, 255, 255, 255, 255]).unwrap();
+        assert_eq!(largest.to_string(), "S-1-256-4294967295");
     }
 
     #[test]

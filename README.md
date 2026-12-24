@@ -65,6 +65,10 @@ On Windows, the app runs the RustDesk registered as a service with administrator
 
 On Windows, the app also applies the same rules to **its own install location** every time it starts (the executable, the DLLs in its folder, and every folder above). If someone other than an administrator could change any of these, or if this cannot be confirmed, the app explains why, writes it to the log and exits, because other programs could gain administrator rights by replacing its files. The default `Program Files` location passes; only an install into a custom folder can be affected, and updates keep using that folder. If this happens, run the installer again, change the folder to `C:\Program Files\rdswitch` (the installer fills in the previous location), then delete `rdswitch.exe` and `uninstall.exe` from the previous location; your profiles and settings are kept. If `Program Files` itself is a link on your computer (for example because it was moved to another drive), the app can start, switch a RustDesk installed there, and update itself as long as only administrators can change the link, the actual location, and every folder above either of them; a link that leads to a network location, or that other users can change, is refused. A junction you create yourself in the root of a drive (`mklink /J`) usually inherits permissions that let every user change it, so tighten the link itself first, in an administrator Command Prompt: `icacls "C:\Program Files" /inheritance:r /grant:r *S-1-5-32-544:F *S-1-5-18:F *S-1-5-32-545:RX /L` (without `/L`, the command changes the folder the link points to). Then restart the computer: a program that opened the link while it could still be changed keeps that access until it closes it. If the app does not start because the link is refused, the message shows the actual location to install to instead; both are the same folder, so do not delete the files in it. If a file is merely in use by another program (such as antivirus software), the app retries for about 1.5 seconds and exits only if it still cannot check; start it again later, there is no need to reinstall. The check has one limit: Windows loads some DLLs before the program itself starts, so a malicious DLL already placed in the install folder may run first, and the check cannot stop it.
 
+On Windows, the app shows its window with Microsoft Edge WebView2, which then runs with administrator privileges too. The app therefore only accepts a WebView2 that is **installed for all users (per machine) and is version 150 or later**, applies the same rules to its files, and always ignores `WEBVIEW2_*` environment variables. A copy installed for a single user can be changed by other programs, and older versions accept settings that other programs can change. If the requirements are not met, the app explains why, writes it to the log and exits. Windows 11 and most Windows 10 computers already have the per-machine version and keep it up to date, so nothing needs to be done. If the per-machine version is missing or older than 150, this app's installer and in-app updates install or update it as well (an internet connection is needed); if that fails they stop, never fall back to a single-user copy, and leave the installed app as it is. To install or update it yourself, download [Microsoft's WebView2 installer](https://developer.microsoft.com/microsoft-edge/webview2/consumer/), right-click it and choose “Run as administrator”. On Windows 7, 8.1, Server 2012 and 2012 R2, WebView2 stops at version 109, so the app cannot be used there.
+
+WebView2 keeps its own data (such as caches) in `C:\Program Files\rdswitch-webview-data`, with one subfolder per account. Only administrators can access it, because the browser reads what is stored there. If the folder cannot be created, or other users can change it, the app explains why and exits. It holds no profiles or settings: you can delete it while the app is closed, the next start creates it again, and uninstalling removes it. Opening it in File Explorer and choosing “Continue” may permanently add permissions for your own account, after which the app refuses to start; deleting the whole folder fixes that. `%LOCALAPPDATA%\dev.rdswitch.app`, used up to 0.2.0, is no longer used: delete it yourself, or tick the option to delete the application data when uninstalling (it is deleted with your normal, non-administrator rights; with UAC turned off that is not possible, so it is kept and you are told). That option does not delete profiles or settings.
+
 When switching a portable / no-service RustDesk on Windows, the app reopens RustDesk with the **desktop user's normal privileges**; it does not inherit administrator rights. If privileges cannot be lowered (for example Explorer is not running), the app shows an error instead of starting RustDesk as administrator, and you need to open RustDesk yourself. The only exception is a computer whose desktop has no normal privileges to begin with (UAC is turned off, or you are signed in as the built-in Administrator): RustDesk is then reopened as administrator, the same as when you double-click it yourself.
 
 Because that task runs the app with the highest privileges at every logon, the app only creates it when it is installed under `Program Files`, where regular users cannot replace the executable. The Windows installer therefore installs per machine (`Program Files`) in releases after 0.1.3. **If you installed 0.1.3 or earlier** (a per-user install under `%LOCALAPPDATA%`), "Start at login" is refused there: uninstall that version and install the new one; your profiles and settings in `%APPDATA%\rdswitch` are kept. A task left behind by the old version still points to the old location, so the new version shows "Start at login" as off, together with a warning and a button that removes the old task; turning the option on also replaces it. The task also runs on battery power and has no time limit; tasks created by 0.2.0 or earlier stop when the laptop is unplugged and after 72 hours, so turn the option off and on once to update them. Uninstalling also removes the task that starts this app (in-app updates keep it).
@@ -113,7 +117,7 @@ The app can check for a newer version and install it in place — no need to dow
 
 - No telemetry, analytics or accounts.
 - Profiles (including public keys) are stored in plain text in the app data folder (permissions `0600` on macOS/Linux). They never leave your computer.
-- The only network traffic is: the TCP/UDP status probes to *the servers you configured*, and — if the updater is configured — the update check against the release feed.
+- The app's only network traffic is: the TCP/UDP status probes to *the servers you configured*, and — if the updater is configured — the update check and download from the release feed. On Windows, the installer also connects to Microsoft if WebView2 has to be installed or updated.
 
 ## Data locations
 
@@ -194,7 +198,7 @@ Before announcing it, test the whole chain once with a prerelease, as described 
 5. Run the installer from `src-tauri/target/release/bundle/nsis/` (it replaces the installed rdswitch; profiles are kept). A few seconds after start the banner should offer `0.3.0-rc.1`. Choose *Update now*, then confirm that the app restarts, reports the new version and still has your profiles.
 6. The installed prerelease uses the official feed again, so it updates to `0.3.0` once that is published. Remove the test folder with `git worktree remove ../rdswitch-old`.
 
-For Linux and macOS, follow sections 5 and 6 of [docs/release-checklist.md](docs/release-checklist.md) (in Chinese).
+For Linux and macOS, follow sections 16 and 17 of [docs/release-checklist.md](docs/release-checklist.md) (in Chinese).
 
 **Signature tests.** `src-tauri/tests/updater_e2e.rs` runs the real updater plugin against a local fake feed, without installing anything. It checks that a genuine update verifies and downloads byte-for-byte, that a tampered file, a wrong key, and a forged higher version number are all rejected, and what `requireSignedVersion` protects against. A plain `cargo test` (and CI) runs them with throwaway keys generated in memory. To run them against a real signed installer instead, set all three variables below:
 
@@ -216,7 +220,20 @@ src/                  Front end (plain HTML/CSS/JS, no bundler): top bar + statu
   i18n.js             Front-end dictionaries (UI text)
 src-tauri/src/
   platform.rs         Platform adapter: paths, privileges, RustDesk lookup & service detection,
-                      --option, start-at-login, system language (the only place that checks the OS)
+  platform/           --option, start-at-login, system language, file trust checks and update
+                      installation (per-OS implementations)
+  switch.rs           Switches a set of options: read old values, write, verify, roll back
+  elevate.rs          Builds and parses the elevated command on Linux
+  trust.rs            Whether a program may be run as root
+  account.rs          What to turn off when the signed-in and running accounts differ
+  autostart.rs        Safety checks for the Windows startup task
+  gate.rs             One settings-changing operation at a time
+  updater.rs          In-app updates (records in updater/)
+  logging.rs          Application and action logs (implementation in logging/)
+  backup.rs           RustDesk config backups and their clean-up
+  atomicfile.rs       Atomic file writes
+  validate.rs         Field format validation
+  cache.rs            Shares a query result for a short time
   tomledit.rs         Edits only [options] in RustDesk2.toml; everything else is kept as is
   parse.rs            Parser for the "paste config text" box (config string / JSON / labelled text)
   probe.rs            Server status: TCP connect + UDP protocol probe (DNS lookups are time-boxed)

@@ -34,7 +34,7 @@ const ADMIN_PRIVATE_DIR: &str = "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)";
 /// 不符，或 `path` 經過連結而落在別處就失敗。`path` 必須是長檔名形式。
 /// 持有期間資料夾與它的上層都無法改名或刪除。
 pub fn prepare_dir(path: &Path) -> io::Result<File> {
-    create_dir_with(path, ADMIN_PRIVATE_DIR)?;
+    create_dir(path)?;
     let dir = securefs::open_in_place(path, Sharing::ReadWrite)?
         .ok_or_else(|| io::Error::new(io::ErrorKind::PermissionDenied, "redirected elsewhere"))?;
     if !dir.metadata()?.is_dir() {
@@ -42,6 +42,12 @@ pub fn prepare_dir(path: &Path) -> io::Result<File> {
     }
     winacl::verify_admin_private(&dir)?;
     Ok(dir)
+}
+
+/// 建立只有 SYSTEM 與 Administrators 能存取的資料夾，上層必須存在。已存在時不更動也不檢查，
+/// 使用之前必須由呼叫端確認權限。
+pub fn create_dir(path: &Path) -> io::Result<()> {
+    create_dir_with(path, ADMIN_PRIVATE_DIR)
 }
 
 /// 開啟檔案（不存在就建立）供讀寫，並確認一般使用者連讀取都不行；既有檔案的權限不符就失敗。
