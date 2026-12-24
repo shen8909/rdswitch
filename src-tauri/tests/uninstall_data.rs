@@ -1,5 +1,5 @@
 //! 解除安裝程式以 `rdswitch.exe --remove-data` 移除資料（見 src/platform/winuninstall.rs 與
-//! windows/hooks.nsh）。這裡執行編譯出來的主程式，確認它只做這件事就結束，不會啟動畫面。
+//! windows/remove-data.nsh）。這裡執行編譯出來的主程式，確認它只做這件事就結束，不會啟動畫面。
 #![cfg(windows)]
 
 use std::path::Path;

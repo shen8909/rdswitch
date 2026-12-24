@@ -229,6 +229,11 @@ fn check_autostart_account(enabled: bool) -> Result<(), String> {
     Ok(())
 }
 
+/// 同 `run_exclusive`。沒有執行時不查詢排程原本指向哪裡，只記要變成什麼。
+fn run_autostart(enabled: bool, f: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
+    run_exclusive("autostart.set", autostart_audit_target(enabled, false), f)
+}
+
 fn set_autostart_inner(app: &AppHandle, enabled: bool) -> Result<(), String> {
     let target = autostart_audit_target(enabled, foreign_autostart_task().is_some());
     let result = logging::audited("autostart.set", target, || apply_autostart(app, enabled));
@@ -417,22 +422,34 @@ fn refresh_tray(app: &AppHandle) {
     let _ = app.emit("changed", ());
 }
 
-/// 取得操作鎖之前的檢查；不通過時留下失敗的操作紀錄，與在鎖內失敗時相同。
+/// 操作還沒開始就被拒絕時，留下失敗的操作紀錄，與操作本身失敗時相同。
+fn record_refusal(action: &str, target: &str, reason: &str) {
+    logging::in_scope(&logging::new_correlation_id(), || {
+        logging::failure(action, target, reason)
+    });
+}
+
+/// 取得操作鎖之前的檢查；不通過時留下操作紀錄。
 fn checked_first(
     action: &str,
     target: &str,
     check: impl FnOnce() -> Result<(), String>,
 ) -> Result<(), String> {
-    check().inspect_err(|e| {
-        logging::in_scope(&logging::new_correlation_id(), || {
-            logging::failure(action, target, e)
-        })
-    })
+    check().inspect_err(|e| record_refusal(action, target, e))
+}
+
+/// 執行與其他行程互斥、自己會記錄結果的操作；等不到其他行程而沒有執行時，由這裡記錄。
+fn run_exclusive<T>(
+    action: &str,
+    target: &str,
+    f: impl FnOnce() -> Result<T, String>,
+) -> Result<T, String> {
+    OPERATIONS.run(|e| record_refusal(action, target, e), f)
 }
 
 fn do_switch(name: &str) -> Result<(), String> {
     checked_first("profile.switch", name, profiles::ensure_account)?;
-    OPERATIONS.run(|| {
+    run_exclusive("profile.switch", name, || {
         let result = logging::audited("profile.switch", name, || {
             // 切換途中行程可能被結束，先留下「已開始」
             logging::audit("profile.switch", name, logging::Outcome::Started);
@@ -481,7 +498,7 @@ fn handle_menu(app: &AppHandle, id: &str) {
             let target = id == AUTOSTART_ON;
             std::thread::spawn(move || {
                 let changed = check_autostart_account(target).and_then(|()| {
-                    OPERATIONS.run(|| {
+                    run_autostart(target, || {
                         change_to(target, autostart_enabled(&app), |on| {
                             set_autostart_inner(&app, on)
                         })
@@ -646,7 +663,7 @@ fn save_profile(
         Some(old) if old == profile.name => ("profile.update", profile.name.clone()),
         Some(old) => ("profile.update", format!("{old} -> {}", profile.name)),
     };
-    OPERATIONS.run(|| {
+    run_exclusive(action, &target, || {
         logging::audited(action, &target, || {
             profiles::save_as(old_name.as_deref(), profile)
         })
@@ -657,7 +674,9 @@ fn save_profile(
 
 #[tauri::command(async)]
 fn delete_profile(app: AppHandle, name: String) -> Result<(), String> {
-    OPERATIONS.run(|| logging::audited("profile.delete", &name, || profiles::delete(&name)))?;
+    run_exclusive("profile.delete", &name, || {
+        logging::audited("profile.delete", &name, || profiles::delete(&name))
+    })?;
     refresh_tray(&app);
     Ok(())
 }
@@ -752,7 +771,7 @@ async fn install_update(app: AppHandle) -> Result<(), String> {
 #[tauri::command(async)]
 fn set_autostart(app: AppHandle, enabled: bool) -> Result<(), String> {
     check_autostart_account(enabled)?;
-    OPERATIONS.run(|| set_autostart_inner(&app, enabled))?;
+    run_autostart(enabled, || set_autostart_inner(&app, enabled))?;
     refresh_tray(&app);
     Ok(())
 }

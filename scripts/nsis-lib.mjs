@@ -19,7 +19,7 @@ function block(lines, start, end) {
 
 const indexesOf = (lines, pattern) => lines.flatMap((line, i) => (pattern.test(line) ? [i] : []));
 
-// 範本「刪除應用程式資料」的內容。hooks.nsh 的 NSIS_HOOK_PREUNINSTALL 讓範本略過它，並自己清除其中的登錄
+// 範本「刪除應用程式資料」的內容。remove-data.nsh 讓範本略過它，並自己清除其中的登錄
 const REGISTRY_CLEANUP = [
   'DeleteRegKey SHCTX "${MANUPRODUCTKEY}"',
   'DeleteRegKey /ifempty SHCTX "${MANUKEY}"',
@@ -36,6 +36,8 @@ const APP_DATA_CLEANUP = [
   'RmDir /r "$LOCALAPPDATA\\${BUNDLEID}"',
   "${EndIf}",
 ];
+// 範本結束本程式的方式，掛鉤移除資料之前也這樣做
+const CLOSE_APP = '!insertmacro CheckIfAppIsRunning "$INSTDIR\\${MAINBINARYNAME}.exe" "${PRODUCTNAME}"';
 // 會進入 junction，刪除連結指向的內容
 const RECURSIVE_DELETE = /^RMDir\s+(\/REBOOTOK\s+)?\/r\b/i;
 
@@ -81,17 +83,42 @@ export function checkInstallerScript(text) {
     problems.push("範本直接呼叫 RunMainBinary，不經過被取代的完成頁");
   }
 
-  return [...problems, ...checkUninstall(lines), ...checkWebview2(lines, page[0] ?? Infinity)];
+  const uninstall = block(lines, /^Section\s+Uninstall$/, "SectionEnd");
+  return [
+    ...problems,
+    ...checkClosing(lines, install, uninstall),
+    ...checkUninstall(lines, uninstall ?? []),
+    ...checkWebview2(lines, page[0] ?? Infinity),
+  ];
+}
+
+// 掛鉤要先取得操作鎖，範本才可以強制關閉執行中的程式，否則會中斷別人的切換
+function checkClosing(lines, install, uninstall) {
+  const problems = [];
+  const closing = /^!insertmacro\s+CheckIfAppIsRunning\b|RmShutdown|KillProcess/;
+  const sections = [
+    ["Section Install", install ?? [], "!insertmacro NSIS_HOOK_PREINSTALL"],
+    ["Section Uninstall", uninstall ?? [], "!insertmacro NSIS_HOOK_PREUNINSTALL"],
+  ];
+  for (const [name, body, hook] of sections) {
+    const hooked = body.indexOf(hook);
+    const closes = body.findIndex((line) => closing.test(line));
+    if (hooked === -1 || closes === -1 || closes < hooked) {
+      problems.push(`${name} 必須先插入 ${hook.split(" ")[1]}，才以 CheckIfAppIsRunning 關閉執行中的程式`);
+    }
+  }
+  const known = sections.reduce((sum, [, body]) => sum + indexesOf(body, closing).length, 0);
+  if (indexesOf(lines, closing).length !== known) {
+    problems.push("範本在兩個區段以外關閉執行中的程式，不受操作鎖保護");
+  }
+  return problems;
 }
 
 // 解除安裝時由掛鉤移除 WebView2 的資料夾（需要還沒刪除的執行檔）與操作鎖，更新時則保留
-function checkUninstall(lines) {
+function checkUninstall(lines, uninstall) {
   const problems = [];
-  const uninstall = block(lines, /^Section\s+Uninstall$/, "SectionEnd") ?? [];
-
   const before = uninstall.indexOf("!insertmacro NSIS_HOOK_PREUNINSTALL");
-  // 掛鉤以同樣的方式結束本程式
-  const closed = uninstall.indexOf('!insertmacro CheckIfAppIsRunning "$INSTDIR\\${MAINBINARYNAME}.exe" "${PRODUCTNAME}"');
+  const closed = uninstall.indexOf(CLOSE_APP);
   const deleted = uninstall.indexOf('Delete "$INSTDIR\\${MAINBINARYNAME}.exe"');
   const after = uninstall.indexOf("!insertmacro NSIS_HOOK_POSTUNINSTALL");
   if (before === -1 || !(before < closed && closed < deleted && deleted < after) || !lines.includes("Var UpdateMode")) {
@@ -103,7 +130,7 @@ function checkUninstall(lines) {
   }
 
   if (!lines.includes("Var DeleteAppDataCheckboxState") || !includesAll(uninstall.slice(before + 1), APP_DATA_CLEANUP)) {
-    problems.push("範本「刪除應用程式資料」的內容已改變，hooks.nsh 的 NSIS_HOOK_PREUNINSTALL 要同步更新");
+    problems.push("範本「刪除應用程式資料」的內容已改變，remove-data.nsh 要同步更新");
   }
   const skipped = indexesOf(APP_DATA_CLEANUP, RECURSIVE_DELETE).length;
   if (indexesOf(lines, RECURSIVE_DELETE).length !== skipped) {
@@ -135,7 +162,10 @@ function checkWebview2(lines, finishPage) {
   return problems;
 }
 
-/** 檢查 hooks.nsh 與程式啟動時的要求一致（src-tauri/src/platform/winwebview.rs）；回傳問題清單。 */
+/**
+ * 檢查自己的掛鉤（hooks.nsh 與它載入的檔案，合成一段文字）：WebView2 的處理與程式啟動時的要求一致
+ * （src-tauri/src/platform/winwebview.rs），移除資料時不進入 junction。回傳問題清單。
+ */
 export function checkHooks(text) {
   const lines = statements(text);
   const problems = [];
@@ -172,16 +202,42 @@ export function checkHooks(text) {
   }
 
   if (lines.some((line) => RECURSIVE_DELETE.test(line))) {
-    problems.push("hooks.nsh 使用了 RMDir /r：它會進入 junction，刪除連結指向的內容");
+    problems.push("掛鉤使用了 RMDir /r：它會進入 junction，刪除連結指向的內容");
   }
+  // 取得操作鎖之後、更新以外才結束本程式並移除資料；移除要用執行檔，所以在範本刪除它之前
   const uninstall = block(lines, /^!macro\s+NSIS_HOOK_PREUNINSTALL$/, "!macroend") ?? [];
-  const skip = ["${If} $DeleteAppDataCheckboxState = 1", "StrCpy $DeleteAppDataCheckboxState 0", ...REGISTRY_CLEANUP];
-  if (uninstall[0] !== "${If} $UpdateMode <> 1" || !includesAll(uninstall, skip)) {
-    problems.push("hooks.nsh 沒有讓範本略過「刪除應用程式資料」：範本的 RMDir /r 會進入 junction");
+  const steps = ["${If} $UpdateMode <> 1", CLOSE_APP, "!insertmacro RDSWITCH_REMOVE_DATA", "${EndIf}"];
+  if (!/^!insertmacro RDSWITCH_HOLD_LOCK\b/.test(uninstall[0] ?? "") || !includesAll(uninstall, steps)) {
+    problems.push("NSIS_HOOK_PREUNINSTALL 沒有在取得操作鎖並結束本程式之後移除資料，或更新時也移除");
   }
-  const run = uninstall.findIndex((line) => line.startsWith("ExecWait "));
-  if (uninstall[run - 2] !== "${If} $R8 == $INSTDIR") {
-    problems.push("hooks.nsh 沒有確認 $INSTDIR 是登錄的安裝位置就執行其中的程式");
+  const remove = block(lines, /^!macro\s+RDSWITCH_REMOVE_DATA$/, "!macroend") ?? [];
+  const skip = ["${If} $DeleteAppDataCheckboxState = 1", "StrCpy $DeleteAppDataCheckboxState 0", ...REGISTRY_CLEANUP];
+  if (!includesAll(remove, skip)) {
+    problems.push("remove-data.nsh 沒有讓範本略過「刪除應用程式資料」：範本的 RMDir /r 會進入 junction");
+  }
+  const run = remove.findIndex((line) => line.startsWith("ExecWait "));
+  if (remove[run - 2] !== "${If} $R8 == $INSTDIR") {
+    problems.push("remove-data.nsh 沒有確認 $INSTDIR 是登錄的安裝位置就執行其中的程式");
+  }
+  return problems;
+}
+
+const RELEASE = "!insertmacro RDSWITCH_RELEASE_LOCK";
+const closeMacro = (text) => block(statements(text), /^!macro\s+CheckIfAppIsRunning\b/, "!macroend") ?? [];
+
+/**
+ * 檢查 close-running-app.nsh 的覆寫：除了釋放操作鎖，內容要與範本的 utils.nsh 相同，
+ * 而且每次中止之前都已釋放。回傳問題清單。
+ */
+export function checkCloseMacro(override, template) {
+  const own = closeMacro(override);
+  const original = closeMacro(template);
+  const problems = [];
+  if (original.length === 0 || own.filter((line) => line !== RELEASE).join("\n") !== original.join("\n")) {
+    problems.push("範本的 CheckIfAppIsRunning 內容已改變，close-running-app.nsh 的覆寫要同步更新");
+  }
+  if (own.some((line, i) => /\bAbort\b/.test(line) && own[i - 1] !== RELEASE)) {
+    problems.push("close-running-app.nsh 有 Abort 之前沒有釋放操作鎖");
   }
   return problems;
 }

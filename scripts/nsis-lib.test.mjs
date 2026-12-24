@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import { test } from "node:test";
-import { checkFinishPageMacro, checkHooks, checkInstallerScript } from "./nsis-lib.mjs";
+import { checkCloseMacro, checkFinishPageMacro, checkHooks, checkInstallerScript } from "./nsis-lib.mjs";
 
 // 照 Tauri 2.12.6 產生的 installer.nsi 節錄
 const template = String.raw`!include MUI2.nsh
@@ -20,13 +20,13 @@ Section WebView2
   ExecWait "$6 /install" $1
 SectionEnd
 Section Install
+  !insertmacro NSIS_HOOK_PREINSTALL
+  !insertmacro CheckIfAppIsRunning "$INSTDIR\${MAINBINARYNAME}.exe" "${"$"}{PRODUCTNAME}"
   WriteRegStr SHCTX "${"$"}{MANUPRODUCTKEY}" "" $INSTDIR
   !insertmacro NSIS_HOOK_POSTINSTALL
 SectionEnd
 Section Uninstall
-  !ifmacrodef NSIS_HOOK_PREUNINSTALL
-    !insertmacro NSIS_HOOK_PREUNINSTALL
-  !endif
+  !insertmacro NSIS_HOOK_PREUNINSTALL
   !insertmacro CheckIfAppIsRunning "$INSTDIR\${MAINBINARYNAME}.exe" "${"$"}{PRODUCTNAME}"
   Delete "$INSTDIR\${MAINBINARYNAME}.exe"
   ${"$"}{If} $DeleteAppDataCheckboxState = 1
@@ -51,6 +51,11 @@ Function .onInstSuccess
   nsis_tauri_utils::RunAsUser "$INSTDIR\app.exe" "$R0"
 FunctionEnd
 `;
+
+// hooks.nsh 與它載入的檔案
+const windows = new URL("../src-tauri/windows/", import.meta.url);
+const scripts = readdirSync(windows).filter((name) => name.endsWith(".nsh"));
+const hooks = scripts.map((name) => readFileSync(new URL(name, windows), "utf8")).join("\n").replaceAll("\r\n", "\n");
 
 const failsWith = (text, pattern) => assert.match(checkInstallerScript(text).join("\n"), pattern);
 
@@ -94,6 +99,16 @@ test("範本不再記錄安裝位置：失敗", () => {
   failsWith(template.replace("WriteRegStr SHCTX", "WriteRegStr HKCU"), /安裝位置/);
 });
 
+test("關閉執行中的程式之前沒有取得操作鎖：失敗", () => {
+  const closing = '  !insertmacro CheckIfAppIsRunning "$INSTDIR\\${MAINBINARYNAME}.exe" "${PRODUCTNAME}"\n';
+  for (const [name, section] of [["PREINSTALL", "Section Install"], ["PREUNINSTALL", "Section Uninstall"]]) {
+    const hook = `  !insertmacro NSIS_HOOK_${name}\n`;
+    failsWith(template.replace(hook, ""), new RegExp(`${section} 必須先`));
+    failsWith(template.replace(hook + closing, closing + hook), new RegExp(`${section} 必須先`));
+  }
+  failsWith(`${template}Function Extra\n${closing}FunctionEnd\n`, /不受操作鎖保護/);
+});
+
 test("PassiveMode 改名：失敗", () => {
   failsWith(template.replace("Var PassiveMode", "Var Passive"), /PassiveMode/);
 });
@@ -112,7 +127,6 @@ test("WebView2 安裝程式不是內嵌的：失敗", () => {
 });
 
 test("hooks.nsh 不沿用個人版 WebView2，沒有夠新的全機版就中止", () => {
-  const hooks = readFileSync(new URL("../src-tauri/windows/hooks.nsh", import.meta.url), "utf8");
   assert.deepEqual(checkHooks(hooks), []);
 
   const fails = (text, pattern) => {
@@ -126,11 +140,10 @@ test("hooks.nsh 不沿用個人版 WebView2，沒有夠新的全機版就中止"
   fails(hooks.replace("!define RDSWITCH_MIN_WEBVIEW2 150", ""), /最低版本/);
   fails(hooks.replace("${VersionCompare}", "; ${VersionCompare}"), /最低版本/);
   const unusable = '${If} $R8 = 0\n      DetailPrint "$(installingWebview2)"';
-  fails(hooks.replaceAll("\r\n", "\n").replace(unusable, () => unusable.replace("\n", "\n    ${AndIf} $UpdateMode <> 1\n")), /更新時/);
+  fails(hooks.replace(unusable, () => unusable.replace("\n", "\n    ${AndIf} $UpdateMode <> 1\n")), /更新時/);
 });
 
 test("hooks.nsh 解除安裝時不以會進入 junction 的方式刪除", () => {
-  const hooks = readFileSync(new URL("../src-tauri/windows/hooks.nsh", import.meta.url), "utf8").replaceAll("\r\n", "\n");
   const fails = (text, pattern) => {
     assert.notEqual(text, hooks); // 確認真的有改到
     assert.match(checkHooks(text).join("\n"), pattern);
@@ -139,7 +152,13 @@ test("hooks.nsh 解除安裝時不以會進入 junction 的方式刪除", () => 
   fails(hooks.replace(post, `${post}  RMDir /r "$PROGRAMFILES64\\x"\n`), /使用了 RMDir/);
   fails(hooks.replace("StrCpy $DeleteAppDataCheckboxState 0", ""), /略過/);
   fails(hooks.replace('DeleteRegKey /ifempty HKCU "${MANUKEY}"', ""), /略過/);
-  fails(hooks.replace("!macro NSIS_HOOK_PREUNINSTALL\n  ${If} $UpdateMode <> 1", "!macro NSIS_HOOK_PREUNINSTALL\n  ${If} 1 = 1"), /略過/);
+  const step = "    !insertmacro RDSWITCH_REMOVE_DATA\n";
+  const close = '    !insertmacro CheckIfAppIsRunning "$INSTDIR\\${MAINBINARYNAME}.exe" "${PRODUCTNAME}"\n';
+  fails(hooks.replace(step, ""), /結束本程式之後移除/);
+  fails(hooks.replace(close + step, step + close), /結束本程式之後移除/);
+  fails(hooks.replace(/\$UpdateMode <> 1(\n.*\n +!insertmacro CheckIfAppIsRunning)/, "$PassiveMode <> 1$1"), /結束本程式之後移除/);
+  const lock = "!macro NSIS_HOOK_PREUNINSTALL\n  !insertmacro RDSWITCH_HOLD_LOCK";
+  fails(hooks.replace(lock, "!macro NSIS_HOOK_PREUNINSTALL\n  Nop\n  !insertmacro RDSWITCH_HOLD_LOCK"), /取得操作鎖/);
   fails(hooks.replace("${If} $R8 == $INSTDIR", '${If} $R8 != ""'), /登錄的安裝位置/);
 });
 
@@ -152,6 +171,20 @@ test("WebView2 區段不是第一個，或排在完成頁之前：失敗", () =>
 
 test("範本在別處使用 $TEMP：失敗", () => {
   failsWith(`${template}Function Extra\n  Exec "$TEMP\\x.exe"\nFunctionEnd\n`, /以外使用 \$TEMP/);
+});
+
+test("覆寫的 CheckIfAppIsRunning：只比範本多了中止前釋放鎖", () => {
+  const override = readFileSync(new URL("../src-tauri/windows/close-running-app.nsh", import.meta.url), "utf8");
+  const release = /^ *!insertmacro RDSWITCH_RELEASE_LOCK\n/gm;
+  const original = override.replace(release, "");
+  assert.equal(override.match(release).length, 3);
+  assert.deepEqual(checkCloseMacro(override, original.replaceAll("\n", "\r\n")), []);
+
+  const failsWith = (own, template, pattern) => assert.match(checkCloseMacro(own, template).join("\n"), pattern);
+  failsWith(override, original.replace("RmForceShutdown", "RmShutdownOnlyRegistered"), /內容已改變/);
+  failsWith(override, "", /內容已改變/);
+  failsWith(override.replace(release, ""), original, /沒有釋放/);
+  failsWith(original, original, /沒有釋放/);
 });
 
 test("MUI_PAGE_FINISH 的內容：相同才通過", () => {

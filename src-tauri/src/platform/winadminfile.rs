@@ -213,6 +213,16 @@ mod tests {
         assert_eq!(refused.kind(), io::ErrorKind::PermissionDenied);
     }
 
+    /// 安裝程式也可能是第一個建立它們的；權限不同的話，本程式之後會拒絕使用。
+    #[test]
+    fn the_installer_creates_the_lock_with_the_same_access() {
+        let script = include_str!("../../windows/operation-lock.nsh");
+        for (name, sddl) in [("DIR", ADMIN_PRIVATE_DIR), ("FILE", ADMIN_PRIVATE)] {
+            let define = format!(r#"!define RDSWITCH_LOCK_{name}_SDDL "{sddl}""#);
+            assert!(script.contains(&define), "{define}");
+        }
+    }
+
     #[test]
     fn an_invalid_descriptor_is_an_error() {
         assert!(Descriptor::parse("not sddl").is_err());

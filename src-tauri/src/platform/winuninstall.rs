@@ -1,6 +1,6 @@
 //! 解除安裝時移除 WebView2 留下的資料夾。
 //!
-//! 由解除安裝程式（windows/hooks.nsh）以系統管理員權限執行 `rdswitch.exe --remove-data`，只做這件事就
+//! 由解除安裝程式（windows/remove-data.nsh）以系統管理員權限執行 `rdswitch.exe --remove-data`，只做這件事就
 //! 結束，不啟動畫面。不交給 NSIS 刪除：它的 `RMDir /r` 不檢查連結（Source/exehead/util.c 的 myDelete），
 //! 會進入 junction 並刪除它指向的內容，而這些資料夾的內容可能由一般權限的程式更改：
 //! - 0.2.0 與更早版本使用的 `%LOCALAPPDATA%\dev.rdswitch.app` 本來就屬於使用者；
@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 use std::{fs, io, thread};
 
-/// 與 windows/hooks.nsh 的約定。
+/// 與 windows/remove-data.nsh 的約定。
 const REMOVE_DATA: &str = "--remove-data";
 /// 使用者勾選「刪除應用程式資料」時加上。
 const APP_DATA: &str = "--app-data";
@@ -279,14 +279,14 @@ mod tests {
         let config: serde_json::Value =
             serde_json::from_str(include_str!("../../tauri.conf.json")).unwrap();
         assert_eq!(config["identifier"], IDENTIFIER);
-        let hooks: Vec<&str> = include_str!("../../windows/hooks.nsh")
+        let script: Vec<&str> = include_str!("../../windows/remove-data.nsh")
             .lines()
             .map(str::trim)
             .filter(|line| !line.starts_with(';'))
             .collect();
         let command =
-            format!(r#"ExecWait '"$INSTDIR\${{MAINBINARYNAME}}.exe" {REMOVE_DATA} $R9' $R9"#);
-        assert!(hooks.contains(&command.as_str()), "{command}");
-        assert!(hooks.contains(&format!(r#"StrCpy $R9 "{APP_DATA}""#).as_str()));
+            format!(r#"ExecWait '"$INSTDIR\${{MAINBINARYNAME}}.exe" {REMOVE_DATA} $R9' $R8"#);
+        assert!(script.contains(&command.as_str()), "{command}");
+        assert!(script.contains(&format!(r#"StrCpy $R9 "{APP_DATA}""#).as_str()));
     }
 }

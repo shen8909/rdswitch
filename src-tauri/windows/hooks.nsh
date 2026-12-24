@@ -14,8 +14,10 @@
 ; 升級時要再確認；CI 以 scripts/check-nsis.mjs 檢查產生的安裝腳本）：
 ;   範本在 Section Install 的結尾插入 NSIS_HOOK_POSTINSTALL，之後才在 .onInstSuccess
 ;   依 $CMDLINE 的 /R 重新啟動程式
-;   範本在 Section Uninstall 的開頭插入 NSIS_HOOK_PREUNINSTALL，接著結束本程式、刪除執行檔，
-;   最後插入 NSIS_HOOK_POSTUNINSTALL；由更新觸發的解除安裝 $UpdateMode 是 1
+;   範本在 Section Uninstall 的開頭插入 NSIS_HOOK_PREUNINSTALL，之後才刪除執行檔，最後插入
+;   NSIS_HOOK_POSTUNINSTALL；由更新觸發的解除安裝 $UpdateMode 是 1
+;   範本只在兩個區段以 CheckIfAppIsRunning 關閉執行中的程式，且在 NSIS_HOOK_PREINSTALL、
+;   NSIS_HOOK_PREUNINSTALL 之後；安裝程式執行舊的解除安裝程式時還沒進入 Section Install（不會互相等待）
 ;   安裝時把安裝位置寫入 HKLM 的 ${MANUPRODUCTKEY}
 ;   勾選「刪除應用程式資料」時 $DeleteAppDataCheckboxState 是 1；範本只在這時使用 RMDir /r
 ;   範本以 MUI_PAGE_FINISH 建立完成頁，勾選「執行」時呼叫 MUI_FINISHPAGE_RUN_FUNCTION
@@ -203,12 +205,18 @@
   !insertmacro RDSWITCH_SECTION_WEBVIEW2
 !macroend
 
-!macro NSIS_HOOK_POSTINSTALL
+!include "${__FILEDIR__}\operation-lock.nsh"
+!include "${__FILEDIR__}\close-running-app.nsh"
+!include "${__FILEDIR__}\autostart-task.nsh"
+!include "${__FILEDIR__}\remove-data.nsh"
+
+; 由應用程式內更新啟動（有 /R）時，還原環境並重新啟動本程式，之後 $CMDLINE 是空字串；否則只還原環境。
+; 條件與範本的 .onInstSuccess 相同；一般模式由完成頁決定要不要啟動。
+!macro RDSWITCH_RESTART_APP
   Push $R8
   Push $R9
   !insertmacro RDSWITCH_RESTORE_ENV TEMP
   !insertmacro RDSWITCH_RESTORE_ENV TMP
-  ; 條件與範本的 .onInstSuccess 相同；一般模式由完成頁決定要不要啟動
   ${If} $PassiveMode = 1
   ${OrIf} ${Silent}
     ${GetOptions} $CMDLINE "/R" $R9
@@ -223,66 +231,46 @@
   Pop $R8
 !macroend
 
-; 解除安裝時移除 WebView2 留下的資料夾（src/platform/winuninstall.rs）。更新時不移除：
-; 其他使用者的 rdswitch 可能還在執行。profile、設定、日誌與操作紀錄保留。
-; - Program Files 的 rdswitch-webview-data 一定移除：裡面沒有使用者的設定，不必詢問。
-; - 使用者自己的 dev.rdswitch.app 只在勾選「刪除應用程式資料」時移除。
-;
-; 這個檔案不可使用 RMDir /r：它會進入 junction，刪除連結指向的內容。這些資料夾可能由一般權限的行程更改，
-; 等於讓它以系統管理員權限刪除任何檔案。改由已安裝的 rdswitch.exe 移除，它只移除連結本身。
-; 範本對 dev.rdswitch.app 也使用 RMDir /r，所以把勾選的狀態清為 0，讓範本略過整段，
-; 其中的登錄在這裡以相同的方式清除（scripts/check-nsis.mjs 會檢查範本的內容沒有改變）。
-;
-; 解除安裝程式的 _?= 參數可以把 $INSTDIR 指到任何資料夾，所以只在它與安裝時寫入 HKLM 的位置相同時才執行，
-; 否則會以系統管理員權限執行別處的同名程式。
-;
-; 要在執行檔被刪除之前做，所以先以範本的方式結束本程式；使用者取消時就在這裡中止，還沒有移除任何東西。
-; 最後移除不了也不影響解除安裝，不退回 RMDir /r。
-!macro NSIS_HOOK_PREUNINSTALL
-  ${If} $UpdateMode <> 1
-    !insertmacro CheckIfAppIsRunning "$INSTDIR\${MAINBINARYNAME}.exe" "${PRODUCTNAME}"
-    Push $R8
-    Push $R9
-    ReadRegStr $R8 HKLM "${MANUPRODUCTKEY}" "" ; 下面可能會刪除它
-    StrCpy $R9 ""
-    ${If} $DeleteAppDataCheckboxState = 1
-      StrCpy $DeleteAppDataCheckboxState 0
-      DeleteRegKey SHCTX "${MANUPRODUCTKEY}"
-      DeleteRegKey /ifempty SHCTX "${MANUKEY}"
-      DeleteRegValue HKCU "${MANUPRODUCTKEY}" "Installer Language"
-      DeleteRegKey /ifempty HKCU "${MANUPRODUCTKEY}"
-      DeleteRegKey /ifempty HKCU "${MANUKEY}"
-      StrCpy $R9 "--app-data"
+; 在範本關閉執行中的 rdswitch 之前。等不到鎖而取消更新時，原本的版本已經為了更新而結束，
+; 檔案也還沒有變更，所以把它重新啟動，並結束安裝程式。
+!macro NSIS_HOOK_PREINSTALL
+  !insertmacro RDSWITCH_HOLD_LOCK "${RDSWITCH_LOCK_DIR}" "${RDSWITCH_LOCK_DIR_SDDL}" "${RDSWITCH_LOCK_FILE_SDDL}"
+  ${If} ${Errors}
+    !insertmacro RDSWITCH_RESTART_APP
+    ${If} $CMDLINE == ""
+      SetErrorLevel 2
+      Quit
     ${EndIf}
-    ${If} $R8 == $INSTDIR
-      ClearErrors
-      ExecWait '"$INSTDIR\${MAINBINARYNAME}.exe" --remove-data $R9' $R9
-      ${If} ${Errors}
-        StrCpy $R9 "not started"
-      ${EndIf}
-    ${Else}
-      StrCpy $R9 "not started"
-    ${EndIf}
-    ${If} $R9 != "0"
-      DetailPrint "Could not remove all data (exit code: $R9)"
-      ; 解除安裝程式介面只有英文；/S 無人值守時不顯示
-      ${If} $PassiveMode <> 1
-        MessageBox MB_OK|MB_ICONEXCLAMATION "Some data of ${PRODUCTNAME} could not be removed (exit code: $R9). ${PRODUCTNAME} itself will still be uninstalled.$\n$\nYou can delete what is left yourself:$\n$PROGRAMFILES64\rdswitch-webview-data$\n%LOCALAPPDATA%\${BUNDLEID} (if you chose to delete the application data)" /SD IDOK
-      ${EndIf}
-    ${EndIf}
-    ClearErrors
-    Pop $R9
-    Pop $R8
+    Abort "${RDSWITCH_LOCK_REFUSED}"
   ${EndIf}
 !macroend
 
-; 移除協調多個使用者的操作鎖（src/platform.rs 的 open_operation_lock）；資料夾只有系統管理員能存取。
-; 更新時不移除：其他使用者的 rdswitch 可能還在執行。
-; 其他使用者正持有鎖時檔案刪不掉，留下空的鎖檔，不影響解除安裝。
-!macro NSIS_HOOK_POSTUNINSTALL
+!macro NSIS_HOOK_POSTINSTALL
+  ; 檔案都已就位。要在重新啟動本程式之前釋放，也不可在使用者停留於完成頁時一直佔住
+  !insertmacro RDSWITCH_RELEASE_LOCK
+  !insertmacro RDSWITCH_RESTART_APP
+!macroend
+
+; 在範本關閉執行中的 rdswitch、刪除執行檔之前。
+!macro NSIS_HOOK_PREUNINSTALL
+  !insertmacro RDSWITCH_HOLD_LOCK "${RDSWITCH_LOCK_DIR}" "${RDSWITCH_LOCK_DIR_SDDL}" "${RDSWITCH_LOCK_FILE_SDDL}"
+  ${If} ${Errors}
+    Abort "${RDSWITCH_LOCK_REFUSED}"
+  ${EndIf}
+  !insertmacro RDSWITCH_RESOLVE_EXE "$INSTDIR\${MAINBINARYNAME}.exe"
   ${If} $UpdateMode <> 1
-    Delete "$WINDIR\Logs\rdswitch-lock\operation.lock"
-    RMDir "$WINDIR\Logs\rdswitch-lock"
-    ClearErrors
+    ; 移除資料要用還沒刪除的執行檔，所以先以範本的方式結束本程式；使用者不同意時在這裡中止，還沒有任何變更
+    !insertmacro CheckIfAppIsRunning "$INSTDIR\${MAINBINARYNAME}.exe" "${PRODUCTNAME}"
+    !insertmacro RDSWITCH_REMOVE_DATA
+  ${EndIf}
+!macroend
+
+; 更新時保留操作鎖的資料夾、開機排程與 WebView2 的資料。profile、設定、日誌與操作紀錄一律保留。
+!macro NSIS_HOOK_POSTUNINSTALL
+  !insertmacro RDSWITCH_RELEASE_LOCK
+  ${If} $UpdateMode <> 1
+    !insertmacro RDSWITCH_REMOVE_LOCK
+    !insertmacro RDSWITCH_REMOVE_OWN_TASK
+    !insertmacro RDSWITCH_REPORT_DATA
   ${EndIf}
 !macroend
