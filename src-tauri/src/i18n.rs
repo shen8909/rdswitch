@@ -429,6 +429,42 @@ const TABLE: &[(&str, [&str; 4])] = &[
         ],
     ),
     (
+        "err.webview2_missing",
+        [
+            "這台電腦沒有安裝供所有使用者使用的 Microsoft Edge WebView2，因此 rdswitch 沒有啟動。\n\nrdswitch 以系統管理員權限執行，並使用 WebView2 顯示畫面。只安裝給個別使用者的 WebView2 可以由其他程式更改，其他程式能藉此取得系統管理員權限，所以不能使用。\n\n處理方式：下載微軟的 WebView2 安裝程式，在檔案上按右鍵並選擇「以系統管理員身分執行」，完成後再啟動 rdswitch。直接開啟安裝程式可能只會安裝給目前的使用者。\n\n下載網址（按 Ctrl+C 可複製這則訊息）：\n{url}",
+            "rdswitch did not start because Microsoft Edge WebView2 is not installed for all users on this computer.\n\nrdswitch runs with administrator privileges and uses WebView2 to show its window. A WebView2 installed for a single user can be changed by other programs, which could gain administrator privileges that way, so it cannot be used.\n\nWhat to do: download Microsoft's WebView2 installer, right-click the file and choose “Run as administrator”, then start rdswitch again. Opening the installer directly may install it for the current user only.\n\nDownload it here (press Ctrl+C to copy this message):\n{url}",
+            "这台电脑没有安装供所有用户使用的 Microsoft Edge WebView2，因此 rdswitch 没有启动。\n\nrdswitch 以管理员权限运行，并使用 WebView2 显示界面。只安装给单个用户的 WebView2 可以被其他程序更改，其他程序能借此获得管理员权限，所以不能使用。\n\n处理方法：下载微软的 WebView2 安装程序，右键点击文件并选择“以管理员身份运行”，完成后再启动 rdswitch。直接打开安装程序可能只会安装给当前用户。\n\n下载网址（按 Ctrl+C 可复制这条消息）：\n{url}",
+            "すべてのユーザー向けの Microsoft Edge WebView2 がこのコンピューターにインストールされていないため、rdswitch は起動しませんでした。\n\nrdswitch は管理者権限で実行され、画面の表示に WebView2 を使用します。特定のユーザーだけにインストールされた WebView2 はほかのプログラムが変更でき、管理者権限を取得されるおそれがあるため、使用できません。\n\n対処方法：Microsoft の WebView2 インストーラーをダウンロードし、ファイルを右クリックして「管理者として実行」を選択してください。完了後、rdswitch をもう一度起動してください。インストーラーをそのまま開くと、現在のユーザーだけにインストールされることがあります。\n\nダウンロード先（Ctrl+C でこのメッセージをコピーできます）：\n{url}",
+        ],
+    ),
+    (
+        "err.webview2_outdated",
+        [
+            "這台電腦的 Microsoft Edge WebView2 版本太舊或無法辨識，因此 rdswitch 沒有啟動。\n\n目前使用的位置：{path}\n需要的版本：{min} 或更新\n\nrdswitch 以系統管理員權限執行。較舊的 WebView2 會採用其他程式可以更改的設定，其他程式能藉此取得系統管理員權限。\n\n處理方式：WebView2 平常會自動更新。如果沒有更新，請下載微軟的 WebView2 安裝程式，在檔案上按右鍵並選擇「以系統管理員身分執行」，完成後再啟動 rdswitch。更新由公司或學校管理的電腦，請聯絡系統管理員。\n\n下載網址（按 Ctrl+C 可複製這則訊息）：\n{url}",
+            "rdswitch did not start because the version of Microsoft Edge WebView2 on this computer is too old or cannot be recognized.\n\nLocation in use: {path}\nRequired version: {min} or later\n\nrdswitch runs with administrator privileges. Older versions of WebView2 accept settings that other programs can change, and those programs could gain administrator privileges that way.\n\nWhat to do: WebView2 normally updates itself. If it has not, download Microsoft's WebView2 installer, right-click the file and choose “Run as administrator”, then start rdswitch again. If your company or school manages updates on this computer, contact your administrator.\n\nDownload it here (press Ctrl+C to copy this message):\n{url}",
+            "这台电脑的 Microsoft Edge WebView2 版本太旧或无法识别，因此 rdswitch 没有启动。\n\n当前使用的位置：{path}\n需要的版本：{min} 或更新\n\nrdswitch 以管理员权限运行。较旧的 WebView2 会采用其他程序可以更改的设置，其他程序能借此获得管理员权限。\n\n处理方法：WebView2 平时会自动更新。如果没有更新，请下载微软的 WebView2 安装程序，右键点击文件并选择“以管理员身份运行”，完成后再启动 rdswitch。更新由公司或学校管理的电脑，请联系系统管理员。\n\n下载网址（按 Ctrl+C 可复制这条消息）：\n{url}",
+            "このコンピューターの Microsoft Edge WebView2 のバージョンが古すぎるか認識できないため、rdswitch は起動しませんでした。\n\n使用中の場所：{path}\n必要なバージョン：{min} 以降\n\nrdswitch は管理者権限で実行されます。古い WebView2 はほかのプログラムが変更できる設定を受け入れるため、管理者権限を取得されるおそれがあります。\n\n対処方法：WebView2 は通常、自動的に更新されます。更新されていない場合は、Microsoft の WebView2 インストーラーをダウンロードし、ファイルを右クリックして「管理者として実行」を選択してください。完了後、rdswitch をもう一度起動してください。会社や学校が更新を管理しているコンピューターでは、管理者に連絡してください。\n\nダウンロード先（Ctrl+C でこのメッセージをコピーできます）：\n{url}",
+        ],
+    ),
+    (
+        "err.webview2_unsafe",
+        [
+            "無法確認 Microsoft Edge WebView2 只有系統管理員能更改，因此 rdswitch 沒有啟動。\n\n有問題的位置：{path}\n原因：{reason}\n\nrdswitch 以系統管理員權限執行，並使用 WebView2 顯示畫面，其他程式若能更改這裡的檔案，就能藉此取得系統管理員權限。\n\n處理方式：請系統管理員依上述原因修正有問題的位置（例如移除其他帳號的修改權限），再啟動 rdswitch。",
+            "rdswitch did not start because it could not confirm that only administrators can change Microsoft Edge WebView2.\n\nUnsafe location: {path}\nReason: {reason}\n\nrdswitch runs with administrator privileges and uses WebView2 to show its window, so any program that can change the files here could gain them too.\n\nWhat to do: ask an administrator to correct the unsafe location according to the reason above (for example, by removing other accounts' permission to modify it), then start rdswitch again.",
+            "无法确认 Microsoft Edge WebView2 只有系统管理员能更改，因此 rdswitch 没有启动。\n\n有问题的位置：{path}\n原因：{reason}\n\nrdswitch 以管理员权限运行，并使用 WebView2 显示界面，其他程序如果能更改这里的文件，就能借此获得管理员权限。\n\n处理方法：请系统管理员根据上述原因修正有问题的位置（例如移除其他账户的修改权限），再启动 rdswitch。",
+            "Microsoft Edge WebView2 を変更できるのが管理者だけであることを確認できないため、rdswitch は起動しませんでした。\n\n問題のある場所：{path}\n理由：{reason}\n\nrdswitch は管理者権限で実行され、画面の表示に WebView2 を使用するため、ここにあるファイルを変更できるプログラムは管理者権限を取得できてしまいます。\n\n対処方法：上記の理由に従って問題のある場所を管理者が修正し（ほかのアカウントの変更権限を削除するなど）、rdswitch をもう一度起動してください。",
+        ],
+    ),
+    (
+        "err.webview2_in_use",
+        [
+            "Microsoft Edge WebView2 的檔案正由其他程式使用，無法完成啟動前的安全檢查，因此 rdswitch 沒有啟動。\n\n使用中的檔案：{path}\n\n可能是 WebView2 正在更新，或防毒軟體正在處理這個檔案。請稍候再啟動 rdswitch。如果一直發生，請重新啟動電腦。",
+            "rdswitch did not start because a Microsoft Edge WebView2 file is in use by another program, so the safety check before starting could not be completed.\n\nFile in use: {path}\n\nWebView2 may be updating, or antivirus software may be working on this file. Wait a moment and start rdswitch again. If this keeps happening, restart the computer.",
+            "Microsoft Edge WebView2 的文件正被其他程序使用，无法完成启动前的安全检查，因此 rdswitch 没有启动。\n\n使用中的文件：{path}\n\n可能是 WebView2 正在更新，或杀毒软件正在处理这个文件。请稍候再启动 rdswitch。如果一直发生，请重新启动电脑。",
+            "Microsoft Edge WebView2 のファイルが別のプログラムで使用されており、起動前の安全確認を完了できないため、rdswitch は起動しませんでした。\n\n使用中のファイル：{path}\n\nWebView2 が更新中か、ウイルス対策ソフトがこのファイルを処理している可能性があります。しばらくしてから rdswitch をもう一度起動してください。繰り返し発生する場合は、コンピューターを再起動してください。",
+        ],
+    ),
+    (
         "err.mismatch",
         [
             "切換後讀回的 {field} 為「{now}」，與預期「{expected}」不符",
@@ -735,6 +771,10 @@ mod tests {
             "err.install_linked",
             "err.install_in_use",
             "err.install_download",
+            "err.webview2_missing",
+            "err.webview2_outdated",
+            "err.webview2_unsafe",
+            "err.webview2_in_use",
         ] {
             assert!(TABLE.iter().any(|(k, _)| *k == key), "缺少鍵：{key}");
         }

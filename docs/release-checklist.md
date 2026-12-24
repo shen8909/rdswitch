@@ -165,6 +165,21 @@ README 註明尚未在實體 Mac 上測試。
 5. 開啟「開機自動啟動」後登出再登入。預期程式自動啟動。
 6. 照第 5 節步驟 7 驗證「立即更新」，打包目標改為 `--bundles app`，安裝方式改為把產出的 `rdswitch.app` 放進「應用程式」。
 
+## 7. WebView2（Windows）
+
+自動化測試只在一般權限下驗證；以系統管理員權限實際啟動要在這裡做。步驟 4、5 只在可還原的虛擬機做。
+
+1. 在一般的電腦（已有全機版 WebView2）啟動程式。
+2. 結束程式，執行 `setx WEBVIEW2_BROWSER_EXECUTABLE_FOLDER C:\none` 與 `setx WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS --remote-debugging-port=9222`，登出再登入後啟動程式。測完以 `reg delete HKCU\Environment /v <名稱>` 刪除這兩個變數。
+3. 結束程式，在系統管理員的命令提示字元執行 `reg add HKCU\Software\Policies\Microsoft\Edge\WebView2\BrowserExecutableFolder /v * /d C:\none` 後啟動程式。測完刪除這個機碼。
+4. 移除全機版 WebView2，以一般權限執行微軟的安裝程式裝好個人版，啟動程式；再依畫面說明以系統管理員身分執行安裝程式，重新啟動程式。
+5. 停用 WebView2 的自動更新並安裝 150 以前的全機版，啟動程式；再依畫面說明更新，重新啟動程式。
+
+預期：
+
+- 步驟 1 至 3：畫面正常。`app_*.log` 有「使用 WebView2」與 `Program Files (x86)` 下的位置；步驟 2 另有兩筆忽略環境變數的警告，而且 9222 埠沒有開啟（`netstat -ano | findstr 9222`）。
+- 步驟 4、5：先說明原因、處理方式與下載網址，語言與設定相同，按確定後程式結束，日誌有一筆 `startup` 錯誤；照說明處理後正常啟動。若微軟的安裝程式無法更新既有的舊版，要改寫畫面與 README 的說明。
+
 ## 收尾
 
 - 移除測試資料夾、測試用排程與 `C:\Program Files\rdswitch-update`，RustDesk 設定改回原值。

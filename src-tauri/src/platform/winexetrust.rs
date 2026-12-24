@@ -213,7 +213,8 @@ pub fn verify(path: &Path) -> Result<TrustedExe, Untrusted> {
     verify_with(path, &winacl::verify)
 }
 
-fn verify_with(path: &Path, acl: AclCheck) -> Result<TrustedExe, Untrusted> {
+/// `verify` 的本體；權限的檢查方式由呼叫端注入（測試用）。
+pub fn verify_with(path: &Path, acl: AclCheck) -> Result<TrustedExe, Untrusted> {
     let (path, mut held) = hold_path(path, Position::of, acl)?;
     held.extend(open_loaded_files(&path, acl, MAX_LOADED)?);
     Ok(TrustedExe { path, _held: held })

@@ -719,6 +719,7 @@ pub fn run() {
     let context = tauri::generate_context!();
     // 必須在建立視窗、載入 WebView 等其他動作之前；只有說明要用的語言與內嵌設定先準備好
     platform::refuse_unsafe_install(updater::manual_page_in(context.config()));
+    platform::secure_webview();
     // single-instance 必須最先註冊：再次啟動時直接叫出既有視窗
     #[allow(unused_mut)] // Windows 不註冊 autostart plugin，不會重新指派
     let mut builder = tauri::Builder::default()

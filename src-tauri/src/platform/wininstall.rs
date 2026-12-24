@@ -170,7 +170,7 @@ fn real_path(path: &Path) -> PathBuf {
 }
 
 /// 顯示錯誤並等待使用者關閉。這時還沒有任何視窗，使用系統內建的訊息方塊。
-fn show_error(text: &str) {
+pub fn show_error(text: &str) {
     let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
     let (text, title) = (wide(text), wide("rdswitch"));
     // SAFETY: 兩個字串都以 NUL 結尾，在呼叫期間有效；沒有擁有者視窗時傳 null（文件允許）。

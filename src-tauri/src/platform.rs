@@ -54,6 +54,8 @@ mod winreg;
 mod winservice;
 #[cfg(windows)]
 mod winupdate;
+#[cfg(windows)]
+mod winwebview;
 
 pub const CONFIG_NAME: &str = "RustDesk2.toml";
 
@@ -350,6 +352,13 @@ pub fn elevation() -> Elevation {
 pub fn refuse_unsafe_install(download_page: &str) {
     #[cfg(windows)]
     wininstall::enforce(download_page);
+}
+
+/// Windows：以系統管理員權限執行時，指定只有系統管理員能更改的全機版 WebView2；
+/// 沒有可以安全使用的版本時，說明原因並結束程式（見 `winwebview`）。必須在建立視窗之前呼叫。
+pub fn secure_webview() {
+    #[cfg(windows)]
+    winwebview::enforce();
 }
 
 /// RustDesk 在 Windows 的實際安裝路徑：優先讀服務登錄的 ImagePath（使用者可能裝在 D: 等非預設位置）。
