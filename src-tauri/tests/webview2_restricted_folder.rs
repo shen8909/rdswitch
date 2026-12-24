@@ -59,6 +59,10 @@ fn restricted_folder() -> Folder {
 #[test]
 fn the_window_loads_from_a_restricted_folder() {
     if let Err(e) = tauri::webview_version() {
+        // CI 的電腦都有 WebView2；找不到時不可當成通過
+        if cfg!(ci) {
+            panic!("沒有安裝 WebView2（{e}）");
+        }
         eprintln!("略過：沒有安裝 WebView2（{e}）");
         return;
     }
