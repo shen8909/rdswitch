@@ -64,7 +64,29 @@ export function checkInstallerScript(text) {
     problems.push("範本直接呼叫 RunMainBinary，不經過被取代的完成頁");
   }
 
-  return [...problems, ...checkWebview2(lines, page[0] ?? Infinity)];
+  return [...problems, ...checkClosing(lines, install, uninstall), ...checkWebview2(lines, page[0] ?? Infinity)];
+}
+
+// 掛鉤要先取得操作鎖，範本才可以強制關閉執行中的程式，否則會中斷別人的切換
+function checkClosing(lines, install, uninstall) {
+  const problems = [];
+  const closing = /^!insertmacro\s+CheckIfAppIsRunning\b|RmShutdown|KillProcess/;
+  const sections = [
+    ["Section Install", install ?? [], "!insertmacro NSIS_HOOK_PREINSTALL"],
+    ["Section Uninstall", uninstall ?? [], "!insertmacro NSIS_HOOK_PREUNINSTALL"],
+  ];
+  for (const [name, body, hook] of sections) {
+    const hooked = body.indexOf(hook);
+    const closes = body.findIndex((line) => closing.test(line));
+    if (hooked === -1 || closes === -1 || closes < hooked) {
+      problems.push(`${name} 必須先插入 ${hook.split(" ")[1]}，才以 CheckIfAppIsRunning 關閉執行中的程式`);
+    }
+  }
+  const known = sections.reduce((sum, [, body]) => sum + indexesOf(body, closing).length, 0);
+  if (indexesOf(lines, closing).length !== known) {
+    problems.push("範本在兩個區段以外關閉執行中的程式，不受操作鎖保護");
+  }
+  return problems;
 }
 
 // 掛鉤停用範本的 Section WebView2（以「自己的下一個區段」定位），改由受保護的位置安裝

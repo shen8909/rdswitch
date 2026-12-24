@@ -15,6 +15,8 @@
 ;   範本在 Section Install 的結尾插入 NSIS_HOOK_POSTINSTALL，之後才在 .onInstSuccess
 ;   依 $CMDLINE 的 /R 重新啟動程式
 ;   範本在 Section Uninstall 插入 NSIS_HOOK_POSTUNINSTALL；由更新觸發的解除安裝 $UpdateMode 是 1
+;   範本只在兩個區段以 CheckIfAppIsRunning 關閉執行中的程式，且在 NSIS_HOOK_PREINSTALL、
+;   NSIS_HOOK_PREUNINSTALL 之後；安裝程式執行舊的解除安裝程式時還沒進入 Section Install（不會互相等待）
 ;   範本以 MUI_PAGE_FINISH 建立完成頁，勾選「執行」時呼叫 MUI_FINISHPAGE_RUN_FUNCTION
 ;   範本的第一個區段是 Section WebView2，且在完成頁之後；其他地方不使用 $TEMP
 ;
@@ -151,7 +153,16 @@
   !insertmacro RDSWITCH_SECTION_WEBVIEW2
 !macroend
 
+!include "${__FILEDIR__}\operation-lock.nsh"
+
+; 在範本關閉執行中的 rdswitch 之前。
+!macro NSIS_HOOK_PREINSTALL
+  !insertmacro RDSWITCH_HOLD_LOCK "${RDSWITCH_LOCK_DIR}" "${RDSWITCH_LOCK_DIR_SDDL}" "${RDSWITCH_LOCK_FILE_SDDL}"
+!macroend
+
 !macro NSIS_HOOK_POSTINSTALL
+  ; 檔案都已就位。要在重新啟動本程式之前釋放，也不可在使用者停留於完成頁時一直佔住
+  !insertmacro RDSWITCH_RELEASE_LOCK
   Push $R8
   Push $R9
   !insertmacro RDSWITCH_RESTORE_ENV TEMP
@@ -171,13 +182,15 @@
   Pop $R8
 !macroend
 
-; 移除協調多個使用者的操作鎖（src/platform.rs 的 open_operation_lock）；資料夾只有系統管理員能存取。
-; 更新時不移除：其他使用者的 rdswitch 可能還在執行。日誌與操作紀錄保留。
-; 其他使用者正持有鎖時檔案刪不掉，留下空的鎖檔，不影響解除安裝。
+; 在範本關閉執行中的 rdswitch 之前。
+!macro NSIS_HOOK_PREUNINSTALL
+  !insertmacro RDSWITCH_HOLD_LOCK "${RDSWITCH_LOCK_DIR}" "${RDSWITCH_LOCK_DIR_SDDL}" "${RDSWITCH_LOCK_FILE_SDDL}"
+!macroend
+
+; 更新時保留操作鎖的資料夾。日誌與操作紀錄一律保留。
 !macro NSIS_HOOK_POSTUNINSTALL
+  !insertmacro RDSWITCH_RELEASE_LOCK
   ${If} $UpdateMode <> 1
-    Delete "$WINDIR\Logs\rdswitch-lock\operation.lock"
-    RMDir "$WINDIR\Logs\rdswitch-lock"
-    ClearErrors
+    !insertmacro RDSWITCH_REMOVE_LOCK
   ${EndIf}
 !macroend

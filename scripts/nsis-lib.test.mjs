@@ -18,9 +18,13 @@ Section WebView2
   ExecWait "$6 /install" $1
 SectionEnd
 Section Install
+  !insertmacro NSIS_HOOK_PREINSTALL
+  !insertmacro CheckIfAppIsRunning "$INSTDIR\app.exe" "app"
   !insertmacro NSIS_HOOK_POSTINSTALL
 SectionEnd
 Section Uninstall
+  !insertmacro NSIS_HOOK_PREUNINSTALL
+  !insertmacro CheckIfAppIsRunning "$INSTDIR\app.exe" "app"
   !insertmacro NSIS_HOOK_POSTUNINSTALL
 SectionEnd
 Function .onInstSuccess
@@ -49,6 +53,16 @@ test("安裝後掛鉤沒有插入，或只剩註解：失敗", () => {
 test("解除安裝後掛鉤沒有插入，或 UpdateMode 改名：失敗", () => {
   failsWith(template.replace("  !insertmacro NSIS_HOOK_POSTUNINSTALL\n", ""), /POSTUNINSTALL/);
   failsWith(template.replace("Var UpdateMode", "Var Updating"), /UpdateMode/);
+});
+
+test("關閉執行中的程式之前沒有取得操作鎖：失敗", () => {
+  const closing = '  !insertmacro CheckIfAppIsRunning "$INSTDIR\\app.exe" "app"\n';
+  for (const [name, section] of [["PREINSTALL", "Section Install"], ["PREUNINSTALL", "Section Uninstall"]]) {
+    const hook = `  !insertmacro NSIS_HOOK_${name}\n`;
+    failsWith(template.replace(hook, ""), new RegExp(`${section} 必須先`));
+    failsWith(template.replace(hook + closing, closing + hook), new RegExp(`${section} 必須先`));
+  }
+  failsWith(`${template}Function Extra\n${closing}FunctionEnd\n`, /不受操作鎖保護/);
 });
 
 test("PassiveMode 改名：失敗", () => {

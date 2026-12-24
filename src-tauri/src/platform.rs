@@ -242,6 +242,11 @@ pub fn hold_preferences_lock() -> OperationLock {
         .ok()
 }
 
+/// Windows 的鎖檔所在資料夾，位於 `<Windows>\Logs`。安裝與解除安裝程式也使用同一個鎖
+/// （windows/operation-lock.nsh），並在解除安裝後移除它。
+#[cfg(windows)]
+const OPERATION_LOCK_DIR: &str = "rdswitch-lock";
+
 /// 開啟操作鎖；路徑供錯誤訊息使用，是可以放心刪除重建的那一個。
 fn open_operation_lock(strict: bool) -> (PathBuf, std::io::Result<filelock::FileLock>) {
     if !strict {
@@ -251,8 +256,7 @@ fn open_operation_lock(strict: bool) -> (PathBuf, std::io::Result<filelock::File
     }
     #[cfg(windows)]
     {
-        // 解除安裝時由 windows/hooks.nsh 移除，路徑要一致
-        let dir = windows_dir().join("Logs").join("rdswitch-lock");
+        let dir = windows_dir().join("Logs").join(OPERATION_LOCK_DIR);
         let lock = filelock::open_shared(&dir);
         (dir, lock)
     }
@@ -1827,6 +1831,19 @@ mod autostart_tests {
     fn current_account_is_domain_backslash_user() {
         let a = current_account().unwrap();
         assert!(crate::autostart::validate_account(&a).is_some(), "{a}");
+    }
+
+    /// 安裝程式與本程式要鎖到同一個檔案。
+    #[test]
+    fn the_installer_uses_the_same_lock() {
+        let lock = include_str!("../windows/operation-lock.nsh");
+        let dir = format!(r#"!define RDSWITCH_LOCK_DIR "$WINDIR\Logs\{OPERATION_LOCK_DIR}""#);
+        assert!(lock.contains(&dir));
+        let name = format!(
+            r#"!define RDSWITCH_LOCK_NAME "{}""#,
+            filelock::OPERATION_LOCK
+        );
+        assert!(lock.contains(&name));
     }
 
     #[test]
