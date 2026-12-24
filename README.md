@@ -29,6 +29,7 @@ The `.sig` files are update signatures used by the in-app updater; you do not ne
 - **Languages**: English, 繁體中文, 简体中文, 日本語 — follows the system language by default and can be changed in Settings. Adding another language is a matter of adding one dictionary per side (see [Architecture](#architecture)).
 - **Responsive layout** and a light/dark theme that follows the system.
 - **Start at login** (optional).
+- **Password-free switching on macOS** (optional) when RustDesk is installed as a system service, see [below](#password-free-switching-on-macos).
 - **In-app updates** (optional, see [Updates](#updates)).
 
 Tray menu (right-click; left-click opens the window):
@@ -52,12 +53,12 @@ If RustDesk is installed as a **system service**, the running service keeps its 
 
 | RustDesk installation | What the app does | Privileges |
 |---|---|---|
-| Installed as a system service | Calls `rustdesk --option <key> <value>` so the running service is notified, then reads the value back to verify | Administrator / root. Windows: the app is launched as administrator. Linux: a system password dialog (`pkexec`) appears at switch time, once per switch. **macOS: not supported yet** (see below) |
+| Installed as a system service | Calls `rustdesk --option <key> <value>` so the running service is notified, then reads the value back to verify | Administrator / root. Windows: the app is launched as administrator. Linux: a system password dialog (`pkexec`) appears at switch time, once per switch. **macOS: works differently**, see [Password-free switching on macOS](#password-free-switching-on-macos) |
 | Portable / no service | Closes the RustDesk GUI → backs up → atomically rewrites `RustDesk2.toml` → restarts the GUI | Normal user |
 
 When RustDesk is installed as a system service, the service must be **running**. If it is stopped, `rustdesk --option` does not fail: it writes to the settings of whoever runs it and reads the same value back, so the switch would look successful without reaching the service. The app therefore checks the service first and refuses to switch, without changing anything, when it is not running or its state cannot be determined; the window then shows the current server as unknown. Start the service and try again (Windows: "RustDesk Service" in the Services app; Linux: `sudo systemctl start rustdesk`). On Linux the check is repeated after you enter the password, before every write.
 
-On macOS, switching is not supported yet when RustDesk is installed as a system service; the main window shows a notice and a switch attempt reports why. Before running RustDesk with administrator privileges the app must be sure a regular user cannot replace it, but `/Applications` is `root:admin 0775` and the app bundle is usually owned by the user, so that check cannot pass — and relaxing it would leave a window to swap the program between the check and the run. The app therefore never runs RustDesk with administrator privileges on macOS. Use RustDesk without the system service (fully supported), or change the server in RustDesk's own settings.
+On macOS the app never runs RustDesk with administrator privileges: `/Applications` is `root:admin 0775`, so it cannot be sure that a regular user has not replaced it. When RustDesk is installed as a system service, switching needs the helper described in the next section. Without it, use RustDesk without the system service, or change the server in RustDesk's own settings.
 
 The Windows build carries a `requireAdministrator` manifest, so it asks for UAC at launch. For the same reason, "Start at login" uses a scheduled task with highest privileges (a plain `Run` registry entry cannot start an elevated program at logon).
 
@@ -115,6 +116,35 @@ The app can check for a newer version and install it in place — no need to dow
 - Profiles (including public keys) are stored in plain text in the app data folder (permissions `0600` on macOS/Linux). They never leave your computer.
 - The only network traffic is: the TCP/UDP status probes to *the servers you configured*, and — if the updater is configured — the update check against the release feed.
 
+## Password-free switching on macOS
+
+Only for macOS, only when RustDesk is installed as a system service, and off by default. Turn it on in *Settings → Password-free switching*. The design and its trade-offs are in [ADR 0001](docs/adr/0001-macos-passwordless-helper.md) (in Chinese).
+
+**What installation does** (one administrator password):
+
+- Copies a small helper to `/Library/PrivilegedHelperTools/rdswitch-helper`. It runs as root, edits the settings of the RustDesk service and restarts the service. It never runs RustDesk itself.
+- Adds the sudo rule `/etc/sudoers.d/rdswitch` (`NOPASSWD`) for your account. It covers only this helper and only without arguments, which means "switch". Installing, approving and uninstalling always need an administrator.
+- Creates the approved list `/Library/Application Support/rdswitch/approved.json` with the official RustDesk default (*Default*) and the servers you selected. Every user of the Mac can read this file; it contains the server addresses and public keys. An edited profile has to be approved again.
+
+**Risks that remain:**
+
+- Any program running under your account can switch between the approved servers, and restart the RustDesk service repeatedly, without asking.
+- Before stopping the service, the helper checks that `/Applications/RustDesk.app` is signed by the RustDesk team; self-built and custom versions are refused. A gap of a few seconds remains between the check and the restart. A program that replaces the app in that time would run as root.
+- The app is not signed by Apple. If malware running under your account has already replaced it, the installation cannot tell.
+- It works for one user account. Installing it from another account moves it there and resets the approved list.
+
+If the service cannot be started again after a switch, the message tells you how to load it by hand; restarting the Mac also works. The app does not start a service that was already stopped.
+
+**Uninstalling:** choose *Uninstall* in the same window **before** deleting the app; deleting the app removes neither the helper nor the rule. If the app is already gone, remove them in Terminal, the rule first:
+
+```
+sudo rm /etc/sudoers.d/rdswitch
+sudo rm /Library/PrivilegedHelperTools/rdswitch-helper
+sudo rm -r "/Library/Application Support/rdswitch"
+```
+
+Uninstalling from the app keeps the helper's own log in `/Library/Application Support/rdswitch/logs`, so that uninstalling cannot be used to erase it. The last command above deletes it.
+
 ## Data locations
 
 | OS | Folder |
@@ -123,7 +153,7 @@ The app can check for a newer version and install it in place — no need to dow
 | macOS | `~/Library/Application Support/rdswitch` |
 | Linux | `~/.config/rdswitch` |
 
-Files: `profiles.json`, `favorites.json`, `settings.json` (language), `backups/`.
+Files: `profiles.json`, `favorites.json`, `settings.json` (language, password-free switching), `backups/`.
 
 ### Logs
 
@@ -132,8 +162,9 @@ Files: `profiles.json`, `favorites.json`, `settings.json` (language), `backups/`
 | Windows | `C:\Windows\Logs\rdswitch` (read-only for standard users) |
 | macOS / Linux | `logs/` inside the data folder |
 | root | `/Library/Logs/rdswitch` (macOS), `/var/log/rdswitch` (Linux) |
+| macOS helper | `/Library/Application Support/rdswitch/logs` (only root can read it) |
 
-`app_*.log` holds application and error records, `audit_*.log` records actions (switching, adding/editing/deleting profiles, favorites, language, autostart, updates, plus restores after a failed switch and the clean-up of old config backups). Records are JSON Lines with UTC timestamps. Profile names are logged, and action records include the OS account the app runs as (`account`: `DOMAIN\user` on Windows, the uid elsewhere) and, on Windows, the account signed in to the session (`session_account`); server fields and keys are not logged. On Windows every user of the computer can read them.
+`app_*.log` holds application and error records, `audit_*.log` records actions (switching, adding/editing/deleting profiles, favorites, language, autostart, updates, installing/approving/uninstalling the macOS helper, plus restores after a failed switch and the clean-up of old config backups). Records are JSON Lines with UTC timestamps. Profile names are logged, and action records include the OS account the app runs as (`account`: `DOMAIN\user` on Windows, the uid elsewhere) and, on Windows, the account signed in to the session (`session_account`); server fields and keys are not logged. On Windows every user of the computer can read them.
 
 Files rotate daily and at 10 MB, and old files are gzip-compressed. Application logs are kept for 30 days (200 MB at most), action logs for 180 days (300 MB at most). To change this, put a `logging.json` in the log folder and restart; values outside the allowed range are clamped, and if the file cannot be read or parsed the action log uses the maximum retention so nothing is deleted early:
 
@@ -212,6 +243,8 @@ cargo test --manifest-path src-tauri/Cargo.toml --test updater_e2e -- --nocaptur
 ```
 src/                  Front end (plain HTML/CSS/JS, no bundler): top bar + status bar + list
   i18n.js             Front-end dictionaries (UI text)
+  passwordless-vm.js  macOS password-free switching: view model (state and actions)
+  passwordless.js     macOS password-free switching: dialog (rendering and events)
 src-tauri/src/
   platform.rs         Platform adapter: paths, privileges, RustDesk lookup & service detection,
                       --option, start-at-login, system language (the only place that checks the OS)
@@ -220,8 +253,11 @@ src-tauri/src/
   probe.rs            Server status: TCP connect + UDP protocol probe (DNS lookups are time-boxed)
   profiles.rs         Profiles and favorites: storage, Default protection, applying a profile
   i18n.rs             Back-end dictionaries (tray menu, error messages)
-  settings.rs         User settings (language)
+  settings.rs         User settings (language, password-free switching)
+  passwordless/       macOS password-free switching: installing, approving and calling the helper
+  machelper/          Core of the macOS root helper (also compiled into the helper itself)
   lib.rs              Tray menu, Tauri commands, single instance, close-to-tray
+src-tauri/helper/                  Entry point of the macOS root helper (bundled only on macOS)
 src-tauri/windows-admin.manifest   Run as administrator on Windows
 ```
 
@@ -235,11 +271,12 @@ To add a language: add it to `Lang`/`ALL`/`TABLE` in `i18n.rs`, to `LANGS`/`DICT
 
 ## Known limitations
 
-- Only verified on Windows. The macOS/Linux config paths, `--option`, service detection and the way RustDesk is closed/started have not been tested on real machines. With an installed service, switching needs root; on Linux the app asks for it with a `pkexec` password dialog at switch time. That path is implemented and its command building is unit-tested (including injection attempts), but the dialog itself has not been tried on a real Linux machine. On macOS, switching a RustDesk installed as a system service is not supported yet (see [How switching takes effect](#how-switching-takes-effect)).
+- Only verified on Windows. The macOS/Linux config paths, `--option`, service detection and the way RustDesk is closed/started have not been tested on real machines. With an installed service, switching needs root; on Linux the app asks for it with a `pkexec` password dialog at switch time. That path is implemented and its command building is unit-tested (including injection attempts), but the dialog itself has not been tried on a real Linux machine.
+- [Password-free switching on macOS](#password-free-switching-on-macos) has not been tried on a real Mac yet. Its switching, restoring and refusal logic is covered by automated tests with simulated services; the steps for a real Mac are in [docs/macos-helper-test.md](docs/macos-helper-test.md) (in Chinese).
 - The macOS update step that asks for an administrator has not been tried on a real Mac yet; its root script is covered by automated tests that run without administrator rights.
 - The check for a different administrator account in the UAC prompt is covered by automated tests with simulated accounts; it has not been tried with two real accounts yet. The effect of Windows Administrator protection is derived from Microsoft's documentation and has not been tried either.
 - Installers are not code-signed (Windows Authenticode / macOS notarization), so the OS will show a security warning.
-- Every switch needs administrator privileges when RustDesk runs as a service (on Windows: the UAC prompt at launch); there is no privileged helper yet.
+- Every switch needs administrator privileges when RustDesk runs as a service (on Windows: the UAC prompt at launch; on Linux: a password dialog per switch). Only macOS has a privileged helper.
 - UDP/relay/API reachability is only partly covered; see [Server status](#server-status).
 
 ## License

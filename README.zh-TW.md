@@ -29,6 +29,7 @@
 - **多國語言**：English、繁體中文、简体中文、日本語；預設跟隨系統語言，可在設定中更改。新增語言只需在兩邊各補一份字典（見[架構](#架構)）。
 - **響應式版面**，亮色／暗色主題跟隨系統。
 - **開機自動啟動**（選用）。
+- **macOS 免密碼切換**（可選）：RustDesk 安裝為系統服務時使用，見[下方說明](#macos-免密碼切換)。
 - **應用程式內更新**（選用，見[更新](#更新)）。
 
 系統匣選單（右鍵開選單；左鍵開主視窗）：
@@ -52,12 +53,12 @@ RustDesk 若已安裝為**系統服務**，執行中的服務行程把設定放�
 
 | RustDesk 安裝型態 | 做法 | 需要權限 |
 |---|---|---|
-| 已安裝為系統服務 | 以 `rustdesk --option <key> <value>` 通知執行中的服務，並讀回驗證 | 系統管理員／root。Windows：以管理員身分啟動本程式。Linux：切換時跳出系統密碼視窗（`pkexec`），每次切換只問一次。**macOS：暫不支援**（見下方說明） |
+| 已安裝為系統服務 | 以 `rustdesk --option <key> <value>` 通知執行中的服務，並讀回驗證 | 系統管理員／root。Windows：以管理員身分啟動本程式。Linux：切換時跳出系統密碼視窗（`pkexec`），每次切換只問一次。**macOS：作法不同**，見 [macOS 免密碼切換](#macos-免密碼切換) |
 | 免安裝／無服務 | 關閉 GUI → 備份 → 原子寫入 `RustDesk2.toml` → 重啟 GUI | 一般使用者 |
 
 RustDesk 安裝為系統服務時，服務必須**正在執行**才能切換。服務停止時 `rustdesk --option` 不會失敗，而是寫進執行者自己的設定，再從同一處讀回相同的值，看起來成功，服務卻沒有收到。因此本程式會先確認服務的狀態，沒有執行或無法確認時拒絕切換，不做任何變更，主視窗的目前伺服器會顯示「無法得知」。請啟動服務後再試一次（Windows：「服務」中的 RustDesk Service；Linux：`sudo systemctl start rustdesk`）。Linux 在輸入密碼之後，每次寫入前還會再確認一次。
 
-macOS 上若 RustDesk 已安裝為系統服務，本程式暫不支援切換，會在主視窗顯示說明，切換時也會回報原因。以管理員權限執行 RustDesk 之前，必須確認它不會被一般使用者替換；但 `/Applications` 是 `root:admin 0775`、App 通常屬於使用者本人，這項檢查無法通過，放寬檢查又會留下「檢查後、執行前被換掉」的空窗，因此本程式在 macOS 上完全不以管理員權限執行 RustDesk。請改用未安裝系統服務的 RustDesk（照常支援），或直接在 RustDesk 的設定中修改伺服器。
+macOS 上本程式完全不以管理員權限執行 RustDesk：`/Applications` 是 `root:admin 0775`，無法確認 RustDesk 沒有被一般使用者替換。RustDesk 安裝為系統服務時，切換需要下一節的小工具；不想安裝的話，請改用未安裝系統服務的 RustDesk，或直接在 RustDesk 的設定中修改伺服器。
 
 Windows 版本帶有 `requireAdministrator` manifest，啟動時會跳 UAC。同樣的原因，「開機自動啟動」使用最高權限的排程工作（一般的 `Run` 登錄項目無法在登入時啟動需提升權限的程式）。
 
@@ -115,6 +116,35 @@ Windows 上切換免安裝／無服務的 RustDesk 時，本程式會以**桌面
 - Profile（含公鑰）以純文字存放在程式的資料夾（macOS／Linux 的檔案權限為 `0600`），不會離開你的電腦。
 - 唯一的網路流量：對*你設定的伺服器*做 TCP／UDP 狀態檢查，以及——若已設定更新——向發佈來源檢查更新。
 
+## macOS 免密碼切換
+
+只用於 macOS，而且 RustDesk 安裝為系統服務時才需要；預設關閉，在「設定 → 免密碼切換」開啟。設計與取捨見 [ADR 0001](docs/adr/0001-macos-passwordless-helper.md)。
+
+**安裝時會做的事**（輸入一次管理員密碼）：
+
+- 把一個小工具放到 `/Library/PrivilegedHelperTools/rdswitch-helper`。它以 root 執行，修改 RustDesk 服務的設定並重新啟動服務，本身不會執行 RustDesk。
+- 加入 sudo 規則 `/etc/sudoers.d/rdswitch`（`NOPASSWD`），只給你的帳號、只限這個小工具，而且只限不帶參數的呼叫（也就是切換）。安裝、核准與解除安裝一律需要管理員授權。
+- 建立核准清單 `/Library/Application Support/rdswitch/approved.json`，包含 RustDesk 官方預設（Default）與你勾選的伺服器。這台 Mac 的所有使用者都能讀取這個檔案，內容有伺服器位址與公鑰。改過內容的 profile 要重新核准。
+
+**仍然存在的風險：**
+
+- 用你的帳號執行的任何程式，都可以不經詢問就在核准的伺服器之間切換，並反覆重新啟動 RustDesk 服務。
+- 停止服務之前，小工具會確認 `/Applications/RustDesk.app` 是 RustDesk 官方簽署的，自行編譯或客製的版本會被拒絕。檢查之後到重新啟動之間仍有數秒空檔，這時若有程式換掉 RustDesk，會以 root 執行。
+- 本程式沒有 Apple 簽章。如果它已經被同一帳號的惡意程式換掉，安裝時無法察覺。
+- 只支援一個使用者帳號。由另一個帳號安裝會改給那個帳號使用，並重設核准清單。
+
+切換後服務如果沒能重新啟動，訊息會說明如何手動載入，重新開機也可以。服務原本就停著時，本程式不會自行啟動它。
+
+**解除安裝：**刪除本程式**之前**，先在同一個畫面按「解除安裝」；直接刪除 App 不會移除小工具與規則。如果 App 已經刪除，請在「終端機」手動移除，先刪規則：
+
+```
+sudo rm /etc/sudoers.d/rdswitch
+sudo rm /Library/PrivilegedHelperTools/rdswitch-helper
+sudo rm -r "/Library/Application Support/rdswitch"
+```
+
+由畫面解除安裝時，會保留小工具自己的紀錄（`/Library/Application Support/rdswitch/logs`），避免解除安裝成為清除紀錄的方法；上面最後一行會把它一併刪除。
+
 ## 資料位置
 
 | 作業系統 | 資料夾 |
@@ -123,7 +153,7 @@ Windows 上切換免安裝／無服務的 RustDesk 時，本程式會以**桌面
 | macOS | `~/Library/Application Support/rdswitch` |
 | Linux | `~/.config/rdswitch` |
 
-檔案：`profiles.json`、`favorites.json`、`settings.json`（語言）、`backups/`。
+檔案：`profiles.json`、`favorites.json`、`settings.json`（語言、免密碼切換）、`backups/`。
 
 ### 日誌
 
@@ -132,8 +162,9 @@ Windows 上切換免安裝／無服務的 RustDesk 時，本程式會以**桌面
 | Windows | `C:\Windows\Logs\rdswitch`（一般使用者只能讀取） |
 | macOS／Linux | 資料資料夾下的 `logs/` |
 | 以 root 執行 | `/Library/Logs/rdswitch`（macOS）、`/var/log/rdswitch`（Linux） |
+| macOS 小工具 | `/Library/Application Support/rdswitch/logs`（只有 root 能讀取） |
 
-`app_*.log` 是應用程式與錯誤日誌，`audit_*.log` 是操作紀錄（切換、Profile 增刪改、我的最愛、語言、開機自動啟動、更新，以及切換失敗後的還原與舊備份的清理）。格式為 JSON Lines、時間為 UTC；會記 Profile 名稱，操作紀錄另記執行本程式的作業系統帳號（`account`：Windows 為 `DOMAIN\user`，其他為 uid），Windows 上再加上登入工作階段的帳號（`session_account`）；不記伺服器欄位值或金鑰。Windows 上這台電腦的所有使用者都能讀取。
+`app_*.log` 是應用程式與錯誤日誌，`audit_*.log` 是操作紀錄（切換、Profile 增刪改、我的最愛、語言、開機自動啟動、更新、macOS 小工具的安裝／核准／解除安裝，以及切換失敗後的還原與舊備份的清理）。格式為 JSON Lines、時間為 UTC；會記 Profile 名稱，操作紀錄另記執行本程式的作業系統帳號（`account`：Windows 為 `DOMAIN\user`，其他為 uid），Windows 上再加上登入工作階段的帳號（`session_account`）；不記伺服器欄位值或金鑰。Windows 上這台電腦的所有使用者都能讀取。
 
 每天以及超過 10 MB 時輪替，舊檔以 gzip 壓縮；應用程式日誌保留 30 天（上限 200 MB），操作紀錄保留 180 天（上限 300 MB）。要調整就在日誌資料夾放 `logging.json`（重新啟動生效），超出允許範圍的值會被拉回範圍內；檔案讀不到或格式錯誤時，操作紀錄的保留天數與總量暫用上限，不會提早刪除：
 
@@ -212,6 +243,8 @@ cargo test --manifest-path src-tauri/Cargo.toml --test updater_e2e -- --nocaptur
 ```
 src/                  前端（純 HTML/CSS/JS，無打包器）：頂部工具列 + 狀態列 + 清單
   i18n.js             前端字典（介面文字）
+  passwordless-vm.js  macOS 免密碼切換的 ViewModel（狀態與動作）
+  passwordless.js     macOS 免密碼切換的對話框（渲染與事件）
 src-tauri/src/
   platform.rs         平台適配層：路徑、權限、RustDesk 路徑與服務偵測、--option、
                       開機啟動、系統語言（唯一判斷作業系統的地方）
@@ -220,8 +253,11 @@ src-tauri/src/
   probe.rs            伺服器狀態：TCP 連線 + UDP 協定探測（名稱解析有逾時保護）
   profiles.rs         profile 與最愛：儲存、Default 保護、套用
   i18n.rs             後端字典（系統匣選單、錯誤訊息）
-  settings.rs         使用者設定（語言）
+  settings.rs         使用者設定（語言、免密碼切換）
+  passwordless/       macOS 免密碼切換：安裝、核准與呼叫小工具
+  machelper/          macOS root 小工具的核心（也編譯進小工具本身）
   lib.rs              系統匣選單、Tauri 命令、單一執行個體、關閉視窗縮到系統匣
+src-tauri/helper/                  macOS root 小工具的進入點（只有 macOS 會打包）
 src-tauri/windows-admin.manifest   Windows 以系統管理員執行
 ```
 
@@ -235,11 +271,12 @@ src-tauri/windows-admin.manifest   Windows 以系統管理員執行
 
 ## 已知限制
 
-- 目前只在 Windows 驗證過。macOS／Linux 的設定路徑、`--option`、服務偵測，以及關閉與啟動 RustDesk 的方式都沒在實機測過；已安裝服務時切換需要 root；Linux 會在切換當下以 `pkexec` 跳出系統密碼視窗要求授權。這條路徑已實作，指令組裝有單元測試（含注入攻擊的案例），但密碼視窗本身尚未在實體 Linux 上試過。macOS 上以系統服務型態安裝的 RustDesk 暫不支援切換（見[切換如何生效](#切換如何生效)）。
+- 目前只在 Windows 驗證過。macOS／Linux 的設定路徑、`--option`、服務偵測，以及關閉與啟動 RustDesk 的方式都沒在實機測過；已安裝服務時切換需要 root；Linux 會在切換當下以 `pkexec` 跳出系統密碼視窗要求授權。這條路徑已實作，指令組裝有單元測試（含注入攻擊的案例），但密碼視窗本身尚未在實體 Linux 上試過。
+- [macOS 免密碼切換](#macos-免密碼切換)尚未在實體 Mac 試過；切換、還原與拒絕的流程有自動化測試（以模擬的服務執行）。實機步驟見 [docs/macos-helper-test.md](docs/macos-helper-test.md)。
 - macOS 更新時要求管理員授權的步驟尚未在實體 Mac 試過；其中由 root 執行的腳本有自動化測試（以一般權限執行）。
 - 「UAC 輸入另一個管理員帳號」的檢查以模擬的帳號做自動化測試，尚未以兩個真實帳號試過。Windows「系統管理員保護」的影響是依 Microsoft 文件判斷，也還沒有實際試過。
 - 安裝檔沒有程式碼簽章（Windows Authenticode／macOS 公證），作業系統會顯示安全警告。
-- RustDesk 以服務執行時，每次切換都需要系統管理員權限（Windows 為啟動時的 UAC）；目前沒有獨立的特權輔助程式。
+- RustDesk 以服務執行時，每次切換都需要系統管理員權限（Windows 為啟動時的 UAC，Linux 為每次切換的密碼視窗）；只有 macOS 有獨立的特權小工具。
 - UDP、中繼與 API 的連線檢查只做了一部分，見[伺服器狀態](#伺服器狀態)。
 
 ## 授權

@@ -2,7 +2,7 @@
 
 - 狀態：提議中（sudoers 規則與其殘餘風險、「安裝時核准官方預設」、「切換前驗證 RustDesk 官方簽章」已於 2026-12-23 由使用者決定；其餘待確認）
 - 日期：2026-12-23
-- 範圍：只有 macOS，且 RustDesk 已裝成系統服務。目前只有核心（`src-tauri/src/machelper`、`src-tauri/helper`），介面尚未接上，也不會被打包。
+- 範圍：只有 macOS，且 RustDesk 已裝成系統服務。核心在 `src-tauri/src/machelper` 與 `src-tauri/helper`，介面在 `src-tauri/src/passwordless` 與 `src/passwordless*.js`。預設關閉，尚未在實機驗證。
 
 ## 背景
 
@@ -126,9 +126,21 @@ RustDesk 的服務以 root 執行 `/Applications/RustDesk.app` 內的程式，�
 
 `/etc` 與 `/var` 在 macOS 是 symlink，檔案層不跟隨 symlink，所以程式內使用 `/private/etc` 與 `/private/var`。
 
-### 安裝（接上介面時實作）
+### 安裝與管理（`passwordless::script`）
 
-介面以管理員授權執行一段固定的腳本：把 App 內的小工具複製成 `/Library/PrivilegedHelperTools/rdswitch-helper.new`（root 擁有），核對 SHA-256，再執行它的 `install <uid>`。小工具從這個 root 擁有的位置安裝自己，不讀取 App 內的檔案。
+介面以管理員授權（`osascript … with administrator privileges`）執行一段固定的腳本：
+
+1. 確認 `/Library` 與 `/Library/PrivilegedHelperTools` 不是連結、由 root 擁有，且群組與其他人不可寫；後者不存在就建立。
+2. 把小工具複製成 `/Library/PrivilegedHelperTools/rdswitch-helper.new`（root 擁有），核對 SHA-256 後才執行。介面先把 App 內的檔案讀進記憶體並計算雜湊，交給 root 的是那一份內容，授權視窗開著時被換掉就會核對失敗。
+3. 執行 `install <uid>`，接著以同一次授權執行每個 `approve`。小工具從這個 root 擁有的位置安裝自己，不讀取 App 內的檔案。
+
+- 變更核准清單使用已安裝的小工具，執行前檢查它只有 root 能更改；解除安裝則一律使用 App 附帶的那一份，已安裝的損毀時也能移除。
+- 每個操作各印一行小工具的輸出，失敗就不再執行後面的操作。腳本本身仍以 0 結束，因為 `do shell script` 在結束碼不是 0 時會丟掉輸出。
+- 介面在要求密碼之前，先以一般權限檢查 RustDesk 的官方簽章，讓自建版的使用者不必白白安裝。這不是安全邊界，真正的檢查仍在每次切換前由小工具執行。
+- 前端只能指定伺服器 ID；要核准的內容一律由後端從 `profiles.json` 取得並重新驗證。
+- 切換時介面先看核准清單（0644）以便說明原因，是否允許仍由小工具決定。sudo 帶 `-n`，規則不存在時立即失敗，不會跳出密碼提示。
+- 介面看不懂小工具的輸出時（版本不符、被中斷）一律回報「無法確認結果」，不猜測成功或失敗。
+- 打包：`tauri.macos.conf.json` 開啟 `macos-helper`，小工具放在 App 的 `Contents/MacOS/`。Tauri 建置通用版時只合併主程式，由 `scripts/bundle-macos-helper.mjs` 合併小工具的兩個架構。
 
 ### 相依套件
 
@@ -152,9 +164,13 @@ RustDesk 的服務以 root 執行 `/Applications/RustDesk.app` 內的程式，�
 - 解除安裝會一併刪除設定檔備份，但留下 `logs/`；README 要說明如何手動刪除。
 - 稽核紀錄有總量上限，達到上限時最舊的會先被刪除，可能不滿 180 天。一次切換約 5 秒、兩筆紀錄約 600 位元組，一直切換 180 天約 2 GB，gzip 之後可能接近 300 MB 的上限；被拒絕的紀錄更容易被大量製造而提早刪除。
 - 服務被 `launchctl disable` 但仍在執行時，切換會停止它而無法再啟動（結果為 `start_failed`）。
-- 直接刪除 App 不會移除小工具與規則，介面與 README 必須提供解除安裝的方法。
+- 直接刪除 App 不會移除小工具與規則，介面與 README 都說明要先解除安裝，並提供手動移除的指令。
+- 核准清單是 0644，同一台 Mac 的其他使用者讀得到伺服器位址與公鑰。改成只有 root 可讀的話，介面就無法顯示目前核准了什麼。
+- 更新 App 不會自動更新小工具；內容不同時介面只建議更新，因為更新需要管理員授權。
 
-## 接上介面前必須在實機確認
+## 發佈前必須在實機確認
+
+逐步指令、預期結果與還原方式見 [docs/macos-helper-test.md](../macos-helper-test.md)。
 
 1. 由 App（不是終端機）啟動時，root 小工具能否讀寫 `/private/var/root/Library/Preferences`，會不會被 TCC 擋下。
 2. 路徑上每一層都是 root 擁有且群組不可寫，包括 `/private/etc/sudoers.d`、`/private/var/root/Library/Preferences/com.carriez.RustDesk`，以及 `/etc/sudoers` 有載入 `sudoers.d`。
