@@ -30,14 +30,32 @@ pub struct Passwordless<'a> {
     pub pause: &'a dyn Pause,
 }
 
+// 操作紀錄的動作名稱
+const INSTALL: &str = "passwordless.install";
+const UNINSTALL: &str = "passwordless.uninstall";
+const APPROVE: &str = "passwordless.approve";
+const REVOKE: &str = "passwordless.revoke";
+
 /// 操作紀錄的動作名稱與對象。
 fn audit_entry(op: &Operation) -> (&'static str, String) {
     match op {
-        Operation::Install(uid) => ("passwordless.install", format!("uid:{uid}")),
-        Operation::Uninstall => ("passwordless.uninstall", String::new()),
-        Operation::Approve(server) => ("passwordless.approve", server.id().to_string()),
-        Operation::Remove(id) => ("passwordless.revoke", id.to_string()),
+        Operation::Install(uid) => (INSTALL, format!("uid:{uid}")),
+        Operation::Uninstall => (UNINSTALL, String::new()),
+        Operation::Approve(server) => (APPROVE, server.id().to_string()),
+        Operation::Remove(id) => (REVOKE, id.to_string()),
     }
+}
+
+/// 前端要求的管理操作；`approve` 與 `revoke` 是還沒有核對過的伺服器 ID。
+pub enum Request<'a> {
+    Install {
+        approve: &'a [String],
+    },
+    Uninstall,
+    Change {
+        approve: &'a [String],
+        revoke: &'a [String],
+    },
 }
 
 impl Passwordless<'_> {
@@ -147,6 +165,30 @@ impl Passwordless<'_> {
             "helper.prompt_uninstall",
         )?;
         self.preference.set_enabled(false)
+    }
+
+    /// 管理操作還沒開始就被擋下（另一個 rdswitch 正在變更設定）：每一項都記為失敗，
+    /// 動作與對象和執行後失敗時相同。
+    pub fn refused(&self, request: &Request, reason: &str) {
+        let (first, approve, revoke) = match *request {
+            Request::Install { approve } => {
+                let uid = self.facts.user().map(|u| format!("uid:{u}"));
+                (Some((INSTALL, uid.unwrap_or_default())), approve, &[][..])
+            }
+            Request::Uninstall => (Some((UNINSTALL, String::new())), &[][..], &[][..]),
+            Request::Change { approve, revoke } => (None, approve, revoke),
+        };
+        // 格式不對的 ID 是任意內容，不寫進操作紀錄
+        let item = |action, id: &String| {
+            let id = ServerId::parse(id.as_bytes()).map(|id| id.to_string());
+            (action, id.unwrap_or_else(|| "invalid".into()))
+        };
+        first
+            .into_iter()
+            .chain(revoke.iter().map(|id| item(REVOKE, id)))
+            .chain(approve.iter().map(|id| item(APPROVE, id)))
+            .for_each(|(action, target)| self.audit.audit(action, &target, Outcome::Failure));
+        logging::error(MODULE, &format!("管理操作沒有執行：{reason}"));
     }
 
     /// 變更核准清單。`approve` 與 `revoke` 都是伺服器 ID。
@@ -748,6 +790,42 @@ mod tests {
             ]
         );
         assert!(!m.managed.borrow()[0].1, "使用已安裝的小工具");
+    }
+
+    /// 等不到其他行程而沒有執行時，也要看得出是誰想做什麼；沒有核對過的內容不可寫進紀錄。
+    #[test]
+    fn refused_requests_are_recorded_per_item() {
+        let (a, b) = (id("a.example.com"), id("b.example.com"));
+        let recorded = |request: Request| {
+            let m = mac();
+            m.app().refused(&request, "busy");
+            assert_eq!(m.operations(), []);
+            m.audit()
+        };
+        assert_eq!(
+            recorded(Request::Install {
+                approve: std::slice::from_ref(&a)
+            }),
+            [
+                "passwordless.install uid:501 Failure".to_string(),
+                format!("passwordless.approve {a} Failure"),
+            ]
+        );
+        assert_eq!(
+            recorded(Request::Uninstall),
+            ["passwordless.uninstall  Failure"]
+        );
+        assert_eq!(
+            recorded(Request::Change {
+                approve: &[a.clone(), "x\n{}".into()],
+                revoke: std::slice::from_ref(&b),
+            }),
+            [
+                format!("passwordless.revoke {b} Failure"),
+                format!("passwordless.approve {a} Failure"),
+                "passwordless.approve invalid Failure".to_string(),
+            ]
+        );
     }
 
     #[test]

@@ -233,7 +233,7 @@ fn apply(_app: &AppHandle, update: &Update, installer: &[u8]) -> Result<(), Stri
         .unwrap_or_else(|| update.install(installer).map_err(|e| e.to_string()))
 }
 
-/// 上次啟動的安裝程式是否可能還在執行：它的安裝檔刪不掉，清除就會失敗。
+/// 上次啟動的安裝程式是否可能還在執行：它的安裝檔刪不掉，清除就會失敗。要在持有操作鎖時呼叫。
 #[cfg(windows)]
 fn installer_running() -> bool {
     crate::platform::clean_update_staging().is_err()
@@ -245,22 +245,56 @@ fn installer_running() -> bool {
     false
 }
 
+/// 啟動後的整理工作。與安裝更新使用相同的檔案，而另一個工作階段可能正在安裝或切換，
+/// 所以要等沒有任何操作在進行時才做；一直忙碌就延到下一次檢查更新時。
+#[derive(Default)]
+struct Housekeeping {
+    confirmed: bool,
+    cleaned: bool,
+}
+
+impl Housekeeping {
+    /// 記下上次交給安裝程式的更新結果。
+    fn confirm(&mut self, version: &semver::Version) {
+        Self::once(&mut self.confirmed, "確認上次更新的結果", || {
+            let store = audit::FileStore::in_log_dir();
+            audit::confirm(&crate::logging::Global, &store, version, &installer_running);
+        });
+    }
+
+    /// 清除上次更新留下的安裝檔；失敗時留到下次啟動，不重複嘗試。
+    fn clean(&mut self) {
+        Self::once(&mut self.cleaned, "清除上次更新的安裝檔", || {
+            #[cfg(windows)]
+            if let Err(e) = crate::platform::clean_update_staging() {
+                crate::logging::warn("updater", &format!("清除上次更新的安裝檔失敗：{e}"));
+            }
+        });
+    }
+
+    /// 還沒做過，而且沒有任何操作在進行時才執行 `work`。
+    fn once(done: &mut bool, name: &str, work: impl FnOnce()) {
+        if *done {
+            return;
+        }
+        *done = OPERATIONS.when_idle(work).is_some();
+        if !*done {
+            crate::logging::info("updater", &format!("有其他操作正在進行，稍後再{name}"));
+        }
+    }
+}
+
 /// 背景定期檢查；找到新版本就通知前端並更新系統匣。失敗（例如離線）只記日誌，下次再試。
 /// 啟動時先記下上次交給安裝程式的更新結果。
 pub fn spawn_auto_check(app: AppHandle, on_found: impl Fn(&AppHandle) + Send + 'static) {
     std::thread::spawn(move || {
-        audit::confirm(
-            &crate::logging::Global,
-            &audit::FileStore::in_log_dir(),
-            &app.package_info().version,
-            &installer_running,
-        );
+        let version = &app.package_info().version;
+        let mut housekeeping = Housekeeping::default();
+        housekeeping.confirm(version);
         std::thread::sleep(FIRST_CHECK_DELAY);
-        #[cfg(windows)]
-        if let Err(e) = crate::platform::clean_update_staging() {
-            crate::logging::warn("updater", &format!("清除上次更新的安裝檔失敗：{e}"));
-        }
         loop {
+            housekeeping.confirm(version);
+            housekeeping.clean();
             match tauri::async_runtime::block_on(check(&app)) {
                 Ok(UpdateCheck {
                     state: "available",

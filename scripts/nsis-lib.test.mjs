@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { test } from "node:test";
-import { checkFinishPageMacro, checkInstallerScript } from "./nsis-lib.mjs";
+import { checkCloseMacro, checkFinishPageMacro, checkInstallerScript } from "./nsis-lib.mjs";
 
 // 照 Tauri 2.12.6 產生的 installer.nsi 節錄
 const template = String.raw`!include MUI2.nsh
@@ -18,9 +19,13 @@ Section WebView2
   ExecWait "$6 /install" $1
 SectionEnd
 Section Install
+  !insertmacro NSIS_HOOK_PREINSTALL
+  !insertmacro CheckIfAppIsRunning "$INSTDIR\app.exe" "app"
   !insertmacro NSIS_HOOK_POSTINSTALL
 SectionEnd
 Section Uninstall
+  !insertmacro NSIS_HOOK_PREUNINSTALL
+  !insertmacro CheckIfAppIsRunning "$INSTDIR\app.exe" "app"
   !insertmacro NSIS_HOOK_POSTUNINSTALL
 SectionEnd
 Function .onInstSuccess
@@ -49,6 +54,16 @@ test("安裝後掛鉤沒有插入，或只剩註解：失敗", () => {
 test("解除安裝後掛鉤沒有插入，或 UpdateMode 改名：失敗", () => {
   failsWith(template.replace("  !insertmacro NSIS_HOOK_POSTUNINSTALL\n", ""), /POSTUNINSTALL/);
   failsWith(template.replace("Var UpdateMode", "Var Updating"), /UpdateMode/);
+});
+
+test("關閉執行中的程式之前沒有取得操作鎖：失敗", () => {
+  const closing = '  !insertmacro CheckIfAppIsRunning "$INSTDIR\\app.exe" "app"\n';
+  for (const [name, section] of [["PREINSTALL", "Section Install"], ["PREUNINSTALL", "Section Uninstall"]]) {
+    const hook = `  !insertmacro NSIS_HOOK_${name}\n`;
+    failsWith(template.replace(hook, ""), new RegExp(`${section} 必須先`));
+    failsWith(template.replace(hook + closing, closing + hook), new RegExp(`${section} 必須先`));
+  }
+  failsWith(`${template}Function Extra\n${closing}FunctionEnd\n`, /不受操作鎖保護/);
 });
 
 test("PassiveMode 改名：失敗", () => {
@@ -81,6 +96,20 @@ test("WebView2 區段不是第一個，或排在完成頁之前：失敗", () =>
 
 test("範本在別處使用 $TEMP：失敗", () => {
   failsWith(`${template}Function Extra\n  Exec "$TEMP\\x.exe"\nFunctionEnd\n`, /以外使用 \$TEMP/);
+});
+
+test("覆寫的 CheckIfAppIsRunning：只比範本多了中止前釋放鎖", () => {
+  const override = readFileSync(new URL("../src-tauri/windows/close-running-app.nsh", import.meta.url), "utf8");
+  const release = /^ *!insertmacro RDSWITCH_RELEASE_LOCK\n/gm;
+  const original = override.replace(release, "");
+  assert.equal(override.match(release).length, 3);
+  assert.deepEqual(checkCloseMacro(override, original.replaceAll("\n", "\r\n")), []);
+
+  const failsWith = (own, template, pattern) => assert.match(checkCloseMacro(own, template).join("\n"), pattern);
+  failsWith(override, original.replace("RmForceShutdown", "RmShutdownOnlyRegistered"), /內容已改變/);
+  failsWith(override, "", /內容已改變/);
+  failsWith(override.replace(release, ""), original, /沒有釋放/);
+  failsWith(original, original, /沒有釋放/);
 });
 
 test("MUI_PAGE_FINISH 的內容：相同才通過", () => {
