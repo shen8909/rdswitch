@@ -503,10 +503,10 @@ const TABLE: &[(&str, [&str; 4])] = &[
     (
         "helper.reload",
         [
-            "請重新開機；或在「終端機」依序執行以下兩行，手動載入服務：\nsudo launchctl bootstrap system {service}\nlaunchctl bootstrap gui/{uid} {agent}",
-            "Restart the Mac, or load the service by running these two lines in Terminal:\nsudo launchctl bootstrap system {service}\nlaunchctl bootstrap gui/{uid} {agent}",
-            "请重新启动电脑；或在“终端”依次运行以下两行，手动加载服务：\nsudo launchctl bootstrap system {service}\nlaunchctl bootstrap gui/{uid} {agent}",
-            "Mac を再起動するか、「ターミナル」で次の 2 行を順に実行してサービスを読み込んでください：\nsudo launchctl bootstrap system {service}\nlaunchctl bootstrap gui/{uid} {agent}",
+            "請重新開機；或在「終端機」依序執行以下兩行，手動載入服務（已經載入的那一行會顯示錯誤，可以略過）：\nsudo launchctl bootstrap system {service}\nlaunchctl bootstrap gui/{uid} {agent}",
+            "Restart the Mac, or load the service by running these two lines in Terminal (a line whose service is already loaded shows an error you can ignore):\nsudo launchctl bootstrap system {service}\nlaunchctl bootstrap gui/{uid} {agent}",
+            "请重新启动电脑；或在“终端”依次运行以下两行，手动加载服务（已经加载的那一行会显示错误，可以忽略）：\nsudo launchctl bootstrap system {service}\nlaunchctl bootstrap gui/{uid} {agent}",
+            "Mac を再起動するか、「ターミナル」で次の 2 行を順に実行してサービスを読み込んでください（読み込み済みの行はエラーになりますが、無視してかまいません）：\nsudo launchctl bootstrap system {service}\nlaunchctl bootstrap gui/{uid} {agent}",
         ],
     ),
     (
