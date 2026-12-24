@@ -16,7 +16,7 @@ pub trait Facts {
     fn service_installed(&self) -> bool;
     /// root 擁有的核准清單；沒有安裝時錯誤代碼是 `NotInstalled`。
     fn approved(&self) -> Result<ApprovedList, Fault>;
-    /// 已安裝的小工具的內容；沒有安裝時為 `None`。
+    /// 已安裝的小工具的內容；沒有安裝時為 `None`。一般使用者可以更改它，或無法確認時是錯誤。
     fn installed_helper(&self) -> io::Result<Option<Vec<u8>>>;
     /// sudoers 規則檔是否存在（內容只有 root 讀得到）。
     fn rule_exists(&self) -> bool;

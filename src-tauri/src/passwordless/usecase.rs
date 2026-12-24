@@ -5,7 +5,7 @@
 
 use super::host::{AdminError, Facts, Preference, Privileged, SwitchError};
 use super::messages;
-use super::model::{self, Parts, Status, View};
+use super::model::{self, Helper, Parts, Status, View};
 use super::reply::{self, Reply};
 use super::script::Operation;
 use crate::i18n::tr;
@@ -47,8 +47,14 @@ impl Passwordless<'_> {
 
     fn parts(&self) -> Parts {
         Parts {
-            // 讀不到（例如權限不安全）也算有東西在那裡，會顯示成不完整而不是沒有安裝
-            helper: !matches!(self.facts.installed_helper(), Ok(None)),
+            helper: match self.facts.installed_helper() {
+                Ok(None) => Helper::Absent,
+                Ok(Some(_)) => Helper::Protected,
+                Err(e) => {
+                    logging::warn(MODULE, &format!("已安裝的小工具不安全或無法檢查：{e}"));
+                    Helper::Unsafe
+                }
+            },
             rule: self.facts.rule_exists(),
             list: self.facts.approved().map_err(|f| f.code),
         }
@@ -345,6 +351,8 @@ mod tests {
         service: bool,
         list: Result<ApprovedList, Code>,
         helper: Option<Vec<u8>>,
+        /// 小工具的權限不安全：讀取時拒絕。
+        helper_unsafe: bool,
         rule: bool,
         packaged: Option<Vec<u8>>,
         trust: Option<AppTrust>,
@@ -365,6 +373,7 @@ mod tests {
             service: true,
             list: Err(Code::NotInstalled),
             helper: None,
+            helper_unsafe: false,
             rule: false,
             packaged: Some(b"v2".to_vec()),
             trust: Some(AppTrust::Official),
@@ -408,6 +417,9 @@ mod tests {
             self.list.clone().map_err(|c| Fault::new(c, "test"))
         }
         fn installed_helper(&self) -> io::Result<Option<Vec<u8>>> {
+            if self.helper_unsafe {
+                return Err(io::Error::other("test"));
+            }
             Ok(self.helper.clone())
         }
         fn rule_exists(&self) -> bool {
@@ -761,6 +773,10 @@ mod tests {
             mac(),
             Mac {
                 rule: false,
+                ..installed(&[])
+            },
+            Mac {
+                helper_unsafe: true,
                 ..installed(&[])
             },
             Mac {

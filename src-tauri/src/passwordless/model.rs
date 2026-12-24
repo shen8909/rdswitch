@@ -20,10 +20,20 @@ pub enum Status {
     Damaged,
 }
 
+/// 小工具的執行檔。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Helper {
+    Absent,
+    /// 存在，而且只有 root 能更改。
+    Protected,
+    /// 存在，但一般使用者可能可以更改，或無法確認。免密碼規則還在時，等於任何人都能取得 root，
+    /// 所以不可當成可以使用。
+    Unsafe,
+}
+
 /// 小工具各個部分的現況。
 pub struct Parts {
-    /// 小工具的執行檔存在，而且只有 root 能修改。
-    pub helper: bool,
+    pub helper: Helper,
     pub rule: bool,
     pub list: Result<ApprovedList, Code>,
 }
@@ -31,8 +41,10 @@ pub struct Parts {
 impl Parts {
     pub fn status(&self, user: Uid) -> Status {
         match &self.list {
-            Err(Code::NotInstalled) if !self.helper && !self.rule => Status::Absent,
-            Ok(list) if self.helper && self.rule => {
+            Err(Code::NotInstalled) if self.helper == Helper::Absent && !self.rule => {
+                Status::Absent
+            }
+            Ok(list) if self.helper == Helper::Protected && self.rule => {
                 if list.uid() == user {
                     Status::Ready
                 } else {
@@ -162,28 +174,41 @@ mod tests {
     /// 只有三個部分都在、而且是替目前的使用者安裝的，才算可以使用。
     #[test]
     fn anything_incomplete_is_damaged() {
+        use Helper::{Absent, Protected, Unsafe};
         let status = |helper, rule, list| Parts { helper, rule, list }.status(uid());
+        let missing = || Err(Code::NotInstalled);
+        assert_eq!(status(Absent, false, missing()), Status::Absent);
+        assert_eq!(status(Protected, true, Ok(list(501, &[]))), Status::Ready);
         assert_eq!(
-            status(false, false, Err(Code::NotInstalled)),
-            Status::Absent
+            status(Protected, true, Ok(list(502, &[]))),
+            Status::OtherUser
         );
-        assert_eq!(status(true, true, Ok(list(501, &[]))), Status::Ready);
-        assert_eq!(status(true, true, Ok(list(502, &[]))), Status::OtherUser);
-        for (helper, rule) in [(true, false), (false, true), (false, false)] {
+        for (helper, rule) in [
+            (Protected, false),
+            (Absent, true),
+            (Absent, false),
+            (Unsafe, true),
+            (Unsafe, false),
+        ] {
             assert_eq!(
                 status(helper, rule, Ok(list(501, &[]))),
                 Status::Damaged,
-                "{helper} {rule}"
+                "{helper:?} {rule}"
             );
         }
         // 規則或小工具還留著時不可顯示成「沒有安裝」
-        for (helper, rule) in [(true, false), (false, true), (true, true)] {
-            assert_eq!(
-                status(helper, rule, Err(Code::NotInstalled)),
-                Status::Damaged
-            );
+        for (helper, rule) in [
+            (Protected, false),
+            (Unsafe, false),
+            (Absent, true),
+            (Protected, true),
+        ] {
+            assert_eq!(status(helper, rule, missing()), Status::Damaged);
         }
-        assert_eq!(status(true, true, Err(Code::ListInvalid)), Status::Damaged);
+        assert_eq!(
+            status(Protected, true, Err(Code::ListInvalid)),
+            Status::Damaged
+        );
     }
 
     #[test]
