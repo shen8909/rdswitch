@@ -52,12 +52,21 @@
   ${EndIf}
 !macroend
 
-; 讀取全機版 WebView2 的版本到 $R9，位置與範本的 Section WebView2 相同；沒有安裝時是空字串。
+; 讀取一處登錄的 WebView2 版本到 $R9；沒有安裝時是空字串。
+; 依微軟文件，值不存在、是空字串或 0.0.0.0 都代表沒有安裝（範本只判斷空字串）。
+!macro RDSWITCH_READ_WEBVIEW2_AT ROOT SOFTWARE
+  ReadRegStr $R9 ${ROOT} "${SOFTWARE}\Microsoft\EdgeUpdate\Clients\${WEBVIEW2APPGUID}" "pv"
+  ${If} $R9 == "0.0.0.0"
+    StrCpy $R9 ""
+  ${EndIf}
+!macroend
+
+; 讀取全機版 WebView2 的版本到 $R9，位置與範本的 Section WebView2 相同。
 !macro RDSWITCH_READ_WEBVIEW2
   ${If} ${RunningX64}
-    ReadRegStr $R9 HKLM "SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\${WEBVIEW2APPGUID}" "pv"
+    !insertmacro RDSWITCH_READ_WEBVIEW2_AT HKLM "SOFTWARE\WOW6432Node"
   ${Else}
-    ReadRegStr $R9 HKLM "SOFTWARE\Microsoft\EdgeUpdate\Clients\${WEBVIEW2APPGUID}" "pv"
+    !insertmacro RDSWITCH_READ_WEBVIEW2_AT HKLM "SOFTWARE"
   ${EndIf}
 !macroend
 
@@ -108,7 +117,7 @@
         DetailPrint "$(webview2InstallSuccess)"
       ${Else}
         DetailPrint "$(webview2InstallError)"
-        ReadRegStr $R9 HKCU "SOFTWARE\Microsoft\EdgeUpdate\Clients\${WEBVIEW2APPGUID}" "pv"
+        !insertmacro RDSWITCH_READ_WEBVIEW2_AT HKCU "SOFTWARE"
         ${If} $R9 == ""
           Abort "$(webview2AbortError)"
         ${EndIf}
