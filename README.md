@@ -130,7 +130,7 @@ Only for macOS, only when RustDesk is installed as a system service, and off by 
 
 - Any program running under your account can switch between the approved servers, and restart the RustDesk service repeatedly, without asking.
 - Before stopping the service, the helper checks that `/Applications/RustDesk.app` is signed by the RustDesk team; self-built and custom versions are refused. A gap of a few seconds remains between the check and the restart. A program that replaces the app in that time would run as root.
-- The app is not signed by Apple. If malware running under your account has already replaced it, the installation cannot tell.
+- The app has no Apple signature, so macOS cannot confirm that it is the original. If malware has replaced the app or the helper inside it before you install, the installation cannot tell, and **the malware gets root once you enter an administrator password**. The same applies whenever you enter the password later to update, uninstall or change the approved list. Use only a copy that you downloaded from the releases page or built yourself, and do not install this if you suspect the Mac is infected.
 - It works for one user account. Installing it from another account moves it there and resets the approved list.
 
 If the service cannot be started again after a switch, the message tells you how to load it by hand; restarting the Mac also works. The app does not start a service that was already stopped.
