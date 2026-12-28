@@ -61,7 +61,7 @@ tauri-plugin-autostart = "2"
 [target.'cfg(unix)'.dependencies]
 libc = "0.2.190"
 # 更新時由 root 核對內容用的 SHA-256。這個版本原本就在相依樹中（wry 依賴它）。授權 MIT OR Apache-2.0。
-sha2 = "0.10"
+sha2 = "0.11"
 
 # macOS 更新的暫存資料夾：隨機名稱、只有自己可進入、結束時自動移除。更新外掛本來就依賴它。授權 MIT OR Apache-2.0。
 [target.'cfg(target_os = "macos")'.dependencies]
